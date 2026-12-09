@@ -94,14 +94,18 @@ func (c *Cache) read(name string) ([]byte, bool) {
 // write drops the expired files of the entry's directory, then stores the
 // entry. Stale entries pile up where new ones arrive — every snapshot of a
 // catalog is a file of its own in that catalog's directory — so each write
-// cleans the directory it lands in. The cleaning comes first: on a full disk
-// it is what makes room for the write.
+// cleans the directory it lands in: that one directory, not what lies below
+// it. The cleaning comes first: on a full disk it is what makes room for the
+// write.
 func (c *Cache) write(name string, data []byte) error {
 	if c.ttl > 0 {
 		dir := filepath.Dir(name)
 		if entries, err := os.ReadDir(dir); err == nil {
 			for _, e := range entries {
-				if info, err := e.Info(); err == nil && info.Mode().IsRegular() && c.expired(info.ModTime()) {
+				if !e.Type().IsRegular() {
+					continue // the directories of the catalogs below: listed, never opened
+				}
+				if info, err := e.Info(); err == nil && c.expired(info.ModTime()) {
 					_ = os.Remove(filepath.Join(dir, e.Name()))
 				}
 			}
