@@ -407,13 +407,25 @@ the way snapshots are used:
   second a shorter one.
 - `dirCache.Sweep(ctx, 7*24*time.Hour)` clears the whole tree of files whose
   modification time is older than that. It is the fallback for what trimming
-  cannot reach: a catalog nobody writes to any more. A file that is still
-  being read is spared: a hit on a file not touched for an hour sets its
-  time to now, so the sweep removes what has not been read for the given age
-  less that hour — use an age of a day or more. Nothing in Lake runs in the
-  background, so the program calls it when it suits, for example nightly. It
-  returns the number of files removed and the bytes that remain; one walk
-  over 100,000 files took about a second on a local SSD.
+  cannot reach: a catalog nobody writes to any more. Nothing in Lake runs in
+  the background, so the program calls it when it suits, for example
+  nightly. It returns the number of files removed and the bytes that remain;
+  one walk over 100,000 files took about a second on a local SSD.
+- A file that is still being read survives the sweep. On a hit, the cache
+  compares the file's modification time with the present, and if the two
+  are more than an hour apart it sets the modification time to now. A file
+  in use therefore never looks more than about an hour old, and
+  `Sweep(ctx, age)` removes what has not been *read* for `age` less that
+  hour, rather than what was *written* that long ago: a catalog that is
+  read every day but written once a year keeps its cached snapshot. Give
+  `Sweep` an age well above the hour — a day, a week.
+
+  The hour is a threshold, not a timer: it is what limits the cost to one
+  small write per file per hour, however often the file is read, instead of
+  a write on every read. The modification time is used rather than the
+  filesystem's own access time because access times depend on how the disk
+  is mounted — `noatime` turns them off, the usual `relatime` updates them
+  about once a day — and are read differently on every operating system.
 
 Any file of the cache may vanish at any moment without harm: a missing or
 unreadable entry is a miss, answered from the bucket, and a failed write is
