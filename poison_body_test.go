@@ -1,12 +1,8 @@
 package lake
 
 import (
-	"context"
 	"strings"
 	"testing"
-
-	"github.com/hkloudou/lake/v3/storage"
-	"github.com/hkloudou/lake/v3/storage/mem"
 )
 
 // TestPoisonBodyFailsLoudly_Redis pins the contract for a body Lake never
@@ -16,37 +12,16 @@ import (
 // then persist that corruption as the catalog's snapshot (which would poison
 // every later read).
 func TestPoisonBodyFailsLoudly_Redis(t *testing.T) {
-	rdb := redisTestDB(t, 13)
-	prefix := testPrefix(t)
-	cleanupKeys(t, rdb, prefix+":*")
-
-	store := mem.New()
-	resolve := func(_ storage.Kind, provider, bucket string) (storage.Storage, error) {
-		return presignBucket{store.Bucket(bucket)}, nil
-	}
-	c := newClient(prefix, rdb, resolve, WithSnapTarget("mem", "snaps"))
-
-	ctx := context.Background()
-	h, err := beginWrite(c, WriteRequest{
-		Catalog: "users", Path: "/profile", MergeType: MergeTypeReplace, Provider: "mem", Bucket: "data",
-	})
-	if err != nil {
-		t.Fatalf("NewWriteHandle: %v", err)
-	}
+	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 	// The "upload": invalid JSON, exactly what a buggy or malicious client
 	// can put at the presigned URL.
-	if err := upload(store, h, `{invalid`); err != nil {
-		t.Fatalf("upload: %v", err)
-	}
-	if err := c.WriteNotify(ctx, h); err != nil {
-		t.Fatalf("WriteNotify: %v", err)
-	}
+	h := writeDelta(t, c, store, "users", "/profile", MergeTypeReplace, `{invalid`)
 
 	list := c.List(ctx, "users")
 	if list.Err != nil {
 		t.Fatalf("List: %v", list.Err)
 	}
-	_, err = ReadString(ctx, list)
+	_, err := ReadString(ctx, list)
 	if err == nil {
 		t.Fatal("read of a poison body must fail, not return a corrupt document")
 	}

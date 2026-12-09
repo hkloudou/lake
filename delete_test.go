@@ -3,9 +3,6 @@ package lake
 import (
 	"context"
 	"testing"
-
-	"github.com/hkloudou/lake/v3/storage"
-	"github.com/hkloudou/lake/v3/storage/mem"
 )
 
 // TestDeleteCatalog_Redis pins the delete contract: index state is gone, a
@@ -13,30 +10,8 @@ import (
 // generation and recomputed), a snapshot computed before the delete cannot
 // land after it, and the catalog is immediately writable again from empty.
 func TestDeleteCatalog_Redis(t *testing.T) {
-	rdb := redisTestDB(t, 13)
-	prefix := testPrefix(t)
-	cleanupKeys(t, rdb, prefix+":*")
-
-	store := mem.New()
-	resolve := func(_ storage.Kind, _, bucket string) (storage.Storage, error) {
-		return presignBucket{store.Bucket(bucket)}, nil
-	}
-	c := newClient(prefix, rdb, resolve, WithSnapTarget("mem", "snaps"))
-	ctx := context.Background()
-
-	write := func(body string) {
-		t.Helper()
-		h, err := beginWrite(c, WriteRequest{
-			Catalog: "users", Path: "/", MergeType: MergeTypeReplace, Provider: "mem", Bucket: "data",
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		_ = upload(store, h, body)
-		if err := c.WriteNotify(ctx, h); err != nil {
-			t.Fatal(err)
-		}
-	}
+	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
+	write := func(body string) { writeDelta(t, c, store, "users", "/", MergeTypeReplace, body) }
 
 	if existed, err := c.DeleteCatalog(ctx, "users"); err != nil || existed {
 		t.Fatalf("delete of a missing catalog: existed=%v err=%v, want false/nil", existed, err)

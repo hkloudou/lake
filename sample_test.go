@@ -24,10 +24,10 @@ func TestSampleMemoCodec(t *testing.T) {
 		t.Fatalf("round-trip: version=%q data=%+v", version, data)
 	}
 	for _, foreign := range []string{
-		`[12.5,1700,"0",{"a":1}]`, // the four-element format of earlier v3 builds
-		`["v"]`,                   // too short
-		`{"version":"v"}`,         // not an array
-		`[7,{"a":1}]`,             // version is not a string
+		`["v"]`,           // too short
+		`["v",{"a":1},3]`, // too long
+		`{"version":"v"}`, // not an array
+		`[7,{"a":1}]`,     // version is not a string
 		`not json`,
 	} {
 		if _, _, err := unmarshalSample[map[string]int](foreign); err == nil {

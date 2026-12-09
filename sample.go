@@ -263,8 +263,7 @@ func inputsVersion(names []string, in []*ListResult) string {
 	return b.String()
 }
 
-// Memo value: the JSON array [version, data]. Anything else (older formats,
-// foreign values) reads as a miss.
+// Memo value: the JSON array [version, data]. Anything else reads as a miss.
 func unmarshalSample[T any](raw string) (version string, data T, err error) {
 	var arr []json.RawMessage
 	if err = json.Unmarshal([]byte(raw), &arr); err != nil {

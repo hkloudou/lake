@@ -7,8 +7,6 @@ import (
 
 	"github.com/hkloudou/lake/v3/internal/index"
 	"github.com/hkloudou/lake/v3/internal/merge"
-	"github.com/hkloudou/lake/v3/storage"
-	"github.com/hkloudou/lake/v3/storage/mem"
 )
 
 // Benchmarks talk to the same local Redis as the integration tests
@@ -18,31 +16,9 @@ import (
 // benchClient wires a Client against local Redis + in-memory storage and
 // seeds the catalog with nDeltas root-replace writes.
 func benchClient(b *testing.B, nDeltas int) (*Client, context.Context) {
-	rdb := redisTestDB(b, 13)
-	prefix := testPrefix(b)
-	cleanupKeys(b, rdb, prefix+":*")
-
-	store := mem.New()
-	resolve := func(_ storage.Kind, _, bucket string) (storage.Storage, error) {
-		return presignBucket{store.Bucket(bucket)}, nil
-	}
-	c := newClient(prefix, rdb, resolve)
-
-	ctx := context.Background()
+	c, store, ctx := newMemClient(b)
 	for i := 0; i < nDeltas; i++ {
-		h, err := beginWrite(c, WriteRequest{
-			Catalog: "bench", Path: "/", MergeType: MergeTypeReplace, Provider: "mem", Bucket: "data",
-		})
-		if err != nil {
-			b.Fatalf("NewWriteHandle: %v", err)
-		}
-		body := fmt.Sprintf(`{"n":%d,"payload":"0123456789abcdef"}`, i)
-		if err := upload(store, h, body); err != nil {
-			b.Fatalf("upload: %v", err)
-		}
-		if err := c.WriteNotify(ctx, h); err != nil {
-			b.Fatalf("WriteNotify: %v", err)
-		}
+		writeDelta(b, c, store, "bench", "/", MergeTypeReplace, fmt.Sprintf(`{"n":%d,"payload":"0123456789abcdef"}`, i))
 	}
 	return c, ctx
 }

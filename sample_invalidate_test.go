@@ -51,15 +51,15 @@ func TestSampleRecomputesAfterRemoval_Redis(t *testing.T) {
 }
 
 // TestSampleForeignEntryRejected_Redis: whatever sits in the memo field — an
-// entry for another version, or one in an older format — is recomputed over,
-// never served.
+// entry for another version, or something that is not an entry at all — is
+// recomputed over, never served.
 func TestSampleForeignEntryRejected_Redis(t *testing.T) {
 	c, store, ctx := newMemClient(t)
 	writeDelta(t, c, store, "users", "/", MergeTypeReplace, `{"n":1}`)
 
 	for name, planted := range map[string]string{
 		"other version": `["users@1_1#0",111]`,
-		"older format":  `[12.5,1700,"0",111]`,
+		"not an entry":  `[12.5,1700,"0",111]`,
 		"not json":      `garbage`,
 	} {
 		if err := c.sampleRdb.HSet(ctx, c.idx.SampleKey("views"), `"users"`, planted).Err(); err != nil {

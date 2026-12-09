@@ -1,56 +1,22 @@
 package lake
 
 import (
-	"context"
 	"strings"
 	"testing"
 
 	"github.com/hkloudou/lake/v3/internal/objkey"
-	"github.com/hkloudou/lake/v3/storage"
-	"github.com/hkloudou/lake/v3/storage/mem"
 	"github.com/tidwall/gjson"
 )
-
-// presignBucket wraps a mem bucket with a dummy presigner so NewWriteHandle works
-// against the in-memory backend in tests (the "upload" is a direct Put).
-type presignBucket struct{ storage.Storage }
-
-func (presignBucket) PresignPut(context.Context, string, string, storage.PresignOptions) (storage.PresignedUpload, error) {
-	return storage.PresignedUpload{URL: "mem://upload", Method: "PUT"}, nil
-}
 
 // TestWriteReadRoundTrip_Redis exercises the full new-model flow against a real
 // Redis: NewWriteHandle (presign) → direct upload → WriteNotify (URI in the delta)
 // → List → Read (resolve URI → fetch → merge). Skips when Redis is unreachable.
 func TestWriteReadRoundTrip_Redis(t *testing.T) {
-	rdb := redisTestDB(t, 13)
-	prefix := testPrefix(t)
-	cleanupKeys(t, rdb, prefix+":*")
-
-	store := mem.New()
-	resolve := func(_ storage.Kind, provider, bucket string) (storage.Storage, error) {
-		return presignBucket{store.Bucket(bucket)}, nil
-	}
-	c := newClient(prefix, rdb, resolve, WithSnapTarget("mem", "snaps"))
-
-	ctx := context.Background()
+	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 	write := func(path string, mt MergeType, body string) {
 		t.Helper()
-		h, err := beginWrite(c, WriteRequest{
-			Catalog: "users", Path: path, MergeType: mt, Provider: "mem", Bucket: "data",
-		})
-		if err != nil {
-			t.Fatalf("NewWriteHandle(%s): %v", path, err)
-		}
-		// Simulate the client's direct upload to the presigned location.
-		if err := upload(store, h, body); err != nil {
-			t.Fatalf("upload: %v", err)
-		}
-		if err := c.WriteNotify(ctx, h); err != nil {
-			t.Fatalf("WriteNotify(%s): %v", path, err)
-		}
-		if !strings.HasPrefix(h.URI, "mem://data/") {
-			t.Fatalf("handle URI = %q, want mem://data/ prefix", h.URI)
+		if h := writeDelta(t, c, store, "users", path, mt, body); !strings.HasPrefix(h.URI, "mem://data/users/") {
+			t.Fatalf("handle URI = %q, want it under mem://data/users/", h.URI)
 		}
 	}
 
@@ -91,30 +57,9 @@ func TestWriteReadRoundTrip_Redis(t *testing.T) {
 // here once meant a caller mutation could persist a corrupt snapshot, which
 // then poisoned every later read of the catalog.)
 func TestReadBytesMutationDoesNotCorruptSnapshot(t *testing.T) {
-	rdb := redisTestDB(t, 13)
-	prefix := testPrefix(t)
-	cleanupKeys(t, rdb, prefix+":*")
-
-	store := mem.New()
-	resolve := func(_ storage.Kind, provider, bucket string) (storage.Storage, error) {
-		return presignBucket{store.Bucket(bucket)}, nil
-	}
-	c := newClient(prefix, rdb, resolve, WithSnapTarget("mem", "snaps"))
-
-	ctx := context.Background()
-	h, err := beginWrite(c, WriteRequest{
-		Catalog: "users", Path: "/", MergeType: MergeTypeReplace, Provider: "mem", Bucket: "data",
-	})
-	if err != nil {
-		t.Fatalf("NewWriteHandle: %v", err)
-	}
+	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 	const doc = `{"name":"Alice"}`
-	if err := upload(store, h, doc); err != nil {
-		t.Fatalf("upload: %v", err)
-	}
-	if err := c.WriteNotify(ctx, h); err != nil {
-		t.Fatalf("WriteNotify: %v", err)
-	}
+	writeDelta(t, c, store, "users", "/", MergeTypeReplace, doc)
 
 	list := c.List(ctx, "users")
 	if list.Err != nil {

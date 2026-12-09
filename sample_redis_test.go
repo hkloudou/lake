@@ -114,7 +114,7 @@ func TestSampleSurvivesSnapshot_Redis(t *testing.T) {
 	}
 }
 
-// TestSampleNamesAreaPartOfTheVersion_Redis: two Samplers sharing an
+// TestSampleNamesArePartOfTheVersion_Redis: two Samplers sharing an
 // indicator and a key but reading different catalogs never serve each
 // other's entry — which is also what happens when a names function is
 // edited and redeployed.

@@ -1,11 +1,8 @@
 package lake
 
 import (
-	"context"
 	"testing"
 
-	"github.com/hkloudou/lake/v3/storage"
-	"github.com/hkloudou/lake/v3/storage/mem"
 	"github.com/tidwall/gjson"
 )
 
@@ -15,16 +12,7 @@ import (
 // WITHOUT appending a second delta — otherwise the retried body gets a newer
 // tsSeq than the writes in between and silently overwrites them.
 func TestWriteNotify_IdempotentRetry_Redis(t *testing.T) {
-	rdb := redisTestDB(t, 13)
-	prefix := testPrefix(t)
-	cleanupKeys(t, rdb, prefix+":*")
-
-	store := mem.New()
-	resolve := func(_ storage.Kind, _, bucket string) (storage.Storage, error) {
-		return presignBucket{store.Bucket(bucket)}, nil
-	}
-	c := newClient(prefix, rdb, resolve)
-	ctx := context.Background()
+	c, store, ctx := newMemClient(t)
 
 	begin := func(body string) *WriteHandle {
 		t.Helper()

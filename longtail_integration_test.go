@@ -7,42 +7,7 @@ import (
 	"time"
 
 	"github.com/hkloudou/lake/v3/internal/index"
-	"github.com/hkloudou/lake/v3/storage"
-	"github.com/hkloudou/lake/v3/storage/mem"
 )
-
-// newMemClient wires a Client against local Redis + in-memory storage.
-func newMemClient(t *testing.T, opts ...func(*option)) (*Client, *mem.Store, context.Context) {
-	t.Helper()
-	rdb := redisTestDB(t, 13)
-	prefix := testPrefix(t)
-	cleanupKeys(t, rdb, prefix+":*")
-
-	store := mem.New()
-	resolve := func(_ storage.Kind, _, bucket string) (storage.Storage, error) {
-		return presignBucket{store.Bucket(bucket)}, nil
-	}
-	c := newClient(prefix, rdb, resolve, opts...)
-	return c, store, context.Background()
-}
-
-func writeDelta(t *testing.T, c *Client, store *mem.Store, catalog, path string, mt MergeType, body string) *WriteHandle {
-	t.Helper()
-	ctx := context.Background()
-	h, err := beginWrite(c, WriteRequest{
-		Catalog: catalog, Path: path, MergeType: mt, Provider: "mem", Bucket: "data",
-	})
-	if err != nil {
-		t.Fatalf("NewWriteHandle: %v", err)
-	}
-	if err := upload(store, h, body); err != nil {
-		t.Fatalf("upload: %v", err)
-	}
-	if err := c.WriteNotify(ctx, h); err != nil {
-		t.Fatalf("WriteNotify: %v", err)
-	}
-	return h
-}
 
 // TestNotifyMonotonicAcrossClockRegression_Redis pins the allocator floor: a
 // Redis clock that steps BACKWARDS (failover to a lagging replica, NTP step)

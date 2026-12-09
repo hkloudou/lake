@@ -30,6 +30,44 @@ func upload(store *mem.Store, h *WriteHandle, body string) error {
 	return store.Bucket(bucket).Put(context.Background(), h.Catalog, key, []byte(body))
 }
 
+// presignBucket wraps a mem bucket with a dummy presigner so NewWriteHandle works
+// against the in-memory backend in tests (the "upload" is a direct Put).
+type presignBucket struct{ storage.Storage }
+
+func (presignBucket) PresignPut(context.Context, string, string, storage.PresignOptions) (storage.PresignedUpload, error) {
+	return storage.PresignedUpload{URL: "mem://upload", Method: "PUT"}, nil
+}
+
+// newMemClient wires a Client against the test Redis (DB 13, under a key
+// prefix of its own that is cleaned up afterwards) and one in-memory store.
+func newMemClient(t testing.TB, opts ...func(*option)) (*Client, *mem.Store, context.Context) {
+	t.Helper()
+	rdb := redisTestDB(t, 13)
+	prefix := testPrefix(t)
+	cleanupKeys(t, rdb, prefix+":*")
+	store := mem.New()
+	return newClient(prefix, rdb, presignResolver(store), opts...), store, context.Background()
+}
+
+// writeDelta performs one whole write: mint the handle, upload the body,
+// notify.
+func writeDelta(t testing.TB, c *Client, store *mem.Store, catalog, path string, mt MergeType, body string) *WriteHandle {
+	t.Helper()
+	h, err := beginWrite(c, WriteRequest{
+		Catalog: catalog, Path: path, MergeType: mt, Provider: "mem", Bucket: "data",
+	})
+	if err != nil {
+		t.Fatalf("NewWriteHandle: %v", err)
+	}
+	if err := upload(store, h, body); err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	if err := c.WriteNotify(context.Background(), h); err != nil {
+		t.Fatalf("WriteNotify: %v", err)
+	}
+	return h
+}
+
 // presignResolver maps every (provider, bucket) to a presign-capable view of
 // one in-memory store.
 func presignResolver(store *mem.Store) storage.Resolver {

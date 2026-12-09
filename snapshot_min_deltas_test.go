@@ -39,16 +39,7 @@ func TestWithSnapMinDeltas_Redis(t *testing.T) {
 
 	writeAndRead := func() {
 		t.Helper()
-		h, err := beginWrite(c, WriteRequest{
-			Catalog: "doc", Path: "/n", MergeType: MergeTypeReplace, Provider: "mem", Bucket: "data",
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		_ = upload(store, h, `1`)
-		if err := c.WriteNotify(ctx, h); err != nil {
-			t.Fatal(err)
-		}
+		writeDelta(t, c, store, "doc", "/n", MergeTypeReplace, `1`)
 		if _, err := ReadString(ctx, c.List(ctx, "doc")); err != nil {
 			t.Fatal(err)
 		}
