@@ -99,32 +99,30 @@ end
 return {top[1] or false, redis.call("ZRANGEBYSCORE", KEYS[2], min, "+inf", "WITHSCORES")}
 `
 
-// deadScript reads the live snapshot and one page each of what the catalog
-// no longer needs, in ONE atomic step: the delta entries and the snapshot
-// records whose score lies before the cut, which is the second of the live
-// snapshot's stop less the window. Everything before the cut is at or before
-// the live stop, so the live snapshot holds it and no read that lists from
-// now on fetches it; the live snapshot itself is at or after the cut and is
-// never returned. Reading all of it together is what makes that true of
-// every entry returned, whatever happens to the catalog a moment later.
-// KEYS[1] = snap zset, KEYS[2] = delta zset; ARGV[1] = window seconds,
-// ARGV[2] = lower score bound of the delta page and ARGV[3] of the snapshot
-// page ("-inf", "(score" to resume after a page, "+inf" for no page),
-// ARGV[4] = page size.
-// Returns {snapValue|false, cut, [member, score, ...], [member, score, ...]}.
+// deadScript reads the live snapshot and one page of what the catalog no
+// longer needs, in ONE atomic step: the members of one of its zsets — the
+// delta log, or the snapshots — whose score lies before the cut, which is
+// the second of the live snapshot's stop less the window. Everything before
+// the cut is at or before the live stop, so the live snapshot holds it and no
+// read that lists from now on fetches it; the live snapshot itself is at or
+// after the cut and is never returned. Reading both together is what makes
+// that true of every entry returned, whatever happens to the catalog a
+// moment later.
+// KEYS[1] = snap zset, KEYS[2] = the zset to page; ARGV[1] = window seconds,
+// ARGV[2] = lower score bound ("-inf", or "(score" to resume after a page),
+// ARGV[3] = page size.
+// Returns {snapValue|false, cut, [member, score, ...]}.
 const deadScript = `
 local top = redis.call("ZREVRANGE", KEYS[1], 0, 0, "WITHSCORES")
 if not top[1] then
-  return {false, 0, {}, {}}
+  return {false, 0, {}}
 end
 local cut = math.floor(tonumber(top[2])) - tonumber(ARGV[1])
 if cut <= 0 then
-  return {top[1], 0, {}, {}}
+  return {top[1], 0, {}}
 end
-local max, n = "(" .. string.format("%d", cut), tonumber(ARGV[4])
-return {top[1], cut,
-  redis.call("ZRANGEBYSCORE", KEYS[2], ARGV[2], max, "WITHSCORES", "LIMIT", 0, n),
-  redis.call("ZRANGEBYSCORE", KEYS[1], ARGV[3], max, "WITHSCORES", "LIMIT", 0, n)}
+return {top[1], cut, redis.call("ZRANGEBYSCORE", KEYS[2], ARGV[2], "(" .. string.format("%d", cut),
+  "WITHSCORES", "LIMIT", 0, tonumber(ARGV[3]))}
 `
 
 // addSnapScript records a snapshot in the catalog's snap zset, scored by its

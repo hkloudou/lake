@@ -67,34 +67,51 @@ func (c *Client) Collectable(ctx context.Context, catalog string, window time.Du
 		return nil, err
 	}
 	window = collectWindow(window)
-	first, err := c.idx.Dead(ctx, catalog, window, 0, 0, collectPage)
-	if err != nil {
-		return nil, err
+	out := &Collectable{Catalog: catalog}
+	err := eachDeadPage(ctx, catalog, window, c.idx.DeadSnaps, func(page index.Dead) error {
+		if out.Snap == nil {
+			out.Snap, out.Cut = page.Snap, page.Cut
+		}
+		for _, e := range page.Entries {
+			out.Snaps = append(out.Snaps, SnapInfo{StopTsSeq: e.TsSeq, URI: e.URI})
+		}
+		return nil
+	})
+	if err != nil || out.Cut == 0 {
+		return out, err
 	}
-	out := &Collectable{Catalog: catalog, Snap: first.Snap, Cut: first.Cut}
-	for page := first; ; {
-		for _, s := range page.Snaps {
-			out.Snaps = append(out.Snaps, s.SnapInfo)
+	err = eachDeadPage(ctx, catalog, window, c.idx.DeadDeltas, func(page index.Dead) error {
+		for _, e := range page.Entries {
+			out.Deltas = append(out.Deltas, DeadDelta{TsSeq: e.TsSeq, URI: e.URI})
 		}
-		if len(page.Snaps) < collectPage {
-			break
+		return nil
+	})
+	return out, err
+}
+
+// deadPager is index.DeadSnaps or index.DeadDeltas.
+type deadPager func(ctx context.Context, catalog string, window time.Duration, after float64, limit int) (index.Dead, error)
+
+// eachDeadPage hands fn one page after another of what next finds dead,
+// until a page comes back short. Every page is an observation of its own:
+// the cut it was read under is the one of that moment.
+func eachDeadPage(ctx context.Context, catalog string, window time.Duration, next deadPager, fn func(index.Dead) error) error {
+	for after := 0.0; ; {
+		page, err := next(ctx, catalog, window, after, collectPage)
+		if err != nil {
+			return err
 		}
-		if page, err = c.idx.Dead(ctx, catalog, window, index.NoPage, page.Snaps[len(page.Snaps)-1].Score, collectPage); err != nil {
-			return nil, err
+		if err := fn(page); err != nil {
+			return err
 		}
+		if len(page.Entries) < collectPage {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		after = page.Entries[len(page.Entries)-1].Score
 	}
-	for page := first; ; {
-		for _, d := range page.Deltas {
-			out.Deltas = append(out.Deltas, DeadDelta{TsSeq: d.TsSeq, URI: d.URI})
-		}
-		if len(page.Deltas) < collectPage {
-			break
-		}
-		if page, err = c.idx.Dead(ctx, catalog, window, page.Deltas[len(page.Deltas)-1].Score, index.NoPage, collectPage); err != nil {
-			return nil, err
-		}
-	}
-	return out, nil
 }
 
 // Collect deletes what Collectable lists: the only call with which Lake
@@ -135,77 +152,44 @@ func (c *Client) Collect(ctx context.Context, catalog string, window time.Durati
 	return c.collect(ctx, catalog, collectWindow(window))
 }
 
-// dead is one index entry Collect may remove, and the object it names.
-type dead struct {
-	member, uri string
-	score       float64
-}
-
-func deadSnaps(page index.Dead) []dead {
-	out := make([]dead, len(page.Snaps))
-	for i, s := range page.Snaps {
-		out[i] = dead{member: s.Member, uri: s.URI, score: s.Score}
-	}
-	return out
-}
-
-func deadDeltas(page index.Dead) []dead {
-	out := make([]dead, len(page.Deltas))
-	for i, d := range page.Deltas {
-		out[i] = dead{member: d.Member, uri: d.URI, score: d.Score}
-	}
-	return out
-}
-
 // collect is Collect with the window taken as it is.
 func (c *Client) collect(ctx context.Context, catalog string, window time.Duration) (res Collected, err error) {
-	first, err := c.idx.Dead(ctx, catalog, window, 0, 0, collectPage)
-	if err != nil {
-		return res, err
-	}
-	if first.Cut == 0 {
-		return res, nil // no snapshot to collect behind
-	}
+	var (
+		cut          int64
+		firstFailure error
+	)
 	defer func() {
-		c.emitEvent(catalog, "Collect", map[string]any{"deltas": res.Deltas, "snaps": res.Snaps, "failed": res.Failed})
+		if cut != 0 {
+			c.emitEvent(catalog, "Collect", map[string]any{"deltas": res.Deltas, "snaps": res.Snaps, "failed": res.Failed})
+		}
 	}()
-
-	var firstFailure error
-	// sweep deletes the objects of one page after another and removes from
-	// the index the entries whose object is gone. after turns the score of a
-	// page's last entry into where Dead resumes for this kind.
-	sweep := func(kind storage.Kind, of func(index.Dead) []dead, after func(score float64) (afterDelta, afterSnap float64),
-		trim func(context.Context, string, []string) (int64, error), removed *int) error {
-		for page := first; ; {
-			entries := of(page)
-			gone := make([]string, 0, len(entries))
-			for _, e := range entries {
-				if err := c.deleteObject(ctx, kind, e.uri); err != nil {
+	// sweep goes through one kind page by page: it deletes each object and
+	// then removes from the index the entries whose object is gone.
+	sweep := func(kind storage.Kind, next deadPager, trim func(context.Context, string, []string) (int64, error), removed *int) error {
+		return eachDeadPage(ctx, catalog, window, next, func(page index.Dead) error {
+			cut = max(cut, page.Cut)
+			gone := make([]string, 0, len(page.Entries))
+			for _, e := range page.Entries {
+				if err := c.deleteObject(ctx, kind, e.URI); err != nil {
 					if res.Failed++; firstFailure == nil {
-						firstFailure = fmt.Errorf("%s: %w", e.uri, err)
+						firstFailure = fmt.Errorf("%s: %w", e.URI, err)
 					}
 					continue
 				}
-				gone = append(gone, e.member)
+				gone = append(gone, e.Member)
 			}
 			n, err := trim(ctx, catalog, gone)
 			*removed += int(n)
 			if err != nil {
 				return fmt.Errorf("lake: collect %s: trim the index: %w", catalog, err)
 			}
-			if len(entries) < collectPage || ctx.Err() != nil {
-				return nil
-			}
-			afterDelta, afterSnap := after(entries[len(entries)-1].score)
-			if page, err = c.idx.Dead(ctx, catalog, window, afterDelta, afterSnap, collectPage); err != nil {
-				return err
-			}
-		}
+			return nil
+		})
 	}
-	if err := sweep(storage.Snap, deadSnaps, func(s float64) (float64, float64) { return index.NoPage, s }, c.idx.TrimSnaps, &res.Snaps); err != nil {
-		return res, err
+	if err := sweep(storage.Snap, c.idx.DeadSnaps, c.idx.TrimSnaps, &res.Snaps); err != nil || cut == 0 {
+		return res, err // failed, or no snapshot to collect behind
 	}
-	if err := sweep(storage.Delta, deadDeltas, func(s float64) (float64, float64) { return s, index.NoPage }, c.idx.TrimDeltas, &res.Deltas); err != nil {
+	if err := sweep(storage.Delta, c.idx.DeadDeltas, c.idx.TrimDeltas, &res.Deltas); err != nil {
 		return res, err
 	}
 	if err := ctx.Err(); err != nil {

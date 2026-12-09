@@ -20,7 +20,12 @@ type ListResult struct {
 }
 
 // last is the tsSeq of the most recent change this list observed: the newest
-// delta, else the snapshot's stop, else the zero tsSeq "0_0".
+// delta, else the snapshot's stop, else the zero tsSeq "0_0". It identifies
+// the state the list observed, and a Sampler compares it to decide whether a
+// cached value is still current. A snapshot absorbing the deltas leaves it
+// unchanged; a write changes it, and so does removing the newest write or
+// deleting the catalog, because no tsSeq is ever issued twice. Removing a
+// write that is not the newest leaves it unchanged: see RemoveDelta.
 func (m ListResult) last() index.TimeSeqID {
 	if n := len(m.Entries); n > 0 {
 		return m.Entries[n-1].TsSeq
@@ -38,13 +43,6 @@ func (m ListResult) LastUpdated() float64 { return m.last().Score() }
 
 // Exist reports whether the catalog has any persisted state.
 func (m ListResult) Exist() bool { return m.LatestSnap != nil || len(m.Entries) > 0 }
-
-// version identifies the state this list observed: the tsSeq of its most
-// recent change. A snapshot absorbing the deltas leaves it unchanged; a
-// write changes it, and so does removing the newest write or deleting the
-// catalog, because no tsSeq is ever issued twice. Removing a write that is
-// not the newest leaves it unchanged: see RemoveDelta.
-func (m ListResult) version() string { return m.last().String() }
 
 // List reads the catalog's live snapshot and the deltas past it in one atomic
 // Redis op (so a Collect trimming absorbed entries can never race a read).

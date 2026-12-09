@@ -262,7 +262,7 @@ func sampleField[K SampleKey](key K) (string, error) {
 func inputsVersion(in []*ListResult) string {
 	parts := make([]string, len(in))
 	for i, l := range in {
-		parts[i] = l.catalog + "@" + l.version()
+		parts[i] = l.catalog + "@" + l.last().String()
 	}
 	return strings.Join(parts, ",")
 }

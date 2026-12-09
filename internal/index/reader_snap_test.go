@@ -112,7 +112,7 @@ func TestSnapRoundTrip(t *testing.T) {
 	if err != nil || got == nil {
 		t.Fatalf("the live snapshot = %+v, %v", got, err)
 	}
-	if got.StopTsSeq != stop || got.URI != uri || got.Score() != stop.Score() {
+	if got.StopTsSeq != stop || got.URI != uri {
 		t.Fatalf("got %+v, want stop=%v uri=%q", got, stop, uri)
 	}
 }

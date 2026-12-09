@@ -17,8 +17,6 @@ type SnapInfo struct {
 	URI       string
 }
 
-func (s SnapInfo) Score() float64 { return s.StopTsSeq.Score() }
-
 // DeltaInfo is one decoded entry of the catalog's delta log.
 type DeltaInfo struct {
 	Member    string
@@ -94,67 +92,68 @@ func parseListing(cmd *redis.Cmd) Listing {
 		}
 		l.Snap = &SnapInfo{StopTsSeq: stop, URI: uri}
 	}
-	flat, _ := arr[1].([]any)
-	if len(flat)%2 != 0 {
-		return Listing{Err: fmt.Errorf("list: odd WITHSCORES reply length %d", len(flat))}
-	}
-	l.Deltas = make([]DeltaInfo, 0, len(flat)/2)
-	for i := 0; i < len(flat); i += 2 {
-		member, _ := flat[i].(string)
-		scoreStr, _ := flat[i+1].(string)
-		score, err := strconv.ParseFloat(scoreStr, 64)
-		if err != nil {
-			return Listing{Err: fmt.Errorf("list: invalid score %q", scoreStr)}
-		}
+	if err := eachScored(arr[1], func(member string, score float64) error {
 		d, err := DecodeDeltaMember(member, score)
 		if err != nil {
-			return Listing{Err: fmt.Errorf("decode delta: %w", err)}
+			return fmt.Errorf("decode delta: %w", err)
 		}
 		l.Deltas = append(l.Deltas, *d)
+		return nil
+	}); err != nil {
+		return Listing{Err: fmt.Errorf("list: %w", err)}
 	}
 	return l
 }
 
-// SnapEntry is one snapshot record of a catalog, as its zset holds it.
-type SnapEntry struct {
+// Dead is one atomic observation of what a catalog no longer needs: the live
+// snapshot, the cut, and one page of the entries from before the cut.
+type Dead struct {
+	Snap    *SnapInfo   // the live snapshot; nil when the catalog has none
+	Cut     int64       // Unix second: the live stop's second less the window; 0 when nothing can be dead
+	Entries []DeadEntry // oldest first
+}
+
+// DeadEntry is one member of a catalog's delta log or of its snapshots, as
+// the zset holds it: Member and Score are what a Trim and the next page
+// need, TsSeq is the write's tsSeq or the snapshot's stop, URI the object.
+type DeadEntry struct {
 	Member string
 	Score  float64
-	SnapInfo
+	TsSeq  TimeSeqID
+	URI    string
 }
 
-// Dead is one atomic observation of what a catalog no longer needs.
-type Dead struct {
-	Snap   *SnapInfo   // the live snapshot; nil when the catalog has none
-	Cut    int64       // Unix second: the live stop's second less the window; 0 when nothing can be dead
-	Deltas []DeltaInfo // one page of the entries before the cut, oldest first
-	Snaps  []SnapEntry // one page of the snapshot records before the cut, oldest first
-}
-
-// NoPage, given to Dead as the place to resume from, asks for no page of
-// that kind.
-const NoPage = -1
-
-// Dead reads the live snapshot and up to limit delta entries and limit
-// snapshot records from before the cut, in one atomic Lua call (see
-// deadScript). afterDelta and afterSnap say where each page starts: the
-// score of the last entry of the previous page, 0 for the first page, NoPage
-// for none.
-func (x *Index) Dead(ctx context.Context, catalog string, window time.Duration, afterDelta, afterSnap float64, limit int) (Dead, error) {
-	from := func(after float64) string {
-		switch {
-		case after < 0:
-			return "+inf"
-		case after == 0:
-			return "-inf"
+// DeadDeltas reads the live snapshot and up to limit delta entries from
+// before the cut, in one atomic Lua call (see deadScript). after is the
+// score of the last entry of the previous page, 0 for the first.
+func (x *Index) DeadDeltas(ctx context.Context, catalog string, window time.Duration, after float64, limit int) (Dead, error) {
+	return x.dead(ctx, catalog, x.deltaKey(catalog), window, after, limit, func(member string, score float64) (TimeSeqID, string, error) {
+		d, err := DecodeDeltaMember(member, score)
+		if err != nil {
+			return TimeSeqID{}, "", fmt.Errorf("decode delta: %w", err)
 		}
-		return "(" + strconv.FormatFloat(after, 'f', -1, 64)
+		return d.TsSeq, d.URI, nil
+	})
+}
+
+// DeadSnaps is DeadDeltas for the catalog's snapshot records.
+func (x *Index) DeadSnaps(ctx context.Context, catalog string, window time.Duration, after float64, limit int) (Dead, error) {
+	return x.dead(ctx, catalog, x.snapKey(catalog), window, after, limit, func(member string, _ float64) (TimeSeqID, string, error) {
+		return DecodeSnapValue(member)
+	})
+}
+
+func (x *Index) dead(ctx context.Context, catalog, pageKey string, window time.Duration, after float64, limit int,
+	decode func(member string, score float64) (TimeSeqID, string, error)) (Dead, error) {
+	min := "-inf"
+	if after > 0 {
+		min = "(" + strconv.FormatFloat(after, 'f', -1, 64)
 	}
-	arr, err := luaDead.Run(ctx, x.rdb, []string{x.snapKey(catalog), x.deltaKey(catalog)},
-		int64(window/time.Second), from(afterDelta), from(afterSnap), limit).Slice()
+	arr, err := luaDead.Run(ctx, x.rdb, []string{x.snapKey(catalog), pageKey}, int64(window/time.Second), min, limit).Slice()
 	if err != nil {
 		return Dead{}, fmt.Errorf("dead: %w", err)
 	}
-	if len(arr) != 4 {
+	if len(arr) != 3 {
 		return Dead{}, fmt.Errorf("dead: unexpected reply %v", arr)
 	}
 	raw, ok := arr[0].(string)
@@ -163,28 +162,16 @@ func (x *Index) Dead(ctx context.Context, catalog string, window time.Duration, 
 	}
 	stop, uri, err := DecodeSnapValue(raw)
 	if err != nil {
-		return Dead{}, fmt.Errorf("decode snap: %w", err)
+		return Dead{}, fmt.Errorf("dead: %w", err)
 	}
 	d := Dead{Snap: &SnapInfo{StopTsSeq: stop, URI: uri}}
 	d.Cut, _ = arr[1].(int64)
-	if err := eachScored(arr[2], func(member string, score float64) error {
-		info, err := DecodeDeltaMember(member, score)
-		if err != nil {
-			return fmt.Errorf("decode delta: %w", err)
-		}
-		d.Deltas = append(d.Deltas, *info)
-		return nil
-	}); err != nil {
-		return Dead{}, fmt.Errorf("dead: %w", err)
-	}
-	if err := eachScored(arr[3], func(member string, score float64) error {
-		stop, uri, err := DecodeSnapValue(member)
-		if err != nil {
-			return fmt.Errorf("decode snap: %w", err)
-		}
-		d.Snaps = append(d.Snaps, SnapEntry{Member: member, Score: score, SnapInfo: SnapInfo{StopTsSeq: stop, URI: uri}})
-		return nil
-	}); err != nil {
+	err = eachScored(arr[2], func(member string, score float64) error {
+		tsSeq, uri, err := decode(member, score)
+		d.Entries = append(d.Entries, DeadEntry{Member: member, Score: score, TsSeq: tsSeq, URI: uri})
+		return err
+	})
+	if err != nil {
 		return Dead{}, fmt.Errorf("dead: %w", err)
 	}
 	return d, nil
