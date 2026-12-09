@@ -327,7 +327,7 @@ your resolver:
 | Package | Constructor | Presign |
 |---------|-------------|---------|
 | `storage/oss` | `oss.New(oss.Config{...}) → (*Client).Bucket(name)` | ✅ |
-| `storage/file` | `file.New(root) → (*Store).Bucket(name)` | ❌ (snapshots) |
+| `storage/file` | `file.New(root) → (*Store).Bucket(name)`; `file.NewCache(root, ttl)` as a cache | ❌ (snapshots) |
 | `storage/mem` | `mem.New() → (*Store).Bucket(name)` | ❌ (tests) |
 
 ```go
@@ -359,31 +359,50 @@ well: if uploads come from outside that region's network, spell the public
 host out (`oss-cn-hangzhou.aliyuncs.com`), which is used exactly as written.
 
 `storage/file` keeps objects in a directory tree — a local disk, a NAS mount,
-JuiceFS — at `root/bucket/path`. A filesystem cannot presign an upload, so it
-is a place for what Lake itself writes, the snapshots, and not a write target:
-deltas stay in the object store.
+JuiceFS — and offers the tree in two roles.
+
+**As a cache in front of a bucket.** Snapshots stay in the object store, which
+remains the place of record, and a directory answers the reads. This is the
+role for a local disk:
 
 ```go
-files := lakefile.New("/mnt/lake") // lakefile "github.com/hkloudou/lake/v3/storage/file"
-resolve := func(_ storage.Kind, provider, bucket string) (storage.Storage, error) {
-    switch provider {
-    case "oss":
-        return oss.Bucket(bucket), nil // deltas: uploaded by clients through presigned URLs
-    case "file":
-        return files.Bucket(bucket), nil // snapshots: /mnt/lake/<bucket>/<catalog>/<stop>.snap
+dirCache := lakefile.NewCache("/var/cache/lake", 10*time.Minute) // lakefile ".../storage/file"
+resolve := cached.Resolver(backends, func(kind storage.Kind, provider, bucket string) cached.Cache {
+    if kind == storage.Snap {
+        return dirCache // a file at /var/cache/lake/<provider>/<bucket>/<catalog>/<stop>.snap
     }
-    return nil, fmt.Errorf("unknown provider %q", provider)
-}
-client := lake.New(rdb, resolve, lake.WithSnapTarget("file", "snaps"))
+    return nil
+})
 ```
 
-Every process that reads a catalog must see the same tree. The root may be
-mounted at a different place on each machine: a recorded URI
+It goes wherever a `cached.NewRedisCache` would; which of the two a deployment
+uses is the program's choice. An entry older than the given time is not
+served, and it is deleted the next time an entry is written into its
+directory — so the old snapshots of a catalog go when a new one arrives.
+There is no background sweep: the directory of a catalog nobody writes to
+keeps its last file. A short time is fine, since a miss costs one read of the
+bucket; `0` keeps entries until something else removes them.
+
+**As a storage backend**, at `root/bucket/path`. A filesystem cannot presign
+an upload, so it holds what Lake itself writes, the snapshots, and never the
+deltas:
+
+```go
+files := lakefile.New("/mnt/lake")
+// in the resolver:  case "file": return files.Bucket(bucket), nil
+client := lake.New(rdb, resolve, lake.WithSnapTarget("file", "snaps"))
+// a snapshot is /mnt/lake/snaps/<catalog>/<stop>.snap
+```
+
+Every process that reads a catalog must then see the same tree. The root may
+be mounted at a different place on each machine: a recorded URI
 (`file://snaps/<catalog>/<stop>.snap`) names the bucket and the path only.
-The filesystem must be case-sensitive, as catalog names are. A snapshot is
-written to a temporary file, flushed, and renamed into place, so a reader
-never sees part of one. When the tree is local or caches locally, the
-snapshot cache described under **Configuration** has nothing left to add.
+A snapshot is written to a temporary file, flushed, and renamed into place,
+so a reader never sees part of one. Snapshots are what is left of a catalog
+when the index is lost (see **Limitations**), so use this role only on a
+filesystem as durable as the object store; on a local disk, prefer the cache.
+
+In both roles the filesystem must be case-sensitive, as catalog names are.
 
 `storage/cached` is a decorator, not a backend: `cached.Wrap(namespace, backend, cache)`
 adds read-through (Get) and write-through (Put) caching to any `Storage`, and
@@ -879,10 +898,11 @@ client := lake.New(
 )
 ```
 
-Cache keys are namespaced by `provider|bucket` and nothing else: two
-deployments sharing one cache Redis whose resolvers map the same logical
-`(provider, bucket)` to *different* physical buckets would read each other's
-bytes. Give such deployments separate cache instances / DBs, or distinct names.
+Cache keys are namespaced by `provider/bucket` and nothing else: two
+deployments sharing one cache — a cache Redis or a cache directory — whose
+resolvers map the same logical `(provider, bucket)` to *different* physical
+buckets would read each other's bytes. Give such deployments separate cache
+instances / DBs / directories, or distinct names.
 The sample memo is keyed by indicator alone, so two Lakes never share a
 sample-cache DB.
 
@@ -1097,6 +1117,10 @@ changes one of them is a design change, not a bug fix.
   directory tree (`storage/file`) that can hold snapshots only, since a
   filesystem cannot presign an upload. Any other store is a `storage.Storage`
   (and `storage.Presigner`) you implement.
+- **The directory cache cleans up only where it writes.** `file.NewCache`
+  deletes expired files in the directory a new entry lands in. It never
+  sweeps the tree, so a catalog that is no longer written keeps its last
+  cached snapshot on disk.
 - **Object paths carry no hash shard.** All objects of a catalog share its
   name as their key prefix. Object stores partition by key prefix, and OSS's
   own guidance for sustained very high request rates is a randomised prefix;

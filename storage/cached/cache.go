@@ -13,7 +13,8 @@ import "context"
 
 // Cache is a []byte cache keyed by (namespace, key). Take is read-through with a
 // single-flight loader on miss; Set is the write-through path used to warm the
-// cache with bytes the caller already holds.
+// cache with bytes the caller already holds. Two ship: NewRedisCache here, and
+// file.NewCache (storage/file) for a cache in a directory.
 type Cache interface {
 	Take(ctx context.Context, namespace, key string, loader func() ([]byte, error)) ([]byte, error)
 	Set(ctx context.Context, namespace, key string, data []byte) error

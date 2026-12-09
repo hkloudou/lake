@@ -1,0 +1,192 @@
+package file
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// age makes a cache file look as if it had been written d ago.
+func age(t *testing.T, name string, d time.Duration) {
+	t.Helper()
+	old := time.Now().Add(-d)
+	if err := os.Chtimes(name, old, old); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestCache_ReadThroughThenHit: a miss runs the loader once and stores the
+// bytes at root/namespace/key; after that the loader is not needed.
+func TestCache_ReadThroughThenHit(t *testing.T) {
+	root, ctx := t.TempDir(), context.Background()
+	c := NewCache(root, time.Hour)
+	loads := 0
+	load := func() ([]byte, error) { loads++; return []byte(`{"a":1}`), nil }
+
+	if got, err := c.Take(ctx, "oss/snaps", "users/1_1.snap", load); err != nil || string(got) != `{"a":1}` {
+		t.Fatalf("first Take = %q, %v", got, err)
+	}
+	onDisk := filepath.Join(root, "oss", "snaps", "users", "1_1.snap")
+	if data, err := os.ReadFile(onDisk); err != nil || string(data) != `{"a":1}` {
+		t.Fatalf("cache file = %q, %v", data, err)
+	}
+	got, err := c.Take(ctx, "oss/snaps", "users/1_1.snap", func() ([]byte, error) {
+		return nil, errors.New("a hit must not run the loader")
+	})
+	if err != nil || string(got) != `{"a":1}` || loads != 1 {
+		t.Fatalf("second Take = %q, %v after %d loads; want the stored bytes and one load", got, err, loads)
+	}
+}
+
+// TestCache_ExpiredEntryIsReloaded: an entry older than ttl is not served;
+// the loader runs again and the file is fresh afterwards.
+func TestCache_ExpiredEntryIsReloaded(t *testing.T) {
+	root, ctx := t.TempDir(), context.Background()
+	c := NewCache(root, time.Hour)
+	if err := c.Set(ctx, "ns", "users/1_1.snap", []byte("old")); err != nil {
+		t.Fatal(err)
+	}
+	onDisk := filepath.Join(root, "ns", "users", "1_1.snap")
+	age(t, onDisk, 2*time.Hour)
+
+	got, err := c.Take(ctx, "ns", "users/1_1.snap", func() ([]byte, error) { return []byte("new"), nil })
+	if err != nil || string(got) != "new" {
+		t.Fatalf("Take of an expired entry = %q, %v; want the reloaded bytes", got, err)
+	}
+	if data, _ := os.ReadFile(onDisk); string(data) != "new" {
+		t.Fatalf("cache file after the reload = %q", data)
+	}
+	if got, err := c.Take(ctx, "ns", "users/1_1.snap", func() ([]byte, error) { return nil, errors.New("unexpected load") }); err != nil || string(got) != "new" {
+		t.Fatalf("Take after the reload = %q, %v", got, err)
+	}
+}
+
+// TestCache_WriteDropsExpiredNeighbours: storing an entry deletes the expired
+// files of its own directory — the older snapshots of the same catalog — and
+// nothing else: not the files still within ttl, not the directory of a
+// catalog below it.
+func TestCache_WriteDropsExpiredNeighbours(t *testing.T) {
+	root, ctx := t.TempDir(), context.Background()
+	c := NewCache(root, time.Hour)
+	for _, key := range []string{"users/1_1.snap", "users/2_1.snap", "users/orders/1_1.snap"} {
+		if err := c.Set(ctx, "ns", key, []byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := filepath.Join(root, "ns", "users")
+	age(t, filepath.Join(dir, "1_1.snap"), 2*time.Hour)
+	age(t, filepath.Join(dir, "orders", "1_1.snap"), 2*time.Hour)
+
+	if err := c.Set(ctx, "ns", "users/3_1.snap", []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	exists := func(parts ...string) bool {
+		_, err := os.Stat(filepath.Join(append([]string{dir}, parts...)...))
+		return err == nil
+	}
+	if exists("1_1.snap") {
+		t.Error("the expired snapshot next to the new one was kept")
+	}
+	if !exists("2_1.snap") || !exists("3_1.snap") {
+		t.Error("an entry within ttl was deleted")
+	}
+	if !exists("orders", "1_1.snap") {
+		t.Error("a file of another directory was deleted")
+	}
+}
+
+// TestCache_NoTTLKeepsEverything: with ttl <= 0 an old entry is served and
+// nothing is ever deleted.
+func TestCache_NoTTLKeepsEverything(t *testing.T) {
+	root, ctx := t.TempDir(), context.Background()
+	c := NewCache(root, 0)
+	if err := c.Set(ctx, "ns", "users/1_1.snap", []byte("old")); err != nil {
+		t.Fatal(err)
+	}
+	onDisk := filepath.Join(root, "ns", "users", "1_1.snap")
+	age(t, onDisk, 1000*time.Hour)
+	if err := c.Set(ctx, "ns", "users/2_1.snap", []byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.Take(ctx, "ns", "users/1_1.snap", func() ([]byte, error) { return nil, errors.New("unexpected load") })
+	if err != nil || string(got) != "old" {
+		t.Fatalf("Take = %q, %v; want the old entry", got, err)
+	}
+}
+
+// TestCache_LoaderErrorIsNotStored: a failed load is returned and leaves no
+// entry behind.
+func TestCache_LoaderErrorIsNotStored(t *testing.T) {
+	root, ctx := t.TempDir(), context.Background()
+	sentinel := errors.New("bucket unavailable")
+	if _, err := NewCache(root, time.Hour).Take(ctx, "ns", "k", func() ([]byte, error) { return nil, sentinel }); !errors.Is(err, sentinel) {
+		t.Fatalf("err = %v, want the loader's error", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "ns", "k")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a failed load left an entry in the cache: %v", err)
+	}
+}
+
+// TestCache_ConcurrentMissSharesTheLoad: callers that miss the same entry
+// while it is being loaded wait for that load instead of starting their own.
+func TestCache_ConcurrentMissSharesTheLoad(t *testing.T) {
+	ctx := context.Background()
+	c := NewCache(t.TempDir(), time.Hour)
+	var loads atomic.Int32
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	load := func() ([]byte, error) {
+		loads.Add(1)
+		once.Do(func() { close(entered) })
+		<-release
+		return []byte("v"), nil
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if got, err := c.Take(ctx, "ns", "k", load); err != nil || string(got) != "v" {
+				t.Errorf("Take = %q, %v", got, err)
+			}
+		})
+	}
+	<-entered
+	time.Sleep(20 * time.Millisecond) // let the others reach the wait
+	close(release)
+	wg.Wait()
+	// A caller scheduled only after the load had finished finds the file. One
+	// that missed and then started after the flight ended loads again; eight
+	// loads would mean nothing was shared.
+	if n := loads.Load(); n > 2 {
+		t.Fatalf("loader ran %d times for one entry", n)
+	}
+}
+
+// TestCache_RefusesPathsOutsideTheRoot: neither part of an entry's name may
+// leave the cache directory.
+func TestCache_RefusesPathsOutsideTheRoot(t *testing.T) {
+	root, ctx := t.TempDir(), context.Background()
+	c := NewCache(root, time.Hour)
+	for _, tc := range []struct{ namespace, key string }{
+		{"ns", "../outside"},
+		{"..", "outside"},
+		{"ns", ""},
+		{"", "k"},
+		{"ns", filepath.Join(filepath.Dir(root), "outside")},
+	} {
+		if err := c.Set(ctx, tc.namespace, tc.key, []byte("x")); err == nil {
+			t.Errorf("Set(%q, %q) was accepted", tc.namespace, tc.key)
+		}
+		if _, err := c.Take(ctx, tc.namespace, tc.key, func() ([]byte, error) { return []byte("x"), nil }); err == nil {
+			t.Errorf("Take(%q, %q) was accepted", tc.namespace, tc.key)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(root), "outside")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a file was written outside the root: %v", err)
+	}
+}

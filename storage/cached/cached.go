@@ -60,8 +60,8 @@ func Wrap(namespace string, base storage.Storage, cache Cache) storage.Storage {
 
 // Resolver wraps every Storage that inner returns with the cache chosen by
 // policy(kind, provider, bucket); a nil policy result leaves that backend
-// uncached. Keys are namespaced by "provider|bucket" — NOT by deployment:
-// two Lake deployments sharing one cache Redis whose resolvers map the same
+// uncached. Keys are namespaced by "provider/bucket" — NOT by deployment:
+// two Lake deployments sharing one cache whose resolvers map the same
 // (provider, bucket) pair to DIFFERENT physical buckets (e.g. staging and
 // prod both calling it "oss"/"data" against separate accounts) would collide
 // on cache keys and could serve each other's bytes. Give such deployments
@@ -88,6 +88,6 @@ func Resolver(inner storage.Resolver, policy func(kind storage.Kind, provider, b
 		if c == nil {
 			return base, nil
 		}
-		return Wrap(provider+"|"+bucket, base, c), nil
+		return Wrap(provider+"/"+bucket, base, c), nil
 	}
 }

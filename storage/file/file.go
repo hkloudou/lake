@@ -1,12 +1,18 @@
-// Package file is a storage backend on a directory tree: a local disk, a NAS
-// mount, JuiceFS. One Store vends many buckets, each a directory under the
-// root.
+// Package file keeps Lake objects in a directory tree: a local disk, a NAS
+// mount, JuiceFS. It offers the tree in two roles.
 //
-// A filesystem cannot presign an upload, so this backend holds what Lake
-// itself writes — snapshots — and not client-uploaded deltas. Every process
-// that reads a catalog must see the same tree; the root may be mounted at a
-// different place on each machine, because a recorded URI names only the
-// bucket and the path below it.
+// NewCache is a cache in front of a bucket: the bucket stays the place of
+// record and the directory answers the reads. This is the role for a local
+// disk, which is fast but is not where a catalog's only snapshot should live.
+//
+// New is a storage backend: one Store vends many buckets, each a directory
+// under the root. A filesystem cannot presign an upload, so the backend
+// holds what Lake itself writes — snapshots — and not client-uploaded deltas.
+// Every process that reads a catalog must then see the same tree; the root
+// may be mounted at a different place on each machine, because a recorded
+// URI names only the bucket and the path below it. Snapshots are what is
+// left when the index is lost, so use this role only on a filesystem as
+// durable as the object store.
 //
 // Catalog names are case-sensitive, so the filesystem must be too. A
 // catalog's snapshot files sit in the directory of its name, beside the
@@ -61,13 +67,18 @@ func (b bucket) Get(_ context.Context, path string) ([]byte, error) {
 }
 
 // Put writes the object so that a reader sees the old file or the whole new
-// one, never part of it: the bytes go to a temporary file in the same
-// directory, are flushed to disk, and are then renamed into place.
-func (b bucket) Put(_ context.Context, path string, data []byte) (err error) {
+// one, never part of it.
+func (b bucket) Put(_ context.Context, path string, data []byte) error {
 	name, err := b.file(path)
 	if err != nil {
 		return err
 	}
+	return writeFile(name, data)
+}
+
+// writeFile puts data at name through a temporary file in the same
+// directory: written, flushed to disk, then renamed into place.
+func writeFile(name string, data []byte) (err error) {
 	dir := filepath.Dir(name)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("file: put: %w", err)

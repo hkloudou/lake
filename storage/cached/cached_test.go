@@ -3,11 +3,15 @@ package cached
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/hkloudou/lake/v3/storage"
+	"github.com/hkloudou/lake/v3/storage/file"
 )
 
 // countingStore is a minimal in-memory storage.Storage that counts Get/Put so a
@@ -121,10 +125,10 @@ func TestWrap_ReadThroughCachesMiss(t *testing.T) {
 // TestWrap_PresignPassthrough: the wrapper is a storage.Presigner iff the
 // wrapped backend is. NewWriteHandle relies on this type assertion.
 func TestWrap_PresignPassthrough(t *testing.T) {
-	if _, ok := Wrap("p|b", presignStore{newCountingStore()}, newMapCache()).(storage.Presigner); !ok {
+	if _, ok := Wrap("p/b", presignStore{newCountingStore()}, newMapCache()).(storage.Presigner); !ok {
 		t.Fatal("wrapped presign-capable backend must expose storage.Presigner")
 	}
-	if _, ok := Wrap("p|b", newCountingStore(), newMapCache()).(storage.Presigner); ok {
+	if _, ok := Wrap("p/b", newCountingStore(), newMapCache()).(storage.Presigner); ok {
 		t.Fatal("wrapped non-presign backend must NOT expose storage.Presigner")
 	}
 }
@@ -153,5 +157,49 @@ func TestResolver_PolicyRoutesCache(t *testing.T) {
 		t.Fatalf("resolve: %v", err)
 	} else if _, ok := got.(*countingStore); !ok {
 		t.Fatalf("nil policy should keep inner storage unchanged, got %T", got)
+	}
+}
+
+// TestResolver_DirectoryCacheInFrontOfABucket: the cache is whatever the
+// program hands the policy. With file.NewCache a snapshot stays in its
+// bucket and a directory answers the reads: a Put lands in both, at
+// root/provider/bucket/path in the directory, and a Get never reaches the
+// bucket.
+func TestResolver_DirectoryCacheInFrontOfABucket(t *testing.T) {
+	var _ Cache = (*file.Cache)(nil)
+
+	ctx, root := context.Background(), t.TempDir()
+	base := newCountingStore()
+	dirCache := file.NewCache(root, time.Hour)
+	resolve := Resolver(
+		func(storage.Kind, string, string) (storage.Storage, error) { return base, nil },
+		func(kind storage.Kind, _, _ string) Cache {
+			if kind == storage.Snap {
+				return dirCache
+			}
+			return nil
+		},
+	)
+	snaps, err := resolve(storage.Snap, "oss", "my-bucket")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const path = "acme/.common/orders/1700000000_5.snap"
+	if err := snaps.Put(ctx, path, []byte(`{"total":7}`)); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if n := base.puts.Load(); n != 1 {
+		t.Fatalf("bucket puts = %d, want 1: the bucket stays the place of record", n)
+	}
+	onDisk := filepath.Join(root, "oss", "my-bucket", "acme", ".common", "orders", "1700000000_5.snap")
+	if data, err := os.ReadFile(onDisk); err != nil || string(data) != `{"total":7}` {
+		t.Fatalf("cache file = %q, %v", data, err)
+	}
+	if got, err := snaps.Get(ctx, path); err != nil || string(got) != `{"total":7}` {
+		t.Fatalf("Get = %q, %v", got, err)
+	}
+	if n := base.gets.Load(); n != 0 {
+		t.Fatalf("the bucket was read %d times; the directory should have answered", n)
 	}
 }
