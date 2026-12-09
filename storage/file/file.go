@@ -11,7 +11,7 @@
 // Catalog names are case-sensitive, so the filesystem must be too. A
 // catalog's snapshot files sit in the directory of its name, beside the
 // directories of the catalogs below it; the two never share a name, because
-// a catalog name cannot contain ".snap".
+// no segment of a catalog name may end in ".snap".
 package file
 
 import (

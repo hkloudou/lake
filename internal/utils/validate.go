@@ -27,16 +27,18 @@ var (
 	// digit or "_", so "." and ".." are never segments. The name is used as
 	// it is in Redis keys and in object paths, so the charset is one that
 	// needs no escaping in either (":" delimits Redis keys).
-	//
-	// A name also never contains ".snap", in any letter case. A catalog's
-	// snapshot files ("{stop}.snap") sit in the folder of its name, next to
-	// the folders of the catalogs below it; on a filesystem a path cannot be
-	// both, so no name segment may ever be a snapshot file's name.
 	catalogRegex = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.\-]*(/[a-zA-Z0-9_][a-zA-Z0-9_.\-]*)*$`)
 	// Provider / bucket: ParseURI splits on the first "://" and the first
 	// "/", so neither part may contain "/" or ":".
 	storagePartRegex = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._\-]*$`)
 )
+
+// reservedExtensions are the extensions of the files Lake keeps in a
+// catalog's folder: ".snap" and ".dat" today, the rest held back for later
+// use. Those files sit next to the folders of the catalogs below it, and on a
+// filesystem one path cannot be a file and a folder at once, so no segment of
+// a catalog name may end in one of them, in any letter case.
+var reservedExtensions = []string{".snap", ".dat", ".json", ".jsonl", ".idx", ".index"}
 
 func ValidateFieldPath(path string) error {
 	if len(path) > MaxFieldPathLen {
@@ -55,8 +57,12 @@ func ValidateCatalog(catalog string) error {
 	if !catalogRegex.MatchString(catalog) {
 		return fmt.Errorf(`invalid catalog %q: segments of ASCII [a-zA-Z0-9_][a-zA-Z0-9_.\-]* joined by single "/"`, catalog)
 	}
-	if strings.Contains(strings.ToLower(catalog), ".snap") {
-		return fmt.Errorf(`invalid catalog %q: ".snap" is reserved for snapshot files and cannot appear in a name, in any letter case`, catalog)
+	for _, segment := range strings.Split(strings.ToLower(catalog), "/") {
+		for _, ext := range reservedExtensions {
+			if strings.HasSuffix(segment, ext) {
+				return fmt.Errorf(`invalid catalog %q: a segment cannot end in %q, in any letter case (reserved for Lake's own files)`, catalog, ext)
+			}
+		}
 	}
 	return nil
 }

@@ -22,8 +22,13 @@ func TestValidateCatalog_Accepted(t *testing.T) {
 		"_common/c42/a-b", // every allowed character class in one name
 		"123-tenant",      // digit-led segment OK
 		"v3.0.0-alpha.1",
-		"snap/users", // the word alone is fine; only ".snap" is reserved
+		// Only a segment ENDING in a reserved extension is refused.
+		"snap/users",
 		"users/snapshot",
+		"db.snapshots/users",
+		"x.data",
+		"a.jsonld",
+		"json/index/dat",
 		"a.sna/p",
 		strings.Repeat("a", MaxCatalogLen), // exactly at the length cap
 	}
@@ -67,13 +72,19 @@ func TestValidateCatalog_Rejected(t *testing.T) {
 		{"asterisk", "tenant*users"},
 		{"question_mark", "tenant?users"},
 		{"control_char", "tenant\x00users"},
-		// ".snap" is the extension of snapshot files, which live in the
-		// catalog's own folder: no name may contain it, in any letter case.
+		// No segment may end in an extension Lake uses or reserves for the
+		// files in a catalog's folder, in any letter case.
 		{"snapshot_file_name", "users/1700000000_5.snap"},
 		{"snapshot_file_name_of_a_generation", "users/1700000000_5-g2.snap"},
-		{"snap_extension_upper_case", "users/X.SNAP"},
-		{"snap_extension_mixed_case", "a.Snap/b"},
-		{"snap_extension_inside_a_segment", "db.snapshots/users"},
+		{"delta_file_name", "users/0123456789abcdef0123456789abcdef.dat"},
+		{"reserved_in_a_middle_segment", "a.snap/b"},
+		{"reserved_in_the_first_segment", "x.dat/users"},
+		{"upper_case", "users/X.SNAP"},
+		{"mixed_case", "users/config.Json"},
+		{"json", "users/config.json"},
+		{"jsonl", "users/events.jsonl"},
+		{"idx", "users/main.idx"},
+		{"index", "users/main.index"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

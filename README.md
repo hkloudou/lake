@@ -756,18 +756,20 @@ A catalog name is one or more segments joined by a single `/`:
   and `..` are not segments;
 - the whole name is at most 128 bytes;
 - names are case-sensitive: `Users` and `users` are two catalogs;
-- `.snap` appears nowhere in the name, in any letter case (`x.snap`,
-  `X.SNAP`, `db.snapshots`).
+- no segment ends in `.snap`, `.dat`, `.json`, `.jsonl`, `.idx` or `.index`,
+  in any letter case (`users/1700000000_5.snap`, `config.JSON/x`).
 
 As a pattern: `[a-zA-Z0-9_][a-zA-Z0-9_.-]*` per segment. The charset needs no
 escaping in a Redis key or in an object path, so the name is used in both
 exactly as written. Sample indicators follow the same rules.
 
-`.snap` is reserved because it is the extension of Lake's snapshot files. A
-catalog's snapshots sit in the folder of its name, beside the folders of the
-catalogs below it (`users/1700000000_5.snap` beside `users/orders/`), and on
-a filesystem one path cannot be a file and a folder at once. With the
-extension reserved, no name segment can ever be a snapshot file's name.
+Those extensions belong to the files Lake keeps in a catalog's folder: `.snap`
+and `.dat` today, the others held back for later use. The files sit beside
+the folders of the catalogs below it (`users/1700000000_5.snap` beside
+`users/orders/`), and on a filesystem one path cannot be a file and a folder
+at once. With the extensions reserved, no name segment can ever be the name
+of one of those files. Elsewhere in a segment they are fine: `db.snapshots`
+and `x.data` are valid.
 
 Segments mean whatever the application decides; Lake compares whole names and
 nothing else. A common layout is `tenant/entity/field` — `acme/c42/orders`,

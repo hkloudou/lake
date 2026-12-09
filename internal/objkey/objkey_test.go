@@ -91,14 +91,18 @@ func TestIsDeltaPath(t *testing.T) {
 	}
 }
 
-// A snapshot's object path is never a valid catalog name. A catalog's
-// snapshots sit in the folder of its name, beside the folders of the catalogs
-// below it, so if a name could equal a snapshot path, a filesystem backend
-// would need one path to be a file and a folder at once.
-func TestSnapPathIsNeverACatalogName(t *testing.T) {
-	for _, name := range []string{"1700000000_42", "1700000000_42-g3"} {
-		if path := SnapPath("users", name); utils.ValidateCatalog(path) == nil {
-			t.Errorf("snapshot path %q is accepted as a catalog name", path)
+// The path of an object Lake stores is never a valid catalog name. A
+// catalog's files sit in the folder of its name, beside the folders of the
+// catalogs below it, so if a name could equal such a path, a filesystem
+// backend would need one path to be a file and a folder at once.
+func TestObjectPathsAreNeverCatalogNames(t *testing.T) {
+	for _, path := range []string{
+		SnapPath("users", "1700000000_42"),
+		SnapPath("users", "1700000000_42-g3"),
+		DeltaPath("users", "0123456789abcdef0123456789abcdef"),
+	} {
+		if utils.ValidateCatalog(path) == nil {
+			t.Errorf("object path %q is accepted as a catalog name", path)
 		}
 	}
 }
