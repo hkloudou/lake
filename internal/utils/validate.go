@@ -21,9 +21,11 @@ var (
 	// so a path maps to a gjson path by replacing "/" with "." and nothing
 	// ever needs escaping.
 	fieldPathRegex = regexp.MustCompile(`^/([a-zA-Z_$][a-zA-Z0-9_$]*(/[a-zA-Z_$][a-zA-Z0-9_$]*)*)?$`)
-	// Catalog (and sample indicator): ASCII segments joined by single "/".
-	// It is used as it is in Redis keys and in object paths, so the charset
-	// is one that needs no escaping in either (":" delimits Redis keys).
+	// Catalog (and sample indicator): segments of ASCII letters, digits, "_",
+	// "." and "-" joined by single "/"; a segment starts with a letter, a
+	// digit or "_", so "." and ".." are never segments. The name is used as
+	// it is in Redis keys and in object paths, so the charset is one that
+	// needs no escaping in either (":" delimits Redis keys).
 	catalogRegex = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.\-]*(/[a-zA-Z0-9_][a-zA-Z0-9_.\-]*)*$`)
 	// Provider / bucket: ParseURI splits on the first "://" and the first
 	// "/", so neither part may contain "/" or ":".

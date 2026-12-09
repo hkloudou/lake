@@ -18,8 +18,9 @@ func TestValidateCatalog_Accepted(t *testing.T) {
 		"a1.b2-c3_d",
 		"tenantA/users",
 		"tenant/sub/leaf",
-		"_users",     // underscore-led segment OK
-		"123-tenant", // digit-led segment OK
+		"_users",          // underscore-led segment OK
+		"_common/c42/a-b", // every allowed character class in one name
+		"123-tenant",      // digit-led segment OK
 		"v3.0.0-alpha.1",
 		strings.Repeat("a", MaxCatalogLen), // exactly at the length cap
 	}
@@ -50,6 +51,7 @@ func TestValidateCatalog_Rejected(t *testing.T) {
 		{"leading_dot", ".tenant"},
 		{"leading_dash_in_segment", "tenant/-users"},
 		{"leading_dot_in_segment", "tenant/.users"},
+		{"dot_dot_segment", "tenant/../users"}, // the name is an object path as it is
 		{"plus", "tenant+users"},
 		{"equals", "tenant=users"},
 		{"at", "tenant@users"},

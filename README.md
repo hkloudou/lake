@@ -694,11 +694,17 @@ and the catalog may be written again immediately from an empty document.
 
 ### Catalog names
 
-A catalog name is one or more segments joined by a single `/`. Each segment
-is ASCII `[a-zA-Z0-9_][a-zA-Z0-9_.-]*`, and the whole name is at most 128
-bytes. Names are case-sensitive: `Users` and `users` are two catalogs. The
-charset needs no escaping in a Redis key or in an object path, so the name is
-used in both exactly as written. Sample indicators follow the same rules.
+A catalog name is one or more segments joined by a single `/`:
+
+- a segment is made of ASCII letters, digits, `_`, `.` and `-`;
+- it starts with a letter, a digit or `_` — never with `.` or `-`, so `.`
+  and `..` are not segments;
+- the whole name is at most 128 bytes;
+- names are case-sensitive: `Users` and `users` are two catalogs.
+
+As a pattern: `[a-zA-Z0-9_][a-zA-Z0-9_.-]*` per segment. The charset needs no
+escaping in a Redis key or in an object path, so the name is used in both
+exactly as written. Sample indicators follow the same rules.
 
 Segments mean whatever the application decides; Lake compares whole names and
 nothing else. A common layout is `tenant/entity/field` — `acme/c42/orders`,
