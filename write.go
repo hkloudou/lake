@@ -125,9 +125,17 @@ func NewWriteHandle(ctx context.Context, req WriteRequest, resolve storage.Resol
 }
 
 // WriteNotify commits a write: allocates a tsSeq and records the delta
-// (carrying handle.URI) in Redis. No storage op — the body is already at
-// handle.URI. Idempotent per handle for an hour: a retry after a lost
-// response returns success without appending a second delta.
+// (carrying handle.URI) in Redis. The body is already at handle.URI.
+// Idempotent per handle for an hour: a retry after a lost response returns
+// success without appending a second delta.
+//
+// The order of writes exists nowhere but in that index, so the committed
+// entry is also written next to the body, as "{catalog}/{tsSeq}.idx": one
+// line, the entry as the index holds it. Lake never reads it back; it is the
+// record a lost index can be rebuilt from. The commit is already visible to
+// readers when that small Put runs. If it fails, WriteNotify returns the
+// error and the caller retries: the same entry comes back and is written
+// again. A nil return means the write is committed and recorded.
 //
 // Handles round-trip through clients Lake does not trust, so the URI's object
 // path must be a delta path of this handle's own Catalog (the catalog, "/", a
@@ -153,8 +161,18 @@ func (c *Client) WriteNotify(ctx context.Context, h *WriteHandle) error {
 	if !objkey.IsDeltaPath(h.Catalog, path) {
 		return fmt.Errorf("handle URI %q is not a delta object of catalog %q", h.URI, h.Catalog)
 	}
-	_, err = c.idx.Notify(ctx, h.Catalog, h.Path, h.MergeType, h.URI)
-	return err
+	tsSeq, member, err := c.idx.Notify(ctx, h.Catalog, h.Path, h.MergeType, h.URI)
+	if err != nil {
+		return err
+	}
+	st, err := c.storageFor(storage.Index, provider, bucket)
+	if err == nil {
+		err = st.Put(ctx, objkey.IndexPath(h.Catalog, tsSeq.String()), []byte(member+"\n"))
+	}
+	if err != nil {
+		return fmt.Errorf("record index entry %s of catalog %s: %w", tsSeq, h.Catalog, err)
+	}
+	return nil
 }
 
 // validateWrite is the single check both NewWriteHandle and WriteNotify apply

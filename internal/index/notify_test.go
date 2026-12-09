@@ -19,14 +19,14 @@ func TestNotifyMemberConsistency_Redis(t *testing.T) {
 	ctx := context.Background()
 	const catalog = "users"
 
-	ts1, err := x.Notify(ctx, catalog, "/profile", MergeTypeRFC7396, "oss://bucket/users/a.dat")
+	ts1, _, err := x.Notify(ctx, catalog, "/profile", MergeTypeRFC7396, "oss://bucket/users/a.dat")
 	if err != nil {
 		t.Fatalf("Notify #1: %v", err)
 	}
-	if _, err := x.Notify(ctx, catalog, "/", MergeTypeReplace, "oss://bucket/users/b.dat"); err != nil {
+	if _, _, err := x.Notify(ctx, catalog, "/", MergeTypeReplace, "oss://bucket/users/b.dat"); err != nil {
 		t.Fatalf("Notify #2: %v", err)
 	}
-	again, err := x.Notify(ctx, catalog, "/profile", MergeTypeRFC7396, "oss://bucket/users/a.dat")
+	again, _, err := x.Notify(ctx, catalog, "/profile", MergeTypeRFC7396, "oss://bucket/users/a.dat")
 	if err != nil || again != ts1 {
 		t.Fatalf("repeat Notify = %v/%v, want the original %v (idempotent)", again, err, ts1)
 	}

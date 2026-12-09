@@ -19,6 +19,9 @@ func TestDeltaAndSnapPathShape(t *testing.T) {
 	if got, want := SnapPath("users", "1700000000_42"), "users/1700000000_42.snap"; got != want {
 		t.Fatalf("SnapPath = %q, want %q", got, want)
 	}
+	if got, want := IndexPath("users", "1700000000_42"), "users/1700000000_42.idx"; got != want {
+		t.Fatalf("IndexPath = %q, want %q", got, want)
+	}
 }
 
 // The catalog goes into the path as it is: object keys are compared byte for
@@ -100,6 +103,7 @@ func TestObjectPathsAreNeverCatalogNames(t *testing.T) {
 		SnapPath("users", "1700000000_42"),
 		SnapPath("users", "1700000000_42-g3"),
 		DeltaPath("users", "0123456789abcdef0123456789abcdef"),
+		IndexPath("users", "1700000000_42"),
 	} {
 		if utils.ValidateCatalog(path) == nil {
 			t.Errorf("object path %q is accepted as a catalog name", path)

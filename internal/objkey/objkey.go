@@ -3,9 +3,9 @@
 // is a complete, portable object locator that any object-store tool can fetch.
 //
 // A path is the catalog as it is, then one file name. The catalog charset
-// (ASCII letters, digits, "_", ".", "-", segments joined by "/") needs no
-// escaping in an object key, and object stores compare keys byte for byte,
-// so nothing is encoded.
+// (ASCII letters, digits, "_", "-", a "." only in front of a segment,
+// segments joined by "/") needs no escaping in an object key, and object
+// stores compare keys byte for byte, so nothing is encoded.
 package objkey
 
 import (
@@ -44,6 +44,11 @@ func IsDeltaPath(catalog, path string) bool {
 // SnapPath: "{catalog}/{stopTsSeq}.snap".
 func SnapPath(catalog, stopTsSeq string) string {
 	return catalog + "/" + stopTsSeq + ".snap"
+}
+
+// IndexPath: "{catalog}/{tsSeq}.idx", the record of one committed write.
+func IndexPath(catalog, tsSeq string) string {
+	return catalog + "/" + tsSeq + ".idx"
 }
 
 // BuildURI assembles "provider://bucket/path".

@@ -12,24 +12,25 @@ const notifyDedupTTL = time.Hour
 
 // Notify allocates a TimeSeqID for an already-uploaded delta and commits it
 // (see notifyScript). A repeat call with the same uri within notifyDedupTTL
-// returns the entry the first call committed.
-func (x *Index) Notify(ctx context.Context, catalog, fieldPath string, mergeType MergeType, uri string) (TimeSeqID, error) {
+// returns the entry the first call committed. member is that entry as the
+// index holds it, the JSON array DecodeDeltaMember reads.
+func (x *Index) Notify(ctx context.Context, catalog, fieldPath string, mergeType MergeType, uri string) (tsSeq TimeSeqID, member string, err error) {
 	res, err := luaNotify.Run(ctx, x.rdb,
 		[]string{x.deltaKey(catalog), x.snapsKey(), x.allocKey(catalog), x.dedupKey(uri)},
 		fieldPath, int(mergeType), uri, catalog, int64(notifyDedupTTL/time.Second),
 	).Slice()
 	if err != nil {
-		return TimeSeqID{}, fmt.Errorf("notify: %w", err)
+		return TimeSeqID{}, "", fmt.Errorf("notify: %w", err)
 	}
-	if len(res) != 2 {
-		return TimeSeqID{}, fmt.Errorf("notify: unexpected reply %v", res)
+	if len(res) == 3 {
+		ts, ok1 := res[0].(int64)
+		seq, ok2 := res[1].(int64)
+		member, ok3 := res[2].(string)
+		if ok1 && ok2 && ok3 {
+			return TimeSeqID{Timestamp: ts, SeqID: seq}, member, nil
+		}
 	}
-	ts, ok1 := res[0].(int64)
-	seq, ok2 := res[1].(int64)
-	if !ok1 || !ok2 {
-		return TimeSeqID{}, fmt.Errorf("notify: unexpected reply %v", res)
-	}
-	return TimeSeqID{Timestamp: ts, SeqID: seq}, nil
+	return TimeSeqID{}, "", fmt.Errorf("notify: unexpected reply %v", res)
 }
 
 // AddSnap publishes the catalog's snap pointer as [tsSeq, uri] — only

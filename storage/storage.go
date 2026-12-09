@@ -33,12 +33,13 @@ type Presigner interface {
 // Kind tells a Resolver which class of object Lake is about to access, so it can
 // route by class — cache snapshots, pick a storage tier, tag metrics — without
 // inspecting the path or relying on bucket naming. Object storage only ever
-// holds these two.
+// holds these three.
 type Kind uint8
 
 const (
 	Delta Kind = iota // a write's body: client-uploaded, read only until a snapshot absorbs it
 	Snap              // a packed checkpoint: read on every read of the catalog
+	Index             // the record of one committed write: written at notify, never read by Lake
 )
 
 // String must stay exhaustive: a future Kind must not be mislabeled as an
@@ -49,6 +50,8 @@ func (k Kind) String() string {
 		return "delta"
 	case Snap:
 		return "snap"
+	case Index:
+		return "index"
 	default:
 		return "kind(" + strconv.Itoa(int(k)) + ")"
 	}

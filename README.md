@@ -22,10 +22,11 @@
   never appears in the index — no pending phase, nothing to roll back. Notify is
   idempotent, so a client retry after a lost response never duplicates a write
 - **📜 RFC Standard** — RFC 7396 (JSON Merge Patch), plus simple field Replace
-- **⚡ One Redis call per commit** — `WriteNotify` is a single Lua call. The
-  seqid space allows 999,999 writes per catalog per second, but that is a
-  bound on numbering: the measured rate is about 13,000 commits per second on
-  one connection to a local Redis (`BenchmarkNotify`)
+- **⚡ One Redis call per commit** — `WriteNotify` orders a write in a single
+  Lua call, then leaves that index entry beside the body with one small
+  object write. The seqid space allows 999,999 writes per catalog per second,
+  but that is a bound on numbering: the Redis step measures about 13,000 per
+  second on one connection to a local Redis (`BenchmarkNotify`)
 - **🧩 Storage-agnostic** — Lake core imports no cloud SDK. You inject one
   `func(kind, provider, bucket) (Storage, error)` resolver; each delta records its
   own `provider://bucket/path` locator, so a catalog's bodies can span buckets/clouds
@@ -112,9 +113,10 @@ They explain what is in the API and — more often — why something is not.
    no custom predicate, no invalidation call — and it is sound only when the
    loader depends on nothing else.
 4. **Two truths, everything else a cache.** Object storage is the truth for
-   bodies, the index Redis is the truth for their order. Snapshots, cached
-   bodies and sample values are rebuildable: losing them costs a recompute,
-   never data.
+   bodies, the index Redis is the truth for their order — and every commit
+   leaves a copy of its index entry beside the body, so the order is on
+   record where the bodies are. Snapshots, cached bodies and sample values
+   are rebuildable: losing them costs a recompute, never data.
 5. **Fixed beats configurable.** Redis keys always start with `lake3`, an
    object path is the catalog name as it is, a Sampler takes no options.
    Every knob is a way for two processes of one deployment to disagree, so a
@@ -225,7 +227,8 @@ func main() {
         log.Fatalf("upload: %s", resp.Status)
     }
 
-    // 4. Notify Lake — records the delta (carrying h.URI). No storage op here.
+    // 4. Notify Lake — records the delta (carrying h.URI) and leaves its index
+    //    entry beside the body.
     if err := client.WriteNotify(ctx, h); err != nil {
         log.Fatal(err)
     }
@@ -320,7 +323,7 @@ caller's job.
 
 Lake core is storage-agnostic — it never imports a cloud SDK. You provide a
 **Resolver** that maps a `(kind, provider, bucket)` to a bucket-scoped
-`storage.Storage` — `kind` (Delta or Snap) lets you route the two object classes
+`storage.Storage` — `kind` (Delta, Snap or Index) lets you route the object classes
 differently. Ready-made backends ship as optional subpackages you use *inside*
 your resolver:
 
@@ -339,7 +342,7 @@ type Storage interface {
 type Presigner interface { // optional; OSS-class only
     PresignPut(ctx context.Context, path string, opts PresignOptions) (PresignedUpload, error)
 }
-type Kind uint8 // Delta | Snap — which object class is being resolved
+type Kind uint8 // Delta | Snap | Index — which object class is being resolved
 type Resolver func(kind Kind, provider, bucket string) (Storage, error)
 ```
 
@@ -407,7 +410,7 @@ name different places.
 |----------|-------------|
 | `NewWriteHandle(ctx, WriteRequest, resolve, opts...) (*WriteHandle, error)` | Reserve a UUID, derive the object path, presign a PUT against `resolve(Delta, Provider, Bucket)` (which must implement `storage.Presigner`). **No Redis op, no Client.** |
 | (caller's HTTP PUT) | The caller uploads the body itself to `handle.Upload.URL` with `handle.Upload.Method` and every `handle.Upload.Headers` entry verbatim. Lake never performs the upload. |
-| `(*Client) WriteNotify(ctx, *WriteHandle) error` | Allocate the tsSeq and atomically record the delta (carrying `handle.URI`). **No storage op.** Idempotent per handle for an hour — safe to retry |
+| `(*Client) WriteNotify(ctx, *WriteHandle) error` | Allocate the tsSeq and atomically record the delta (carrying `handle.URI`), then write that index entry beside the body as `{catalog}/{tsSeq}.idx` — one small `Put` through `resolve(Index, …)`, so the notifying service needs write access to the bucket. Idempotent per handle for an hour: safe to retry, and a failed `Put` is returned so that you do |
 
 ```go
 type WriteRequest struct {
@@ -785,6 +788,7 @@ object path is the catalog name followed by one file name:
 
 ```
 {catalog}/{uuid}.dat               # delta
+{catalog}/{tsSeq}.idx              # index entry of one committed delta
 {catalog}/{stopTsSeq}.snap         # snapshot
 {catalog}/{stopTsSeq}-g{gen}.snap  # snapshot saved after a removal (generation gen)
 ```
@@ -792,12 +796,24 @@ object path is the catalog name followed by one file name:
 Nothing is hashed or encoded, so a bucket can be browsed by catalog. Reads
 never derive a path: they fetch the URI the index entry names.
 
+An `.idx` object sits in the bucket of the delta it commits and holds one
+line, the entry exactly as the index has it:
+
+```
+[1,"\/profile\/name","1700000000_5","oss:\/\/my-bucket\/acme\/c42\/orders\/2d78…6c76.dat"]
+```
+
+That is merge type, field path, tsSeq and the body's URI. The order of writes
+is decided in Redis and nowhere else; these records put it on file next to
+the bodies. Lake writes them and never reads them back.
+
 ### Three-step direct upload
 
 ```
 NewWriteHandle: UUID v4 → object path → resolve(provider, bucket).PresignPut(path)  (NO Redis op, NO Client)
 (the caller PUTs the body to handle.Upload.URL)
-WriteNotify: Lua → dedup by uri (a replay returns the original entry) → monotonic tsSeq alloc; ZADD [mergeType, path, tsSeq, uri]  (NO storage op)
+WriteNotify: Lua → dedup by uri (a replay returns the original entry) → monotonic tsSeq alloc; ZADD [mergeType, path, tsSeq, uri]
+             then Put {catalog}/{tsSeq}.idx = that entry, beside the body
 ```
 
 Because tsSeq is allocated only at notify (after the upload), a slow or aborted
@@ -866,8 +882,10 @@ resolve := cached.Resolver(backends, func(kind storage.Kind, provider, bucket st
     switch kind {
     case storage.Snap:
         return snapCache  // read on every read — always worth caching
-    default:
+    case storage.Delta:
         return deltaCache // optional; return nil for the simplest default (deltas are short-lived)
+    default:
+        return nil // index entries are written once and never read: nothing to cache
     }
 })
 
@@ -1078,16 +1096,19 @@ changes one of them is a design change, not a bug fix.
 - **A shared bucket needs disjoint catalog names.** Object paths are the
   catalog name as it is, so two Lakes writing the same name into one bucket
   overwrite each other's snapshot objects.
-- **The index Redis cannot be rebuilt from object storage.** A body is
-  uploaded before its order is assigned: an object carries its catalog in its
-  path (and, on OSS, its field path and merge type as metadata), but not its
-  tsSeq, nor whether it was ever committed.
-  Lose the index and the bodies remain while their order is gone. Persist it
-  and back it up like a database.
+- **Lake cannot yet rebuild the index Redis from object storage.** Every
+  commit leaves its entry beside the body (`{catalog}/{tsSeq}.idx`), so the
+  order of committed writes is on record, but no call reads those records
+  back. They are also incomplete in two ways: `RemoveDelta` and
+  `DeleteCatalog` leave no record, so a rebuild from them would bring a
+  removed delta or a deleted catalog back; and a write whose `WriteNotify`
+  did not return nil may be in the index without one. Until a rebuild exists,
+  persist the index and back it up like a database.
 - **One Redis primary takes every commit; Redis Cluster is not supported.**
-  The measured rate is about 13,000 commits per second on one connection to a
-  local Redis (`BenchmarkNotify`). The 999,999-per-second seqid space bounds
-  the numbering, not the throughput.
+  The Redis step of a commit measures about 13,000 per second on one
+  connection to a local Redis (`BenchmarkNotify`); each commit then also
+  writes one small object. The 999,999-per-second seqid space bounds the
+  numbering, not the throughput.
 - **Two storage backends ship**, plus memory for tests: Aliyun OSS, and a
   directory tree (`storage/file`) that can hold snapshots only, since a
   filesystem cannot presign an upload. Any other store is a `storage.Storage`
