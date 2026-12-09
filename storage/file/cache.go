@@ -19,11 +19,15 @@ import (
 // record.
 //
 // A snapshot never changes, and only the newest ones of a catalog are ever
-// read, so nothing expires with age. Instead each directory keeps its keep
-// newest snapshots, by the tsSeq in their file names: when an entry is
-// written, the older ones of that directory are deleted. What that cannot
-// reach — the last snapshots of a catalog nobody writes to any more — Sweep
-// removes when the program calls it. Nothing runs in the background.
+// read, so nothing expires with age. Instead each directory keeps the
+// snapshots of its keep newest stop seconds — the "{ts}" of the tsSeq in
+// their file names: when an entry is written, the snapshots of earlier
+// seconds are deleted. Counting seconds, not files, is what keeps the cache
+// useful for a catalog written many times a second: a reader is handed a
+// snapshot when it lists and fetches it a moment later, and by then several
+// newer ones may exist. What trimming cannot reach — the last snapshots of a
+// catalog nobody writes to any more — Sweep removes when the program calls
+// it. Nothing runs in the background.
 //
 // Every file may vanish at any time without harm: a missing or unreadable
 // entry is a miss, answered from the bucket, and a failed write is ignored.
@@ -35,10 +39,11 @@ type Cache struct {
 	flight xsync.SingleFlight[[]byte]
 }
 
-// NewCache returns a Cache under the directory root that keeps the keep
-// newest snapshots of each catalog; keep < 1 keeps all of them. Two is a
-// good number: a reader that listed just before a new snapshot was saved
-// still finds the one it was pointed at. Nothing is created until the first
+// NewCache returns a Cache under the directory root that keeps, for each
+// catalog, the snapshots of its keep newest stop seconds; keep < 1 keeps
+// every snapshot. With 2, a snapshot stays for at least a second after a
+// newer one arrives, however fast they come; a catalog with ten snapshots a
+// second then holds up to twenty of them. Nothing is created until the first
 // entry is stored.
 func NewCache(root string, keep int) *Cache {
 	return &Cache{root: root, keep: keep}
@@ -86,8 +91,9 @@ func (c *Cache) Set(_ context.Context, namespace, key string, data []byte) error
 
 // write makes room in the entry's directory, then stores the entry. The
 // trimming comes first: on a full disk it is what lets the write succeed. A
-// snapshot older than the keep newest already there is not stored at all —
-// the reader that asked for it holds its bytes, and nobody will ask again.
+// snapshot of a second earlier than the keep newest already there is not
+// stored at all — the reader that asked for it holds its bytes, and nobody
+// will ask again.
 func (c *Cache) write(name string, data []byte) error {
 	if !c.trim(filepath.Dir(name), filepath.Base(name)) {
 		return nil
@@ -95,10 +101,12 @@ func (c *Cache) write(name string, data []byte) error {
 	return writeFile(name, data)
 }
 
-// trim deletes the snapshots of dir that would fall outside the keep newest
-// once incoming is there, and reports whether incoming is one of those keep.
-// Only files named like snapshots take part: anything else in the directory,
-// the directories of the catalogs below included, is left alone.
+// trim deletes the snapshots of dir that fall outside the keep newest stop
+// seconds once incoming is there, and reports whether incoming is within
+// them. A second of a later removal generation counts as newer than any of
+// an earlier one. Only files named like snapshots take part: anything else
+// in the directory, the directories of the catalogs below included, is left
+// alone.
 func (c *Cache) trim(dir, incoming string) (store bool) {
 	order, isSnap := objkey.SnapOrder(incoming)
 	if c.keep < 1 || !isSnap {
@@ -108,26 +116,29 @@ func (c *Cache) trim(dir, incoming string) (store bool) {
 	if err != nil {
 		return true // no directory yet: nothing to trim
 	}
-	type snap struct {
-		name  string
-		order [3]uint64
-	}
-	snaps := []snap{{incoming, order}}
+	type second = [2]uint64 // removal generation, stop second
+	of := func(o [3]uint64) second { return second{o[0], o[1]} }
+	seconds := []second{of(order)}
+	others := map[string]second{}
 	for _, e := range entries {
 		if o, ok := objkey.SnapOrder(e.Name()); ok && e.Type().IsRegular() && e.Name() != incoming {
-			snaps = append(snaps, snap{e.Name(), o})
+			others[e.Name()] = of(o)
+			seconds = append(seconds, of(o))
 		}
 	}
-	slices.SortFunc(snaps, func(a, b snap) int { return slices.Compare(b.order[:], a.order[:]) }) // newest first
-	for i, s := range snaps {
-		switch {
-		case s.name == incoming:
-			store = i < c.keep
-		case i >= c.keep:
-			_ = os.Remove(filepath.Join(dir, s.name))
+	slices.SortFunc(seconds, func(a, b second) int { return slices.Compare(b[:], a[:]) }) // newest first
+	seconds = slices.Compact(seconds)
+	if len(seconds) <= c.keep {
+		return true
+	}
+	oldestKept := seconds[c.keep-1]
+	kept := func(s second) bool { return slices.Compare(s[:], oldestKept[:]) >= 0 }
+	for name, s := range others {
+		if !kept(s) {
+			_ = os.Remove(filepath.Join(dir, name))
 		}
 	}
-	return store
+	return kept(of(order))
 }
 
 // Sweep deletes every file under the root that was written more than

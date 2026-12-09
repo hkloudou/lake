@@ -327,7 +327,7 @@ your resolver:
 | Package | Constructor | Presign |
 |---------|-------------|---------|
 | `storage/oss` | `oss.New(oss.Config{...}) → (*Client).Bucket(name)` | ✅ |
-| `storage/file` | `file.New(root) → (*Store).Bucket(name)`; `file.NewCache(root, keep)` as a snapshot cache | ❌ (snapshots) |
+| `storage/file` | `file.New(root) → (*Store).Bucket(name)`; `file.NewCache(root, seconds)` as a snapshot cache | ❌ (snapshots) |
 | `storage/mem` | `mem.New() → (*Store).Bucket(name)` | ❌ (tests) |
 
 ```go
@@ -383,10 +383,14 @@ the way snapshots are used:
   newer one is saved, however long that takes. So nothing expires with age:
   an entry that is there is served.
 - Only the newest snapshots of a catalog are ever read. Each directory keeps
-  that many of them — `2` above — by the tsSeq in their file names, and when
-  an entry is written, the older ones of its directory are deleted. Two
-  rather than one, so that a reader that listed just before a new snapshot
-  was saved still finds the one it was pointed at.
+  the snapshots of its newest stop seconds — `2` of them above — read from
+  the `{ts}` of the tsSeq in their file names, and when an entry is written,
+  the snapshots of earlier seconds are deleted. Seconds are counted, not
+  files, so the cache stays useful for a catalog written many times a
+  second: a reader is handed a snapshot when it lists and fetches it a
+  moment later, and with `2` that snapshot is still there for at least a
+  second after a newer one arrives. A catalog with ten snapshots a second
+  then holds up to twenty of them.
 - `dirCache.Sweep(ctx, 7*24*time.Hour)` clears the whole tree of files
   written longer ago than that. It is the fallback for what trimming cannot
   reach: a catalog nobody writes to any more. Nothing in Lake runs in the
@@ -1135,11 +1139,11 @@ changes one of them is a design change, not a bug fix.
   filesystem cannot presign an upload. Any other store is a `storage.Storage`
   (and `storage.Presigner`) you implement.
 - **The directory cache has no size limit and no timer.** `file.NewCache`
-  keeps a fixed number of snapshots per catalog, and its `Sweep` removes
-  files by age, but only when the program calls it. Until then a catalog
-  that is no longer written keeps its last cached snapshots on disk. Disk
-  use is bounded by the number of catalogs cached and how often you sweep,
-  not by a byte count.
+  keeps the snapshots of a fixed number of seconds per catalog, and its
+  `Sweep` removes files by age, but only when the program calls it. Until
+  then a catalog that is no longer written keeps its last cached snapshots
+  on disk. Disk use is bounded by the number of catalogs cached, how fast
+  they are snapshotted and how often you sweep, not by a byte count.
 - **Object paths carry no hash shard.** All objects of a catalog share its
   name as their key prefix. Object stores partition by key prefix, and OSS's
   own guidance for sustained very high request rates is a randomised prefix;

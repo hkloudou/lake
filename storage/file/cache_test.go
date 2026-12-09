@@ -76,12 +76,13 @@ func TestCache_AnOldEntryIsStillServed(t *testing.T) {
 	}
 }
 
-// TestCache_KeepsTheNewestSnapshotsByTsSeq: a directory keeps its keep newest
-// snapshots, and newest is read from the file names, not from when the files
-// were written: the stop compares as numbers, and a later removal generation
-// outranks any stop of an earlier one. Whatever is not a snapshot of that
-// directory stays where it is.
-func TestCache_KeepsTheNewestSnapshotsByTsSeq(t *testing.T) {
+// TestCache_KeepsTheNewestStopSeconds: a directory keeps the snapshots of
+// its keep newest stop seconds — every snapshot of those seconds, however
+// many — and drops the ones of earlier seconds. The second is read from the
+// file name, not from when the file was written, and a later removal
+// generation outranks any second of an earlier one. Whatever is not a
+// snapshot of that directory stays where it is.
+func TestCache_KeepsTheNewestStopSeconds(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
 	c := NewCache(root, 2)
 	dir := filepath.Join(root, "ns", "users")
@@ -92,20 +93,28 @@ func TestCache_KeepsTheNewestSnapshotsByTsSeq(t *testing.T) {
 		}
 	}
 
-	// Written out of order: the last one written is the oldest snapshot.
-	for _, key := range []string{"users/1700000000_12.snap", "users/1700000000_5.snap", "users/1700000001_1.snap", "users/1699999999_9.snap"} {
+	// Three snapshots within one second and one in the next: two seconds, all
+	// four files stay.
+	for _, key := range []string{"users/1700000000_12.snap", "users/1700000000_5.snap", "users/1700000001_1.snap", "users/1700000000_7.snap"} {
 		set(key)
 	}
-	if got, want := files(t, dir), []string{"1700000000_12.snap", "1700000001_1.snap"}; !slices.Equal(got, want) {
-		t.Fatalf("after four snapshots: %v, want the two newest %v", got, want)
+	want := []string{"1700000000_12.snap", "1700000000_5.snap", "1700000000_7.snap", "1700000001_1.snap"}
+	if got := files(t, dir); !slices.Equal(got, want) {
+		t.Fatalf("two seconds of snapshots: %v, want all of %v", got, want)
+	}
+
+	// A third second arrives: the whole oldest second goes.
+	set("users/1700000002_1.snap")
+	if got, want := files(t, dir), []string{"1700000001_1.snap", "1700000002_1.snap"}; !slices.Equal(got, want) {
+		t.Fatalf("after a third second: %v, want %v", got, want)
 	}
 
 	// Not snapshots of this directory: a delta, and a catalog below.
 	set("users/0123456789abcdef0123456789abcdef.dat")
 	set("users/orders/1_1.snap")
-	// A snapshot of a later removal generation outranks both, whatever its stop.
+	// A snapshot of a later removal generation outranks both seconds, whatever its stop.
 	set("users/1700000000_3-g1.snap")
-	want := []string{"0123456789abcdef0123456789abcdef.dat", "1700000000_3-g1.snap", "1700000001_1.snap", "orders"}
+	want = []string{"0123456789abcdef0123456789abcdef.dat", "1700000000_3-g1.snap", "1700000002_1.snap", "orders"}
 	if got := files(t, dir); !slices.Equal(got, want) {
 		t.Fatalf("after the generation-1 snapshot: %v, want %v", got, want)
 	}
@@ -114,27 +123,31 @@ func TestCache_KeepsTheNewestSnapshotsByTsSeq(t *testing.T) {
 	}
 }
 
-// TestCache_AnOlderSnapshotIsNotStored: a reader that still holds an older
-// pointer gets its snapshot from the bucket, and the cache does not take it
-// in: it is not among the newest, and it must not push a newer one out.
-func TestCache_AnOlderSnapshotIsNotStored(t *testing.T) {
+// TestCache_ASnapshotOfAnEarlierSecondIsNotStored: a reader that still holds
+// a pointer from an earlier second gets its snapshot from the bucket, and
+// the cache does not take it in: it must not push a newer second out. An
+// older snapshot of a second that is kept is stored like any other.
+func TestCache_ASnapshotOfAnEarlierSecondIsNotStored(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
 	c := NewCache(root, 1)
-	if err := c.Set(ctx, "ns", "users/5_1.snap", []byte("newest")); err != nil {
+	if err := c.Set(ctx, "ns", "users/5_2.snap", []byte("newest")); err != nil {
 		t.Fatal(err)
 	}
 	loads := 0
 	for range 2 {
 		got, err := c.Take(ctx, "ns", "users/3_1.snap", func() ([]byte, error) { loads++; return []byte("older"), nil })
 		if err != nil || string(got) != "older" {
-			t.Fatalf("Take of the older snapshot = %q, %v", got, err)
+			t.Fatalf("Take of the earlier second = %q, %v", got, err)
 		}
 	}
 	if loads != 2 {
-		t.Errorf("the older snapshot was loaded %d times, want 2: it is not kept", loads)
+		t.Errorf("the snapshot of the earlier second was loaded %d times, want 2: it is not kept", loads)
 	}
-	if got := files(t, filepath.Join(root, "ns", "users")); !slices.Equal(got, []string{"5_1.snap"}) {
-		t.Fatalf("directory = %v, want only the newest snapshot", got)
+	if err := c.Set(ctx, "ns", "users/5_1.snap", []byte("same second")); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := files(t, filepath.Join(root, "ns", "users")), []string{"5_1.snap", "5_2.snap"}; !slices.Equal(got, want) {
+		t.Fatalf("directory = %v, want the two snapshots of the kept second %v", got, want)
 	}
 }
 
