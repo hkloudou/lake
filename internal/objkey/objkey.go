@@ -10,6 +10,7 @@ package objkey
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -44,6 +45,36 @@ func IsDeltaPath(catalog, path string) bool {
 // SnapPath: "{catalog}/{stopTsSeq}.snap".
 func SnapPath(catalog, stopTsSeq string) string {
 	return catalog + "/" + stopTsSeq + ".snap"
+}
+
+// SnapOrder reads the file name of a snapshot — "{ts}_{seq}.snap", or
+// "{ts}_{seq}-g{gen}.snap" for one saved after a removal — and returns the
+// key that orders the snapshots of one catalog from oldest to newest: the
+// removal generation first, then the stop. A snapshot of an earlier
+// generation can never become current again, whatever its stop, so it sorts
+// below every snapshot of a later one. ok is false for any other name.
+func SnapOrder(fileName string) (order [3]uint64, ok bool) {
+	name, isSnap := strings.CutSuffix(fileName, ".snap")
+	if !isSnap {
+		return order, false
+	}
+	stop, gen, hasGen := strings.Cut(name, "-g")
+	ts, seq, hasSeq := strings.Cut(stop, "_")
+	if !hasSeq {
+		return order, false
+	}
+	parts := []string{"0", ts, seq}
+	if hasGen {
+		parts[0] = gen
+	}
+	for i, p := range parts {
+		n, err := strconv.ParseUint(p, 10, 64)
+		if err != nil || (len(p) > 1 && p[0] == '0') || p[0] == '+' {
+			return [3]uint64{}, false
+		}
+		order[i] = n
+	}
+	return order, true
 }
 
 // BuildURI assembles "provider://bucket/path".

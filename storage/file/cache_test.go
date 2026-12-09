@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -22,11 +23,25 @@ func age(t *testing.T, name string, d time.Duration) {
 	}
 }
 
+// files lists the names in a cache directory, sorted.
+func files(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
+}
+
 // TestCache_ReadThroughThenHit: a miss runs the loader once and stores the
 // bytes at root/namespace/key; after that the loader is not needed.
 func TestCache_ReadThroughThenHit(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
-	c := NewCache(root, time.Hour)
+	c := NewCache(root, 2)
 	loads := 0
 	load := func() ([]byte, error) { loads++; return []byte(`{"a":1}`), nil }
 
@@ -45,79 +60,181 @@ func TestCache_ReadThroughThenHit(t *testing.T) {
 	}
 }
 
-// TestCache_ExpiredEntryIsReloaded: an entry older than ttl is not served;
-// the loader runs again and the file is fresh afterwards.
-func TestCache_ExpiredEntryIsReloaded(t *testing.T) {
+// TestCache_AnOldEntryIsStillServed: a snapshot does not go stale with age.
+// One cached long ago is the catalog's current snapshot until a newer one is
+// saved, so it is served without asking the bucket.
+func TestCache_AnOldEntryIsStillServed(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
-	c := NewCache(root, time.Hour)
-	if err := c.Set(ctx, "ns", "users/1_1.snap", []byte("old")); err != nil {
+	c := NewCache(root, 2)
+	if err := c.Set(ctx, "ns", "users/1_1.snap", []byte("current")); err != nil {
 		t.Fatal(err)
 	}
-	onDisk := filepath.Join(root, "ns", "users", "1_1.snap")
-	age(t, onDisk, 2*time.Hour)
-
-	got, err := c.Take(ctx, "ns", "users/1_1.snap", func() ([]byte, error) { return []byte("new"), nil })
-	if err != nil || string(got) != "new" {
-		t.Fatalf("Take of an expired entry = %q, %v; want the reloaded bytes", got, err)
-	}
-	if data, _ := os.ReadFile(onDisk); string(data) != "new" {
-		t.Fatalf("cache file after the reload = %q", data)
-	}
-	if got, err := c.Take(ctx, "ns", "users/1_1.snap", func() ([]byte, error) { return nil, errors.New("unexpected load") }); err != nil || string(got) != "new" {
-		t.Fatalf("Take after the reload = %q, %v", got, err)
+	age(t, filepath.Join(root, "ns", "users", "1_1.snap"), 1000*time.Hour)
+	got, err := c.Take(ctx, "ns", "users/1_1.snap", func() ([]byte, error) { return nil, errors.New("unexpected load") })
+	if err != nil || string(got) != "current" {
+		t.Fatalf("Take = %q, %v; want the cached snapshot", got, err)
 	}
 }
 
-// TestCache_WriteDropsExpiredNeighbours: storing an entry deletes the expired
-// files of its own directory — the older snapshots of the same catalog — and
-// nothing else: not the files still within ttl, not the directory of a
-// catalog below it.
-func TestCache_WriteDropsExpiredNeighbours(t *testing.T) {
+// TestCache_KeepsTheNewestSnapshotsByTsSeq: a directory keeps its keep newest
+// snapshots, and newest is read from the file names, not from when the files
+// were written: the stop compares as numbers, and a later removal generation
+// outranks any stop of an earlier one. Whatever is not a snapshot of that
+// directory stays where it is.
+func TestCache_KeepsTheNewestSnapshotsByTsSeq(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
-	c := NewCache(root, time.Hour)
-	for _, key := range []string{"users/1_1.snap", "users/2_1.snap", "users/orders/1_1.snap"} {
+	c := NewCache(root, 2)
+	dir := filepath.Join(root, "ns", "users")
+	set := func(key string) {
+		t.Helper()
+		if err := c.Set(ctx, "ns", key, []byte("x")); err != nil {
+			t.Fatalf("Set %s: %v", key, err)
+		}
+	}
+
+	// Written out of order: the last one written is the oldest snapshot.
+	for _, key := range []string{"users/1700000000_12.snap", "users/1700000000_5.snap", "users/1700000001_1.snap", "users/1699999999_9.snap"} {
+		set(key)
+	}
+	if got, want := files(t, dir), []string{"1700000000_12.snap", "1700000001_1.snap"}; !slices.Equal(got, want) {
+		t.Fatalf("after four snapshots: %v, want the two newest %v", got, want)
+	}
+
+	// Not snapshots of this directory: a delta, and a catalog below.
+	set("users/0123456789abcdef0123456789abcdef.dat")
+	set("users/orders/1_1.snap")
+	// A snapshot of a later removal generation outranks both, whatever its stop.
+	set("users/1700000000_3-g1.snap")
+	want := []string{"0123456789abcdef0123456789abcdef.dat", "1700000000_3-g1.snap", "1700000001_1.snap", "orders"}
+	if got := files(t, dir); !slices.Equal(got, want) {
+		t.Fatalf("after the generation-1 snapshot: %v, want %v", got, want)
+	}
+	if got := files(t, filepath.Join(dir, "orders")); !slices.Equal(got, []string{"1_1.snap"}) {
+		t.Fatalf("the catalog below was touched: %v", got)
+	}
+}
+
+// TestCache_AnOlderSnapshotIsNotStored: a reader that still holds an older
+// pointer gets its snapshot from the bucket, and the cache does not take it
+// in: it is not among the newest, and it must not push a newer one out.
+func TestCache_AnOlderSnapshotIsNotStored(t *testing.T) {
+	root, ctx := t.TempDir(), context.Background()
+	c := NewCache(root, 1)
+	if err := c.Set(ctx, "ns", "users/5_1.snap", []byte("newest")); err != nil {
+		t.Fatal(err)
+	}
+	loads := 0
+	for range 2 {
+		got, err := c.Take(ctx, "ns", "users/3_1.snap", func() ([]byte, error) { loads++; return []byte("older"), nil })
+		if err != nil || string(got) != "older" {
+			t.Fatalf("Take of the older snapshot = %q, %v", got, err)
+		}
+	}
+	if loads != 2 {
+		t.Errorf("the older snapshot was loaded %d times, want 2: it is not kept", loads)
+	}
+	if got := files(t, filepath.Join(root, "ns", "users")); !slices.Equal(got, []string{"5_1.snap"}) {
+		t.Fatalf("directory = %v, want only the newest snapshot", got)
+	}
+}
+
+// TestCache_KeepBelowOneKeepsAll: with keep < 1 nothing is ever trimmed.
+func TestCache_KeepBelowOneKeepsAll(t *testing.T) {
+	root, ctx := t.TempDir(), context.Background()
+	c := NewCache(root, 0)
+	for _, key := range []string{"users/1_1.snap", "users/2_1.snap", "users/3_1.snap"} {
 		if err := c.Set(ctx, "ns", key, []byte("x")); err != nil {
 			t.Fatal(err)
 		}
 	}
-	dir := filepath.Join(root, "ns", "users")
-	age(t, filepath.Join(dir, "1_1.snap"), 2*time.Hour)
-	age(t, filepath.Join(dir, "orders", "1_1.snap"), 2*time.Hour)
-
-	if err := c.Set(ctx, "ns", "users/3_1.snap", []byte("x")); err != nil {
-		t.Fatal(err)
-	}
-	exists := func(parts ...string) bool {
-		_, err := os.Stat(filepath.Join(append([]string{dir}, parts...)...))
-		return err == nil
-	}
-	if exists("1_1.snap") {
-		t.Error("the expired snapshot next to the new one was kept")
-	}
-	if !exists("2_1.snap") || !exists("3_1.snap") {
-		t.Error("an entry within ttl was deleted")
-	}
-	if !exists("orders", "1_1.snap") {
-		t.Error("a file of another directory was deleted")
+	if got := files(t, filepath.Join(root, "ns", "users")); len(got) != 3 {
+		t.Fatalf("directory = %v, want all three", got)
 	}
 }
 
-// TestCache_NoTTLKeepsEverything: with ttl <= 0 an old entry is served and
-// nothing is ever deleted.
-func TestCache_NoTTLKeepsEverything(t *testing.T) {
+// TestCache_TrimsEvenWhenTheWriteFails: the trimming comes before the write,
+// so a directory that cannot take the new entry — a full disk — still loses
+// its surplus snapshots, which is what makes room again.
+func TestCache_TrimsEvenWhenTheWriteFails(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
-	c := NewCache(root, 0)
-	if err := c.Set(ctx, "ns", "users/1_1.snap", []byte("old")); err != nil {
+	c := NewCache(root, 1)
+	if err := c.Set(ctx, "ns", "users/1_1.snap", []byte("x")); err != nil {
 		t.Fatal(err)
 	}
-	onDisk := filepath.Join(root, "ns", "users", "1_1.snap")
-	age(t, onDisk, 1000*time.Hour)
-	if err := c.Set(ctx, "ns", "users/2_1.snap", []byte("new")); err != nil {
+	dir := filepath.Join(root, "ns", "users")
+	// A directory sits where the new entry's file should go: the write fails.
+	if err := os.Mkdir(filepath.Join(dir, "2_1.snap"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	got, err := c.Take(ctx, "ns", "users/1_1.snap", func() ([]byte, error) { return nil, errors.New("unexpected load") })
-	if err != nil || string(got) != "old" {
-		t.Fatalf("Take = %q, %v; want the old entry", got, err)
+	if err := c.Set(ctx, "ns", "users/2_1.snap", []byte("x")); err == nil {
+		t.Fatal("the write was expected to fail")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "1_1.snap")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the surplus snapshot survived a failed write: %v", err)
+	}
+}
+
+// TestCache_Sweep: a sweep reaches every directory, the ones nothing is
+// written to any more included. It deletes what was written longer ago than
+// the given age, keeps the rest, and reports what it removed and how many
+// bytes remain.
+func TestCache_Sweep(t *testing.T) {
+	root, ctx := t.TempDir(), context.Background()
+	c := NewCache(root, 2)
+	for key, body := range map[string]string{
+		"idle/1_1.snap":         "gone-1",
+		"idle/nested/1_1.snap":  "gone-2",
+		"busy/1_1.snap":         "gone-3",
+		"busy/2_1.snap":         "kept-12345",
+		"other/deep/a/1_1.snap": "kept-1",
+	} {
+		if err := c.Set(ctx, "oss/snaps", key, []byte(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	base := filepath.Join(root, "oss", "snaps")
+	for _, old := range []string{"idle/1_1.snap", "idle/nested/1_1.snap", "busy/1_1.snap"} {
+		age(t, filepath.Join(base, filepath.FromSlash(old)), 2*time.Hour)
+	}
+
+	removed, remaining, err := c.Sweep(ctx, time.Hour)
+	if err != nil || removed != 3 || remaining != int64(len("kept-12345")+len("kept-1")) {
+		t.Fatalf("Sweep = %d removed, %d bytes remaining, %v; want 3 removed and 16 bytes", removed, remaining, err)
+	}
+	for key, want := range map[string]bool{
+		"idle/1_1.snap": false, "idle/nested/1_1.snap": false, "busy/1_1.snap": false,
+		"busy/2_1.snap": true, "other/deep/a/1_1.snap": true,
+	} {
+		_, err := os.Stat(filepath.Join(base, filepath.FromSlash(key)))
+		if (err == nil) != want {
+			t.Errorf("%s exists = %v, want %v", key, err == nil, want)
+		}
+	}
+}
+
+// TestCache_SweepEdges: without an age a sweep only measures; a cache that
+// was never written to is empty, not an error; a cancelled context stops it.
+func TestCache_SweepEdges(t *testing.T) {
+	root, ctx := t.TempDir(), context.Background()
+
+	c := NewCache(root, 2)
+	if err := c.Set(ctx, "ns", "users/1_1.snap", []byte("12345")); err != nil {
+		t.Fatal(err)
+	}
+	age(t, filepath.Join(root, "ns", "users", "1_1.snap"), 1000*time.Hour)
+	if removed, remaining, err := c.Sweep(ctx, 0); err != nil || removed != 0 || remaining != 5 {
+		t.Fatalf("Sweep without an age = %d removed, %d bytes, %v; want 0 removed, 5 bytes", removed, remaining, err)
+	}
+
+	never := NewCache(filepath.Join(root, "never-created"), 2)
+	if removed, remaining, err := never.Sweep(ctx, time.Hour); err != nil || removed != 0 || remaining != 0 {
+		t.Fatalf("Sweep of a missing root = %d, %d, %v; want an empty result", removed, remaining, err)
+	}
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, _, err := c.Sweep(cancelled, time.Hour); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Sweep with a cancelled context = %v, want context.Canceled", err)
 	}
 }
 
@@ -126,10 +243,10 @@ func TestCache_NoTTLKeepsEverything(t *testing.T) {
 func TestCache_LoaderErrorIsNotStored(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
 	sentinel := errors.New("bucket unavailable")
-	if _, err := NewCache(root, time.Hour).Take(ctx, "ns", "k", func() ([]byte, error) { return nil, sentinel }); !errors.Is(err, sentinel) {
+	if _, err := NewCache(root, 2).Take(ctx, "ns", "users/1_1.snap", func() ([]byte, error) { return nil, sentinel }); !errors.Is(err, sentinel) {
 		t.Fatalf("err = %v, want the loader's error", err)
 	}
-	if _, err := os.Stat(filepath.Join(root, "ns", "k")); !errors.Is(err, fs.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(root, "ns", "users", "1_1.snap")); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("a failed load left an entry in the cache: %v", err)
 	}
 }
@@ -138,7 +255,7 @@ func TestCache_LoaderErrorIsNotStored(t *testing.T) {
 // while it is being loaded wait for that load instead of starting their own.
 func TestCache_ConcurrentMissSharesTheLoad(t *testing.T) {
 	ctx := context.Background()
-	c := NewCache(t.TempDir(), time.Hour)
+	c := NewCache(t.TempDir(), 2)
 	var loads atomic.Int32
 	entered, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
@@ -151,7 +268,7 @@ func TestCache_ConcurrentMissSharesTheLoad(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {
-			if got, err := c.Take(ctx, "ns", "k", load); err != nil || string(got) != "v" {
+			if got, err := c.Take(ctx, "ns", "users/1_1.snap", load); err != nil || string(got) != "v" {
 				t.Errorf("Take = %q, %v", got, err)
 			}
 		})
@@ -172,7 +289,7 @@ func TestCache_ConcurrentMissSharesTheLoad(t *testing.T) {
 // leave the cache directory.
 func TestCache_RefusesPathsOutsideTheRoot(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
-	c := NewCache(root, time.Hour)
+	c := NewCache(root, 2)
 	for _, tc := range []struct{ namespace, key string }{
 		{"ns", "../outside"},
 		{"..", "outside"},
@@ -192,101 +309,15 @@ func TestCache_RefusesPathsOutsideTheRoot(t *testing.T) {
 	}
 }
 
-// TestCache_WriteCleansEvenWhenItFails: the cleaning comes before the write,
-// so a directory that cannot take the new entry — a full disk — still loses
-// its expired files, which is what makes room again.
-func TestCache_WriteCleansEvenWhenItFails(t *testing.T) {
-	root, ctx := t.TempDir(), context.Background()
-	c := NewCache(root, time.Hour)
-	if err := c.Set(ctx, "ns", "users/1_1.snap", []byte("x")); err != nil {
-		t.Fatal(err)
-	}
-	dir := filepath.Join(root, "ns", "users")
-	age(t, filepath.Join(dir, "1_1.snap"), 2*time.Hour)
-	// A directory sits where the new entry's file should go: the write fails.
-	if err := os.Mkdir(filepath.Join(dir, "2_1.snap"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := c.Set(ctx, "ns", "users/2_1.snap", []byte("x")); err == nil {
-		t.Fatal("the write was expected to fail")
-	}
-	if _, err := os.Stat(filepath.Join(dir, "1_1.snap")); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("the expired entry survived a failed write: %v", err)
-	}
-}
-
-// TestCache_Sweep: a sweep reaches every directory, the ones nothing is
-// written to any more included. It deletes the expired files, keeps the
-// rest, and reports what it removed and how many bytes remain.
-func TestCache_Sweep(t *testing.T) {
-	root, ctx := t.TempDir(), context.Background()
-	c := NewCache(root, time.Hour)
-	for key, body := range map[string]string{
-		"idle/1_1.snap":         "gone-1",
-		"idle/nested/1_1.snap":  "gone-2",
-		"busy/1_1.snap":         "gone-3",
-		"busy/2_1.snap":         "kept-12345",
-		"other/deep/a/1_1.snap": "kept-1",
-	} {
-		if err := c.Set(ctx, "oss/snaps", key, []byte(body)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	base := filepath.Join(root, "oss", "snaps")
-	for _, old := range []string{"idle/1_1.snap", "idle/nested/1_1.snap", "busy/1_1.snap"} {
-		age(t, filepath.Join(base, filepath.FromSlash(old)), 2*time.Hour)
-	}
-
-	removed, remaining, err := c.Sweep(ctx)
-	if err != nil || removed != 3 || remaining != int64(len("kept-12345")+len("kept-1")) {
-		t.Fatalf("Sweep = %d removed, %d bytes remaining, %v; want 3 removed and 16 bytes", removed, remaining, err)
-	}
-	for key, want := range map[string]bool{
-		"idle/1_1.snap": false, "idle/nested/1_1.snap": false, "busy/1_1.snap": false,
-		"busy/2_1.snap": true, "other/deep/a/1_1.snap": true,
-	} {
-		_, err := os.Stat(filepath.Join(base, filepath.FromSlash(key)))
-		if (err == nil) != want {
-			t.Errorf("%s exists = %v, want %v", key, err == nil, want)
-		}
-	}
-}
-
-// TestCache_SweepEdges: without a ttl a sweep only measures; a cache that
-// was never written to is empty, not an error; a cancelled context stops it.
-func TestCache_SweepEdges(t *testing.T) {
-	root, ctx := t.TempDir(), context.Background()
-
-	forever := NewCache(root, 0)
-	if err := forever.Set(ctx, "ns", "users/1_1.snap", []byte("12345")); err != nil {
-		t.Fatal(err)
-	}
-	age(t, filepath.Join(root, "ns", "users", "1_1.snap"), 1000*time.Hour)
-	if removed, remaining, err := forever.Sweep(ctx); err != nil || removed != 0 || remaining != 5 {
-		t.Fatalf("Sweep without a ttl = %d removed, %d bytes, %v; want 0 removed, 5 bytes", removed, remaining, err)
-	}
-
-	never := NewCache(filepath.Join(root, "never-created"), time.Hour)
-	if removed, remaining, err := never.Sweep(ctx); err != nil || removed != 0 || remaining != 0 {
-		t.Fatalf("Sweep of a missing root = %d, %d, %v; want an empty result", removed, remaining, err)
-	}
-
-	cancelled, cancel := context.WithCancel(ctx)
-	cancel()
-	if _, _, err := NewCache(root, time.Hour).Sweep(cancelled); !errors.Is(err, context.Canceled) {
-		t.Fatalf("Sweep with a cancelled context = %v, want context.Canceled", err)
-	}
-}
-
 // TestCache_DeletesBesideReadersAreOnlyMisses: files vanish under the
-// readers' feet — entries expire almost at once, and both the writes and a
-// sweep running in a loop delete them — yet every Take returns the whole,
-// right bytes and no error. A deleted file is a miss, never a conflict.
+// readers' feet — newer snapshots keep arriving and push the older ones out,
+// and a sweep running in a loop deletes whatever it finds — yet every Take
+// returns the whole, right bytes and no error. A deleted file is a miss,
+// never a conflict.
 func TestCache_DeletesBesideReadersAreOnlyMisses(t *testing.T) {
 	ctx := context.Background()
-	c := NewCache(t.TempDir(), time.Millisecond)
-	keys := []string{"a/1_1.snap", "a/2_1.snap", "b/1_1.snap", "b/c/1_1.snap"}
+	c := NewCache(t.TempDir(), 2)
+	keys := []string{"a/1_1.snap", "a/2_1.snap", "a/3_1.snap", "a/4_1.snap", "b/1_1.snap", "b/c/1_1.snap"}
 	body := func(key string) []byte { return bytes.Repeat([]byte(key+"|"), 4096) } // ~50 KB each
 
 	var (
@@ -305,7 +336,7 @@ func TestCache_DeletesBesideReadersAreOnlyMisses(t *testing.T) {
 	}
 	wg.Go(func() {
 		for running() {
-			n, _, err := c.Sweep(ctx)
+			n, _, err := c.Sweep(ctx, time.Millisecond)
 			if err != nil {
 				t.Errorf("Sweep: %v", err)
 				return

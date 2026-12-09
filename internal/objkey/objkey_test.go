@@ -1,6 +1,8 @@
 package objkey
 
 import (
+	"path"
+	"slices"
 	"testing"
 
 	"github.com/hkloudou/lake/v3/internal/utils"
@@ -103,6 +105,46 @@ func TestObjectPathsAreNeverCatalogNames(t *testing.T) {
 	} {
 		if utils.ValidateCatalog(path) == nil {
 			t.Errorf("object path %q is accepted as a catalog name", path)
+		}
+	}
+}
+
+// SnapOrder is how a snapshot cache tells which of a catalog's snapshots are
+// the newest. It must read every name a save can produce, order stops by
+// number and not by spelling, and put a later removal generation above an
+// earlier one whatever the stops are.
+func TestSnapOrder(t *testing.T) {
+	oldestToNewest := []string{
+		"9_1.snap",
+		"1700000000_5.snap",
+		"1700000000_12.snap", // 12 > 5, though "12" sorts before "5" as text
+		"1700000001_1.snap",
+		"1700000000_3-g1.snap", // a later generation outranks any stop of an earlier one
+		"1700000001_1-g1.snap",
+		"1700000000_1-g10.snap", // generation 10 > 2 by number
+	}
+	var prev [3]uint64
+	for i, name := range oldestToNewest {
+		order, ok := SnapOrder(name)
+		if !ok {
+			t.Fatalf("SnapOrder(%q) not recognised", name)
+		}
+		if i > 0 && slices.Compare(prev[:], order[:]) >= 0 {
+			t.Errorf("%q does not sort above %q", name, oldestToNewest[i-1])
+		}
+		prev = order
+	}
+	// What SnapPath renders is what SnapOrder reads.
+	if _, ok := SnapOrder(path.Base(SnapPath("acme/c42", "1700000000_42-g3"))); !ok {
+		t.Error("the file name SnapPath renders is not recognised")
+	}
+	for _, other := range []string{
+		"0123456789abcdef0123456789abcdef.dat", "1700000000_5", "1700000000.snap", "_5.snap",
+		"1700000000_.snap", "x_5.snap", "1700000000_5-g.snap", "1700000000_5-gx.snap",
+		"01_5.snap", "+1_5.snap", "1_-5.snap", ".put.123", "",
+	} {
+		if _, ok := SnapOrder(other); ok {
+			t.Errorf("SnapOrder(%q) was recognised as a snapshot", other)
 		}
 	}
 }
