@@ -474,9 +474,11 @@ A `Read*` call takes the `ListResult` through four steps:
    bodies (`resolve(Delta, …).Get`, at most 10 in flight) load concurrently;
    the first failure cancels the rest. A 0-byte object is an error naming the
    delta's tsSeq (the client uploaded nothing — unblock with `RemoveDelta`).
-2. **Memoise.** Fetched bodies are kept on the `ListResult`, so reading the
-   same `ListResult` again — or handing it to a `Sampler` loader that reads it
-   — fetches nothing twice.
+2. **Memoise.** Fetched delta bodies are kept on the `ListResult`, so reading
+   the same `ListResult` again — or handing it to a `Sampler` loader that
+   reads it — fetches no delta twice. The snapshot body is not kept: each
+   `Read*` call fetches it again (from cache when the policy caches `Snap`).
+   A `ListResult` is not safe for concurrent `Read*` calls.
 3. **Merge** in score order, `Replace` then `RFC 7396` as recorded. The result
    never aliases a cached body, so callers may mutate it.
 4. **Snapshot.** With `WithSnapTarget` set and at least `WithSnapMinDeltas`
@@ -574,8 +576,11 @@ and the catalog may be written again immediately from an empty document.
   `$`, no leading digit, no `.` (so `/` is the only separator and a path maps
   to a gjson path with nothing to escape)
 - `/` alone means the whole document
-- New writes cap the path at 512 bytes (it is recorded verbatim in every
-  delta's index entry); reads accept longer paths recorded before the cap
+- At most 512 bytes (it is recorded verbatim in every delta's index entry)
+- Reads apply the same rules to the paths recorded in the index: an entry
+  whose path breaks them (over the cap, or a dotted segment recorded before
+  dots were forbidden) fails that catalog's `List`. The error quotes the
+  entry, tsSeq included, so it can be removed with `RemoveDelta`
 
 ### Storage URI
 
@@ -619,6 +624,8 @@ An aborted write leaves at most one orphaned object.
 
 {prefix}:s              Hash  # snap — deployment-wide, field = catalog
   value  = [tsSeq, uri]                 (JSON array; HSCAN drives IterateSnaps)
+  field "{catalog}:rg" = removal generation (integer; absent until the first
+  RemoveDelta / DeleteCatalog, read as "0"; IterateSnaps skips these fields)
 
 {prefix}:m:{indicator}  Hash  # sample (memo) — per-indicator, field = catalog
   value  = [score, updatedAt, removeGen, data]  (score = data version, updatedAt = compute time)

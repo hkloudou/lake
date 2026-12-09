@@ -122,8 +122,8 @@ func TestMergeRootReplaceDoesNotAliasBody(t *testing.T) {
 // TestMergeRFC7396LiteralDoesNotAliasBody: evanphx MergePatch returns the
 // patch slice ITSELF when the patch body is a non-object literal (null /
 // number / string / bool). The engine must never hand that alias to the
-// caller (who may mutate it) nor treat it as an owned buffer for in-place
-// splices — either would corrupt the Body retained on the ListResult.
+// caller (who may mutate it) — that would corrupt the Body retained on the
+// ListResult.
 func TestMergeRFC7396LiteralDoesNotAliasBody(t *testing.T) {
 	for _, lit := range []string{`null`, `5`, `"hello"`, `true`} {
 		body := []byte(lit)

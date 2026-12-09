@@ -8,8 +8,8 @@ import (
 )
 
 // A single unappliable delta fails the whole merge (it is replayed on every
-// read). The error must name the offending delta — tsSeq and uuid — so an
-// operator can locate and remove it. This is the only recovery handle today.
+// read). The error must name the offending delta — tsSeq and uri — so an
+// operator can locate it and remove it with RemoveDelta.
 func TestMerge_ErrorIdentifiesOffendingDelta(t *testing.T) {
 	entries := []index.DeltaInfo{
 		{MergeType: index.MergeTypeReplace, Path: "/ok", Body: []byte(`"v"`),

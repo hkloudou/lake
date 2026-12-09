@@ -110,8 +110,8 @@ func BenchmarkRead(b *testing.B) {
 	}
 }
 
-// BenchmarkSampleHit measures the memoised sample fast path (pipelined probe,
-// cache hit, no loader run).
+// BenchmarkSampleHit measures the memoised sample fast path (one HGET, cache
+// hit, no loader run).
 func BenchmarkSampleHit(b *testing.B) {
 	c, ctx := benchClient(b, 3)
 	sampler := NewSampler[int]("bench-ind", func(lr *ListResult) (int, error) {
@@ -153,7 +153,7 @@ func BenchmarkMerge50(b *testing.B) {
 }
 
 // BenchmarkMerge50Scoped measures a 50-delta chain of FIELD-scoped writes on
-// a larger document — the shape where the owned-buffer in-place path pays.
+// a larger document, where each write splices one field of a big buffer.
 func BenchmarkMerge50Scoped(b *testing.B) {
 	var doc []byte
 	doc = append(doc, '{')

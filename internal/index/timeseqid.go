@@ -18,9 +18,9 @@ type TimeSeqID struct {
 // Example: ts=1700000000, seqid=123 → 1700000000.000123.
 //
 // This is the single Go mirror of the score the notify Lua computes
-// server-side (writer_atomic.go: ts + seqid/1e6). The zset is ordered by the
-// Lua-computed score and the read path recomputes it here, so the two MUST
-// stay bit-identical — DecodeDeltaMember rejects any mismatch, and
+// server-side (notifyScript in script.go: ts + seq/1e6). The zset is ordered
+// by the Lua-computed score and the read path recomputes it here, so the two
+// MUST stay bit-identical — DecodeDeltaMember rejects any mismatch, and
 // TestNotifyMemberConsistency_Redis pins the agreement against a live Redis.
 func (t TimeSeqID) Score() float64 {
 	return float64(t.Timestamp) + float64(t.SeqID)/1000000.0
@@ -38,7 +38,7 @@ func (t TimeSeqID) String() string {
 // other (merge order degrades to member-lexicographic) or with the snap stop
 // (listScript's exclusive-min range would then hide them from every read).
 // The bound must stay mirrored in snapScoreLua (encoding.go) and the
-// notify allocator (writer_atomic.go).
+// notify allocator (notifyScript in script.go).
 const MaxTimestamp = 1<<33 - 1 // 8589934591
 
 // ParseTimeSeqID parses "{timestamp}_{seqid}".

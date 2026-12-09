@@ -8,9 +8,10 @@ import (
 	"github.com/hkloudou/lake/v3/storage/mem"
 )
 
-// TestDeleteCatalog_Redis pins the delete contract: index state and cached
-// samples are gone, a snapshot computed before the delete cannot land after
-// it, and the catalog is immediately writable again from empty.
+// TestDeleteCatalog_Redis pins the delete contract: index state is gone, a
+// cached sample from before the delete is not served (it is rejected by its
+// generation and recomputed), a snapshot computed before the delete cannot
+// land after it, and the catalog is immediately writable again from empty.
 func TestDeleteCatalog_Redis(t *testing.T) {
 	rdb := redisTestDB(t, 13)
 	prefix := testPrefix(t)

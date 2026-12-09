@@ -8,7 +8,9 @@ import (
 )
 
 // ListResult is the read-side view of a catalog: the latest snap (if any)
-// and the deltas after it, observed atomically.
+// and the deltas after it, observed atomically. A Read* call stores the delta
+// bodies it fetches on Entries, so one ListResult must not be read from
+// several goroutines at once.
 type ListResult struct {
 	client     *Client
 	catalog    string

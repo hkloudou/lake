@@ -55,7 +55,7 @@ func indexTestRedis(t *testing.T) (*redis.Client, string) {
 
 // TestSnapHashRoundTrip exercises the AddSnap → HGet path on the real
 // Redis Hash and verifies the layout is "<prefix>:s" with catalog as
-// field, value = "{stopTsSeq}".
+// field, value = the JSON array [stopTsSeq, uri].
 func TestSnapHashRoundTrip(t *testing.T) {
 	rdb, prefix := indexTestRedis(t)
 	x := New(rdb, prefix)

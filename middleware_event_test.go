@@ -8,7 +8,7 @@ import (
 )
 
 // Event contract under test: emitEvent fires before any early return,
-// including initialization failure (lake.setting unreachable). Without
+// including a failed Redis call (the index Redis is unreachable). Without
 // this guarantee, EventHandlers cannot reliably observe every API call
 // attempt, which breaks audit / metrics / tracing use cases.
 

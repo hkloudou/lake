@@ -113,8 +113,7 @@ func TestNotifyMonotonicAcrossClockRegression_Redis(t *testing.T) {
 // TestRemoveDeltaNoStateForMissingTarget_Redis: RemoveDelta on a nonexistent
 // catalog/tsSeq must be a pure no-op — a failed attempt must not
 // mint a permanent removal-generation field for a name that holds nothing (a
-// mistyped ops call, or an arbitrarily long legacy-format name this path
-// accepts, must not grow Redis state per attempt).
+// mistyped ops call must not grow Redis state per attempt).
 func TestRemoveDeltaNoStateForMissingTarget_Redis(t *testing.T) {
 	c, store, ctx := newMemClient(t)
 
