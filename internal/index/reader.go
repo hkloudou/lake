@@ -109,7 +109,7 @@ func parseListing(cmd *redis.Cmd) Listing {
 // snapshot, the cut, and one page of the entries from before the cut.
 type Dead struct {
 	Snap    *SnapInfo   // the live snapshot; nil when the catalog has none
-	Cut     int64       // Unix second: the live stop's second less the window; 0 when nothing can be dead
+	Cut     int64       // Unix second (see deadScript); 0 when nothing can be dead
 	Entries []DeadEntry // oldest first
 }
 
@@ -124,10 +124,12 @@ type DeadEntry struct {
 }
 
 // DeadDeltas reads the live snapshot and up to limit delta entries from
-// before the cut, in one atomic Lua call (see deadScript). after is the
-// score of the last entry of the previous page, 0 for the first.
-func (x *Index) DeadDeltas(ctx context.Context, catalog string, window time.Duration, after float64, limit int) (Dead, error) {
-	return x.dead(ctx, catalog, x.deltaKey(catalog), window, after, limit, func(member string, score float64) (TimeSeqID, string, error) {
+// before the cut, in one atomic Lua call (see deadScript): keep is how many
+// of the newest snapshots stay, window how far back from now nothing is
+// dead. after is the score of the last entry of the previous page, 0 for
+// the first.
+func (x *Index) DeadDeltas(ctx context.Context, catalog string, keep int, window time.Duration, after float64, limit int) (Dead, error) {
+	return x.dead(ctx, catalog, x.deltaKey(catalog), keep, window, after, limit, func(member string, score float64) (TimeSeqID, string, error) {
 		d, err := DecodeDeltaMember(member, score)
 		if err != nil {
 			return TimeSeqID{}, "", fmt.Errorf("decode delta: %w", err)
@@ -137,19 +139,19 @@ func (x *Index) DeadDeltas(ctx context.Context, catalog string, window time.Dura
 }
 
 // DeadSnaps is DeadDeltas for the catalog's snapshot records.
-func (x *Index) DeadSnaps(ctx context.Context, catalog string, window time.Duration, after float64, limit int) (Dead, error) {
-	return x.dead(ctx, catalog, x.snapKey(catalog), window, after, limit, func(member string, _ float64) (TimeSeqID, string, error) {
+func (x *Index) DeadSnaps(ctx context.Context, catalog string, keep int, window time.Duration, after float64, limit int) (Dead, error) {
+	return x.dead(ctx, catalog, x.snapKey(catalog), keep, window, after, limit, func(member string, _ float64) (TimeSeqID, string, error) {
 		return DecodeSnapValue(member)
 	})
 }
 
-func (x *Index) dead(ctx context.Context, catalog, pageKey string, window time.Duration, after float64, limit int,
+func (x *Index) dead(ctx context.Context, catalog, pageKey string, keep int, window time.Duration, after float64, limit int,
 	decode func(member string, score float64) (TimeSeqID, string, error)) (Dead, error) {
 	min := "-inf"
 	if after > 0 {
 		min = "(" + strconv.FormatFloat(after, 'f', -1, 64)
 	}
-	arr, err := luaDead.Run(ctx, x.rdb, []string{x.snapKey(catalog), pageKey}, int64(window/time.Second), min, limit).Slice()
+	arr, err := luaDead.Run(ctx, x.rdb, []string{x.snapKey(catalog), pageKey}, keep, int64(window/time.Second), min, limit).Slice()
 	if err != nil {
 		return Dead{}, fmt.Errorf("dead: %w", err)
 	}

@@ -101,28 +101,37 @@ return {top[1] or false, redis.call("ZRANGEBYSCORE", KEYS[2], min, "+inf", "WITH
 
 // deadScript reads the live snapshot and one page of what the catalog no
 // longer needs, in ONE atomic step: the members of one of its zsets — the
-// delta log, or the snapshots — whose score lies before the cut, which is
-// the second of the live snapshot's stop less the window. Everything before
-// the cut is at or before the live stop, so the live snapshot holds it and no
-// read that lists from now on fetches it; the live snapshot itself is at or
-// after the cut and is never returned. Reading both together is what makes
-// that true of every entry returned, whatever happens to the catalog a
-// moment later.
-// KEYS[1] = snap zset, KEYS[2] = the zset to page; ARGV[1] = window seconds,
-// ARGV[2] = lower score bound ("-inf", or "(score" to resume after a page),
-// ARGV[3] = page size.
-// Returns {snapValue|false, cut, [member, score, ...]}.
+// delta log, or the snapshots — whose score lies before the cut.
+//
+// The cut is the earlier of two seconds: that of the stop of the oldest
+// snapshot to keep (the keep-th newest), and now less the window, by the
+// clock of Redis, which is the clock every tsSeq comes from. So the newest
+// keep snapshots are never returned whatever their age, nothing from inside
+// the window is, and a delta is returned only when a kept snapshot holds
+// it: every kept snapshot can still be brought up to date from the deltas
+// after it. A catalog with fewer snapshots than keep has nothing dead.
+// Reading the snapshots and the page together is what makes this true of
+// every entry returned, whatever happens to the catalog a moment later.
+// KEYS[1] = snap zset, KEYS[2] = the zset to page; ARGV[1] = keep,
+// ARGV[2] = window seconds, ARGV[3] = lower score bound ("-inf", or "(score"
+// to resume after a page), ARGV[4] = page size.
+// Returns {liveSnapValue|false, cut, [member, score, ...]}.
 const deadScript = `
-local top = redis.call("ZREVRANGE", KEYS[1], 0, 0, "WITHSCORES")
-if not top[1] then
+local keep = tonumber(ARGV[1])
+local newest = redis.call("ZREVRANGE", KEYS[1], 0, keep - 1, "WITHSCORES")
+if not newest[1] then
   return {false, 0, {}}
 end
-local cut = math.floor(tonumber(top[2])) - tonumber(ARGV[1])
-if cut <= 0 then
-  return {top[1], 0, {}}
+if #newest < 2 * keep then
+  return {newest[1], 0, {}}
 end
-return {top[1], cut, redis.call("ZRANGEBYSCORE", KEYS[2], ARGV[2], "(" .. string.format("%d", cut),
-  "WITHSCORES", "LIMIT", 0, tonumber(ARGV[3]))}
+local cut = math.min(math.floor(tonumber(newest[#newest])),
+  tonumber(redis.call("TIME")[1]) - tonumber(ARGV[2]))
+if cut <= 0 then
+  return {newest[1], 0, {}}
+end
+return {newest[1], cut, redis.call("ZRANGEBYSCORE", KEYS[2], ARGV[3], "(" .. string.format("%d", cut),
+  "WITHSCORES", "LIMIT", 0, tonumber(ARGV[4]))}
 `
 
 // addSnapScript records a snapshot in the catalog's snap zset, scored by its

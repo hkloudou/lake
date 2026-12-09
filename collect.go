@@ -11,31 +11,54 @@ import (
 	"github.com/hkloudou/lake/v3/storage"
 )
 
-// DefaultCollectWindow is the history Collectable and Collect leave in place
-// before a catalog's live snapshot when no window is given: seven days.
-const DefaultCollectWindow = 7 * 24 * time.Hour
+// Keep says what Collectable and Collect leave in place. The zero value is
+// the default: the two newest snapshots, and the last seven days.
+type Keep struct {
+	// Snaps is how many of the catalog's newest snapshots stay, whatever
+	// their age, together with every delta after the oldest of them. Below
+	// 1 means DefaultKeepSnaps.
+	Snaps int
+	// Days is how far back from now nothing is collected. Below 1 means
+	// DefaultKeepDays.
+	Days int
+}
 
-// MinCollectWindow is the shortest window Collectable and Collect work with:
-// a shorter one is raised to it. Whatever lies within ten minutes of the live
-// snapshot's stop is never dead, so a read that listed the catalog under a
-// snapshot from those ten minutes still finds everything it listed.
-const MinCollectWindow = 10 * time.Minute
+const (
+	DefaultKeepSnaps = 2
+	DefaultKeepDays  = 7
+)
+
+// rule is k with the defaults filled in, the days as a duration.
+func (k Keep) rule() (snaps int, window time.Duration) {
+	if snaps = k.Snaps; snaps < 1 {
+		snaps = DefaultKeepSnaps
+	}
+	days := k.Days
+	if days < 1 {
+		days = DefaultKeepDays
+	}
+	return snaps, time.Duration(days) * 24 * time.Hour
+}
 
 // collectPage is how many index entries one round reads, deletes and trims.
 const collectPage = 1000
 
 // Collectable is what a catalog no longer needs.
 //
-// The cut is the second of the live snapshot's stop, less the window. Dead
-// are the delta entries from before the cut and the snapshot records from
-// before the cut, each with the object it names. The live snapshot holds
-// everything from before the cut, so no read that starts now fetches any of
-// it; the live snapshot itself is never among the dead.
+// Two things are kept: the newest Keep.Snaps snapshots, and everything from
+// the last Keep.Days days. So the cut is the earlier of two moments: the
+// stop of the oldest snapshot to keep, and now less the days. Dead are the
+// delta entries and the snapshot records from before the cut, each with the
+// object it names.
 //
-// Everything is measured on the catalog's own timeline, the timestamps of
-// its tsSeqs: a delta by the tsSeq the index gave it, a snapshot by its
-// stop, which is the tsSeq of the last delta it holds. No clock is read, and
-// nothing is asked of object storage: the answer is in the index alone.
+// A delta is dead only when a kept snapshot holds it, so no write is ever
+// lost, and every kept snapshot can still be brought up to date from the
+// deltas after it. A catalog with fewer snapshots than Keep.Snaps has
+// nothing dead: its deltas are then part of what is to be kept.
+//
+// Times are the timestamps of tsSeqs — a delta's own, a snapshot's stop —
+// and now is the clock of Redis, which issues them. Nothing is asked of
+// object storage: the answer is in the index alone.
 type Collectable struct {
 	Catalog string
 	Snap    *SnapInfo   // the live snapshot; nil when there is none, and then nothing is dead
@@ -59,16 +82,14 @@ type Collected struct {
 }
 
 // Collectable lists what Collect would delete for the catalog, and deletes
-// nothing. A window shorter than a second, zero included, means
-// DefaultCollectWindow; any other window shorter than MinCollectWindow is
-// raised to it. See the Collectable type for what is dead.
-func (c *Client) Collectable(ctx context.Context, catalog string, window time.Duration) (*Collectable, error) {
+// nothing. See the Collectable type for what is dead.
+func (c *Client) Collectable(ctx context.Context, catalog string, keep Keep) (*Collectable, error) {
 	if err := utils.ValidateCatalog(catalog); err != nil {
 		return nil, err
 	}
-	window = collectWindow(window)
+	snaps, window := keep.rule()
 	out := &Collectable{Catalog: catalog}
-	err := eachDeadPage(ctx, catalog, window, c.idx.DeadSnaps, func(page index.Dead) error {
+	err := eachDeadPage(ctx, catalog, snaps, window, c.idx.DeadSnaps, func(page index.Dead) error {
 		if out.Snap == nil {
 			out.Snap, out.Cut = page.Snap, page.Cut
 		}
@@ -80,7 +101,7 @@ func (c *Client) Collectable(ctx context.Context, catalog string, window time.Du
 	if err != nil || out.Cut == 0 {
 		return out, err
 	}
-	err = eachDeadPage(ctx, catalog, window, c.idx.DeadDeltas, func(page index.Dead) error {
+	err = eachDeadPage(ctx, catalog, snaps, window, c.idx.DeadDeltas, func(page index.Dead) error {
 		for _, e := range page.Entries {
 			out.Deltas = append(out.Deltas, DeadDelta{TsSeq: e.TsSeq, URI: e.URI})
 		}
@@ -90,14 +111,14 @@ func (c *Client) Collectable(ctx context.Context, catalog string, window time.Du
 }
 
 // deadPager is index.DeadSnaps or index.DeadDeltas.
-type deadPager func(ctx context.Context, catalog string, window time.Duration, after float64, limit int) (index.Dead, error)
+type deadPager func(ctx context.Context, catalog string, keep int, window time.Duration, after float64, limit int) (index.Dead, error)
 
 // eachDeadPage hands fn one page after another of what next finds dead,
 // until a page comes back short. Every page is an observation of its own:
 // the cut it was read under is the one of that moment.
-func eachDeadPage(ctx context.Context, catalog string, window time.Duration, next deadPager, fn func(index.Dead) error) error {
+func eachDeadPage(ctx context.Context, catalog string, keep int, window time.Duration, next deadPager, fn func(index.Dead) error) error {
 	for after := 0.0; ; {
-		page, err := next(ctx, catalog, window, after, collectPage)
+		page, err := next(ctx, catalog, keep, window, after, collectPage)
 		if err != nil {
 			return err
 		}
@@ -125,35 +146,40 @@ func eachDeadPage(ctx context.Context, catalog string, window time.Duration, nex
 // Collect return an error after it has gone through the rest.
 //
 // What it guards against by itself:
-//   - Entries are chosen in one atomic step with the live snapshot, and
-//     removed one by one by their exact content, so no live write and never
-//     the live snapshot is touched, whatever happens to the catalog
+//   - Entries are chosen in one atomic step with the snapshots to keep, and
+//     removed one by one by their exact content, so no live write and none
+//     of the kept snapshots is touched, whatever happens to the catalog
 //     meanwhile.
-//   - A read in flight keeps everything it listed as long as the snapshot it
-//     listed stops inside the window, which is ten minutes at the least.
+//   - A read in flight keeps everything it listed if the snapshot it listed
+//     is one of the kept ones or stops inside the days kept. With two
+//     snapshots kept, a read that listed the catalog just before its
+//     current snapshot was published is covered: it listed the one before.
 //
-// What it does not guard against: a read that listed the catalog under a
-// snapshot from before the cut and is still fetching. That takes a catalog
-// that went unread for longer than the window while it was written, and a
-// Collect in the moment between the publication of its new snapshot and the
-// end of a read that began before it. That read fails with an error, never
-// with part of the catalog, and the next one succeeds.
+// What it does not guard against: a read still fetching under a snapshot
+// that is neither. With one snapshot kept, that is a read of a catalog that
+// went unread for longer than the days kept, overtaken by one new snapshot
+// and a Collect; with two, by two new snapshots and a Collect. That read
+// fails with an error, never with part of the catalog, and the next one
+// succeeds.
 //
-// What it changes: after a Collect, the live snapshot is the only copy of
-// the history before the cut. It can no longer be rebuilt from the deltas.
+// What it changes: the history from before the oldest kept snapshot exists
+// only in the kept snapshots from then on. It can no longer be rebuilt from
+// the deltas.
 //
 // Collect runs in the caller's goroutine, one object at a time. Catalogs are
 // independent: collect several at once from goroutines of your own. Run it
 // from one place at a time per catalog.
-func (c *Client) Collect(ctx context.Context, catalog string, window time.Duration) (res Collected, err error) {
+func (c *Client) Collect(ctx context.Context, catalog string, keep Keep) (res Collected, err error) {
 	if err := utils.ValidateCatalog(catalog); err != nil {
 		return res, err
 	}
-	return c.collect(ctx, catalog, collectWindow(window))
+	snaps, window := keep.rule()
+	return c.collect(ctx, catalog, snaps, window)
 }
 
-// collect is Collect with the window taken as it is.
-func (c *Client) collect(ctx context.Context, catalog string, window time.Duration) (res Collected, err error) {
+// collect is Collect with the rule spelled out: how many snapshots to keep,
+// and the window as a duration.
+func (c *Client) collect(ctx context.Context, catalog string, keep int, window time.Duration) (res Collected, err error) {
 	var (
 		cut          int64
 		firstFailure error
@@ -166,7 +192,7 @@ func (c *Client) collect(ctx context.Context, catalog string, window time.Durati
 	// sweep goes through one kind page by page: it deletes each object and
 	// then removes from the index the entries whose object is gone.
 	sweep := func(kind storage.Kind, next deadPager, trim func(context.Context, string, []string) (int64, error), removed *int) error {
-		return eachDeadPage(ctx, catalog, window, next, func(page index.Dead) error {
+		return eachDeadPage(ctx, catalog, keep, window, next, func(page index.Dead) error {
 			cut = max(cut, page.Cut)
 			gone := make([]string, 0, len(page.Entries))
 			for _, e := range page.Entries {
@@ -187,7 +213,7 @@ func (c *Client) collect(ctx context.Context, catalog string, window time.Durati
 		})
 	}
 	if err := sweep(storage.Snap, c.idx.DeadSnaps, c.idx.TrimSnaps, &res.Snaps); err != nil || cut == 0 {
-		return res, err // failed, or no snapshot to collect behind
+		return res, err // failed, or fewer snapshots than are to be kept
 	}
 	if err := sweep(storage.Delta, c.idx.DeadDeltas, c.idx.TrimDeltas, &res.Deltas); err != nil {
 		return res, err
@@ -199,15 +225,6 @@ func (c *Client) collect(ctx context.Context, catalog string, window time.Durati
 		return res, fmt.Errorf("lake: collect %s: %d objects could not be deleted and stay indexed; the first: %w", catalog, res.Failed, firstFailure)
 	}
 	return res, nil
-}
-
-// collectWindow is the window the exported calls work with: the default for
-// none, and never less than MinCollectWindow.
-func collectWindow(window time.Duration) time.Duration {
-	if window < time.Second {
-		return DefaultCollectWindow
-	}
-	return max(window, MinCollectWindow)
 }
 
 // deleteObject deletes the object at uri through the Resolver. A backend

@@ -116,7 +116,8 @@ They explain what is in the API and — more often — why something is not.
    bodies, the index Redis is the truth for their order. Snapshots, cached
    bodies and sample values are rebuildable: losing them costs a recompute,
    never data. (The one exception is of your own making: once you `Collect`
-   a catalog, its live snapshot is the only copy of the history behind it.)
+   a catalog, the snapshots it keeps are the only copy of the history before
+   them.)
 5. **Fixed beats configurable.** Redis keys always start with `lake3`, an
    object path is the catalog name as it is, a Sampler takes no options.
    Every knob is a way for two processes of one deployment to disagree, so a
@@ -805,8 +806,8 @@ err := client.IterateSnaps(ctx, func(catalog string, snap lake.SnapInfo) bool {
 |----------|-------------|
 | `(*Client) RemoveDelta(ctx, catalog, tsSeq) (bool, error)` | Remove one poison delta from the index (the body object stays). The **only** correct way to unblock a catalog wedged by an unappliable body |
 | `(*Client) DeleteCatalog(ctx, catalog) (bool, error)` | Drop a catalog from the index — its delta log and snapshot records; objects and cached samples stay. Returns whether it existed |
-| `(*Client) Collectable(ctx, catalog, window) (*Collectable, error)` | List what the catalog no longer needs — the deltas and snapshots from before the live snapshot's stop less `window` — and delete nothing. See *Lake deletes only when you call Collect* |
-| `(*Client) Collect(ctx, catalog, window) (Collected, error)` | Delete what `Collectable` lists: each object first, its index entry after and only if the delete succeeded (an object that is already gone counts). The only call that deletes from object storage |
+| `(*Client) Collectable(ctx, catalog, keep) (*Collectable, error)` | List what the catalog no longer needs — the deltas and snapshots that lie before the newest `keep.Snaps` snapshots and are older than `keep.Days` days — and delete nothing. See *Lake deletes only when you call Collect* |
+| `(*Client) Collect(ctx, catalog, keep) (Collected, error)` | Delete what `Collectable` lists: each object first, its index entry after and only if the delete succeeded (an object that is already gone counts). The only call that deletes from object storage |
 
 `RemoveDelta` takes the `tsSeq` string verbatim from the merge error
 (`merge failed (path=… tsSeq=1700000000_42 …)`). It is destructive — the
@@ -1145,39 +1146,59 @@ until the program calls `Collect` for a catalog; `DeleteCatalog` and
 grow with history. That is correct — reads only ever touch the live snapshot
 and the deltas after it — just not free.
 
-**What is dead.** For one catalog and a window (seven days unless you give
-another; ten minutes at the least, a shorter one is raised to that):
+**What is kept.** You say it with a `lake.Keep`, and its zero value is the
+default:
+
+- `Snaps` — the catalog's newest snapshots, kept whatever their age, with
+  every delta after the oldest of them. At least 1; 2 unless you say
+  otherwise.
+- `Days` — how far back from now nothing is collected. At least 1; 7 unless
+  you say otherwise.
+
+**What is dead** is what is in neither:
 
 ```
-cut = the second of the live snapshot's stop − window
+cut = the earlier of   the stop of the oldest snapshot kept
+                       now − Days
 ```
 
 - the delta entries from before the cut, and the objects they name;
 - the snapshot records from before the cut, and the objects they name.
 
-The live snapshot holds everything from before the cut, so no read that
-starts now fetches any of it. The live snapshot itself is never dead, and a
-catalog without a snapshot has nothing dead.
+A delta is dead only when a kept snapshot holds it, so no write is ever
+lost, and every kept snapshot can still be brought up to date from the
+deltas after it: with two kept, losing the live snapshot's file costs a
+replay, not the catalog. A catalog with fewer snapshots than `Snaps` has
+nothing dead, because its deltas are then part of what is kept.
 
-Everything here is measured on the catalog's own timeline, the timestamps
-of its tsSeqs: a delta by the tsSeq the index gave it, a snapshot by its
-stop, which is the tsSeq of the last delta it holds. The window is how much
-absorbed history stays behind the live snapshot, not an age on the clock. No
-clock is read at all, and nothing is asked of object storage: both lists
-come from the index alone, so `Collectable` is cheap to ask and gives the
-same answer whenever and wherever it is asked.
+For example, with the default and a catalog nobody has written for a month:
 
-The window is what you keep: every delta and every snapshot saved inside it
-stays, the superseded snapshots too. A catalog that is snapshotted many
-times an hour holds that many snapshot objects for the whole window, so
-give such a catalog a shorter one.
+```
+snapshot S1   stop 40 days ago   dead   (not one of the two newest, older than 7 days)
+snapshot S2   stop 31 days ago   kept   (one of the two newest)
+snapshot S3   stop 30 days ago   kept   (the live one)
+deltas before S2                 dead
+deltas after S2                  kept
+```
+
+On a catalog in daily use the two newest snapshots are from today, so it is
+the days that decide: everything from the last seven is kept, the
+superseded snapshots too, and that is a record of how the catalog changed
+over them. Days cost little; keep as many as that record is worth to you.
+A catalog that is snapshotted many times an hour holds that many snapshot
+objects for all of those days.
+
+Times are the timestamps of tsSeqs — a delta's own, a snapshot's stop — and
+now is the clock of Redis, which issues them. Nothing is asked of object
+storage: both lists come from the index alone, so `Collectable` is cheap to
+ask.
 
 ```go
-// 0 is the default window, lake.DefaultCollectWindow: seven days.
-list, err := client.Collectable(ctx, "acme/c42/orders", 0) // lists, deletes nothing
+keep := lake.Keep{Snaps: 2, Days: 7}                              // what lake.Keep{} means
+list, err := client.Collectable(ctx, "acme/c42/orders", keep) // lists, deletes nothing
 // list.Cut, list.Deltas (TsSeq, URI), list.Snaps (StopTsSeq, URI): read from Redis alone
 
-res, err := client.Collect(ctx, "acme/c42/orders", 0) // deletes what Collectable lists
+res, err := client.Collect(ctx, "acme/c42/orders", keep) // deletes what Collectable lists
 // res.Deltas, res.Snaps, res.Failed
 ```
 
@@ -1191,14 +1212,15 @@ rest. The next run tries those again.
 
 **What Collect takes care of**
 
-- *Live writes and the live snapshot.* The entries are chosen in one atomic
-  step together with the live snapshot and are removed by their exact
+- *Live writes and the kept snapshots.* The entries are chosen in one atomic
+  step together with the snapshots to keep and are removed by their exact
   content, so nothing a read still needs is touched, whatever happens to the
   catalog meanwhile.
 - *Reads in flight.* A read that listed the catalog under an older snapshot
-  is still fetching the deltas after it. It keeps all of them as long as
-  that snapshot stops inside the window, and the window is ten minutes at
-  the least: on a catalog that is read regularly, a read has that long.
+  is still fetching the deltas after it. It keeps all of them if that
+  snapshot is one of the kept ones or stops inside the days kept. With two
+  snapshots kept, the read that listed a catalog just before its current
+  snapshot was published is covered: it listed the one before.
 - *Files it has no record of.* What to delete comes from the index and from
   nowhere else. No bucket is listed, and a file the index does not name is
   never touched.
@@ -1207,19 +1229,17 @@ rest. The next run tries those again.
 bundled backends can; on OSS the credentials need permission to delete
 objects.
 
-**What it does not take care of.** Because the window is not an age on the
-clock, one read is not covered: a catalog is written for longer than the
-window without being read; two reads then overlap; the first to finish
-publishes a snapshot, and the cut jumps forward over everything written
-until a window ago; a `Collect` runs before the other read has fetched it
-all. That read fails with an error — it never returns the catalog without
-the collected writes, and it saves no snapshot — and the next read succeeds.
-It takes all three in the same moment; run `Collect` when a catalog is
-quiet, or retry a failed read.
+**What it does not take care of.** A read still fetching under a snapshot
+that is neither kept nor from the days kept. With one snapshot kept, that
+takes a catalog that went unread for longer than the days kept, two reads
+that overlap, and a `Collect` between the first one's snapshot and the end
+of the second. With two kept, it takes two such snapshots within one read.
+That read fails with an error — it never returns the catalog without the
+collected writes, and it saves no snapshot — and the next read succeeds.
 
-**What it changes.** After a `Collect`, the live snapshot is the only copy of
-the catalog's history before the cut; it can no longer be rebuilt by
-replaying deltas. Keep snapshots in storage as durable as the bodies.
+**What it changes.** After a `Collect`, the history from before the oldest
+kept snapshot exists only in the kept snapshots; it can no longer be rebuilt
+by replaying deltas. Keep snapshots in storage as durable as the bodies.
 
 **What it leaves behind**
 
@@ -1230,8 +1250,8 @@ replaying deltas. Keep snapshots in storage as durable as the bodies.
 - a snapshot object whose save was never recorded: one refused because a
   `RemoveDelta` or `DeleteCatalog` came between the read and the save, or
   one whose process stopped between the upload and the record;
-- snapshots whose stop is inside the window, superseded ones included: they
-  go once the catalog has moved on by a window.
+- superseded snapshots from the days kept: they go when they are older
+  than that and no longer among the newest.
 
 **One hazard remains: replayed handles.** The notify dedup record lives one
 hour; a handle notified again after that commits a *new* entry with the
@@ -1244,7 +1264,7 @@ has a snapshot:
 
 ```go
 _ = client.IterateSnaps(ctx, func(catalog string, _ lake.SnapInfo) bool {
-    res, err := client.Collect(ctx, catalog, 0) // the default window
+    res, err := client.Collect(ctx, catalog, lake.Keep{}) // two snapshots, seven days
     if err != nil || res.Deltas+res.Snaps > 0 {
         log.Printf("lake collect %s: %+v err=%v", catalog, res, err)
     }
