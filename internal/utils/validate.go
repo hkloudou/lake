@@ -3,7 +3,6 @@ package utils
 import (
 	"fmt"
 	"regexp"
-	"strings"
 )
 
 // Length caps, in bytes. A catalog is the folder part of every object path
@@ -22,23 +21,21 @@ var (
 	// so a path maps to a gjson path by replacing "/" with "." and nothing
 	// ever needs escaping.
 	fieldPathRegex = regexp.MustCompile(`^/([a-zA-Z_$][a-zA-Z0-9_$]*(/[a-zA-Z_$][a-zA-Z0-9_$]*)*)?$`)
-	// Catalog (and sample indicator): segments of ASCII letters, digits, "_",
-	// "." and "-" joined by single "/"; a segment starts with a letter, a
-	// digit or "_", so "." and ".." are never segments. The name is used as
-	// it is in Redis keys and in object paths, so the charset is one that
-	// needs no escaping in either (":" delimits Redis keys).
-	catalogRegex = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.\-]*(/[a-zA-Z0-9_][a-zA-Z0-9_.\-]*)*$`)
+	// Catalog (and sample indicator): segments joined by single "/". A
+	// segment is ASCII letters, digits, "_" and "-", starting with a letter,
+	// a digit or "_"; it may carry one "." in front (".common", ".system").
+	// There is no "." anywhere else, so "." and ".." are never segments, and
+	// no segment has a file extension: the files Lake keeps in a catalog's
+	// folder ("{stop}.snap", "{uuid}.dat") sit next to the folders of the
+	// catalogs below it, and on a filesystem one path cannot be a file and a
+	// folder at once. The name is used as it is in Redis keys and in object
+	// paths, so the charset is one that needs no escaping in either (":"
+	// delimits Redis keys).
+	catalogRegex = regexp.MustCompile(`^\.?[a-zA-Z0-9_][a-zA-Z0-9_\-]*(/\.?[a-zA-Z0-9_][a-zA-Z0-9_\-]*)*$`)
 	// Provider / bucket: ParseURI splits on the first "://" and the first
 	// "/", so neither part may contain "/" or ":".
 	storagePartRegex = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._\-]*$`)
 )
-
-// reservedExtensions are the extensions of the files Lake keeps in a
-// catalog's folder: ".snap" and ".dat" today, the rest held back for later
-// use. Those files sit next to the folders of the catalogs below it, and on a
-// filesystem one path cannot be a file and a folder at once, so no segment of
-// a catalog name may end in one of them, in any letter case.
-var reservedExtensions = []string{".snap", ".dat", ".json", ".jsonl", ".idx", ".index"}
 
 func ValidateFieldPath(path string) error {
 	if len(path) > MaxFieldPathLen {
@@ -55,14 +52,7 @@ func ValidateCatalog(catalog string) error {
 		return fmt.Errorf("invalid catalog: %d bytes exceeds the %d-byte limit", len(catalog), MaxCatalogLen)
 	}
 	if !catalogRegex.MatchString(catalog) {
-		return fmt.Errorf(`invalid catalog %q: segments of ASCII [a-zA-Z0-9_][a-zA-Z0-9_.\-]* joined by single "/"`, catalog)
-	}
-	for _, segment := range strings.Split(strings.ToLower(catalog), "/") {
-		for _, ext := range reservedExtensions {
-			if strings.HasSuffix(segment, ext) {
-				return fmt.Errorf(`invalid catalog %q: a segment cannot end in %q, in any letter case (reserved for Lake's own files)`, catalog, ext)
-			}
-		}
+		return fmt.Errorf(`invalid catalog %q: segments of ASCII [a-zA-Z0-9_][a-zA-Z0-9_\-]*, each optionally led by one ".", joined by single "/"`, catalog)
 	}
 	return nil
 }

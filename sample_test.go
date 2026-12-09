@@ -18,7 +18,7 @@ func oneCatalog(key string) []string { return []string{key} }
 func TestNewSamplerValidates(t *testing.T) {
 	loader := func(context.Context, string, []*ListResult) (int, error) { return 0, nil }
 
-	for _, ok := range []string{"x", "user-stats", "a/b", "A.B_c"} {
+	for _, ok := range []string{"x", "user-stats", "a/b", "A-B_c", ".system/risk"} {
 		NewSampler(ok, oneCatalog, loader) // must not panic
 	}
 	mustPanic := func(name string, fn func()) {
@@ -30,7 +30,7 @@ func TestNewSamplerValidates(t *testing.T) {
 		}()
 		fn()
 	}
-	for _, bad := range []string{"", "a:b", "a|b", "(paren", "has space", "\u4e2d\u6587"} {
+	for _, bad := range []string{"", "a:b", "a|b", "(paren", "has space", "a.b", "\u4e2d\u6587"} {
 		mustPanic("indicator "+bad, func() { NewSampler(bad, oneCatalog, loader) })
 	}
 	mustPanic("nil names", func() { NewSampler[string, int]("x", nil, loader) })

@@ -751,25 +751,25 @@ and the catalog may be written again immediately from an empty document.
 
 A catalog name is one or more segments joined by a single `/`:
 
-- a segment is made of ASCII letters, digits, `_`, `.` and `-`;
-- it starts with a letter, a digit or `_` — never with `.` or `-`, so `.`
-  and `..` are not segments;
+- a segment is made of ASCII letters, digits, `_` and `-`, and starts with
+  a letter, a digit or `_`;
+- it may carry one `.` in front, to set a name apart: `.common`, `.system`;
+- there is no `.` anywhere else, so `.` and `..` are not segments and no
+  segment has a file extension (`a.b`, `x.data`, `report.pdf` are refused);
 - the whole name is at most 128 bytes;
-- names are case-sensitive: `Users` and `users` are two catalogs;
-- no segment ends in `.snap`, `.dat`, `.json`, `.jsonl`, `.idx` or `.index`,
-  in any letter case (`users/1700000000_5.snap`, `config.JSON/x`).
+- names are case-sensitive: `Users` and `users` are two catalogs.
 
-As a pattern: `[a-zA-Z0-9_][a-zA-Z0-9_.-]*` per segment. The charset needs no
-escaping in a Redis key or in an object path, so the name is used in both
+As a pattern: `\.?[a-zA-Z0-9_][a-zA-Z0-9_-]*` per segment. The charset needs
+no escaping in a Redis key or in an object path, so the name is used in both
 exactly as written. Sample indicators follow the same rules.
 
-Those extensions belong to the files Lake keeps in a catalog's folder: `.snap`
-and `.dat` today, the others held back for later use. The files sit beside
-the folders of the catalogs below it (`users/1700000000_5.snap` beside
-`users/orders/`), and on a filesystem one path cannot be a file and a folder
-at once. With the extensions reserved, no name segment can ever be the name
-of one of those files. Elsewhere in a segment they are fine: `db.snapshots`
-and `x.data` are valid.
+A segment cannot look like a file because the files Lake keeps in a catalog's
+folder sit beside the folders of the catalogs below it
+(`users/1700000000_5.snap` beside `users/orders/`), and on a filesystem one
+path cannot be a file and a folder at once. Every file Lake writes has a name
+before its extension, so a segment such as `.common` can never be one of them.
+The dot in front means nothing to Lake: like every other part of a name, it
+is the application's convention.
 
 Segments mean whatever the application decides; Lake compares whole names and
 nothing else. A common layout is `tenant/entity/field` — `acme/c42/orders`,

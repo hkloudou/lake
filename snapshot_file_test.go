@@ -32,7 +32,8 @@ func TestSnapshotOnFileBackend_Redis(t *testing.T) {
 	}
 	c := newClient(prefix, rdb, resolver(root), WithSnapTarget("file", "snaps"))
 
-	const catalog, doc = "acme/c42/orders", `{"total":7}`
+	// A dot-led segment is an ordinary folder on disk.
+	const catalog, doc = "acme/.common/orders", `{"total":7}`
 	h := writeDelta(t, c, store, catalog, "/total", MergeTypeReplace, `7`)
 	if got, err := ReadString(ctx, c.List(ctx, catalog)); err != nil || got != doc {
 		t.Fatalf("first read = %q, %v", got, err)
@@ -46,7 +47,7 @@ func TestSnapshotOnFileBackend_Redis(t *testing.T) {
 	if want := "file://snaps/" + catalog + "/" + stop + ".snap"; snap.URI != want {
 		t.Fatalf("snap URI = %q, want %q", snap.URI, want)
 	}
-	onDisk := filepath.Join(root, "snaps", "acme", "c42", "orders", stop+".snap")
+	onDisk := filepath.Join(root, "snaps", "acme", ".common", "orders", stop+".snap")
 	if data, err := os.ReadFile(onDisk); err != nil || string(data) != doc {
 		t.Fatalf("snapshot file = %q, %v", data, err)
 	}

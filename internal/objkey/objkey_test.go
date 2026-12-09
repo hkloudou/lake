@@ -26,7 +26,7 @@ func TestDeltaAndSnapPathShape(t *testing.T) {
 // reads as nested folders.
 func TestCatalogIsThePathVerbatim(t *testing.T) {
 	const uuid = "0123456789abcdef0123456789abcdef"
-	for _, catalog := range []string{"users", "USERS", "Users", "a-b_c/d.e", "A/c42/profile", "_common/c42/profile"} {
+	for _, catalog := range []string{"users", "USERS", "Users", "a-b_c/.d", "A/c42/profile", "_common/c42/profile"} {
 		if got, want := DeltaPath(catalog, uuid), catalog+"/"+uuid+".dat"; got != want {
 			t.Errorf("DeltaPath(%q) = %q, want %q", catalog, got, want)
 		}

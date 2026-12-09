@@ -14,22 +14,18 @@ func TestValidateCatalog_Accepted(t *testing.T) {
 		"u1",
 		"a-b",
 		"a_b",
-		"a.b",
-		"a1.b2-c3_d",
+		"a1-b2_c3",
 		"tenantA/users",
 		"tenant/sub/leaf",
 		"_users",          // underscore-led segment OK
 		"_common/c42/a-b", // every allowed character class in one name
 		"123-tenant",      // digit-led segment OK
-		"v3.0.0-alpha.1",
-		// Only a segment ENDING in a reserved extension is refused.
-		"snap/users",
-		"users/snapshot",
-		"db.snapshots/users",
-		"x.data",
-		"a.jsonld",
-		"json/index/dat",
-		"a.sna/p",
+		// One "." in front of a segment sets a name apart, in any position.
+		".common",
+		".system/config",
+		"c42/.common/profile",
+		"a/.b/.c",
+		".snap",                            // nothing before the dot: not a file name Lake could write
 		strings.Repeat("a", MaxCatalogLen), // exactly at the length cap
 	}
 	for _, c := range cases {
@@ -56,14 +52,12 @@ func TestValidateCatalog_Rejected(t *testing.T) {
 		{"double_slash", "tenant//users"},
 		{"only_slash", "/"},
 		{"leading_dash", "-tenant"},
-		{"leading_dot", ".tenant"},
 		{"leading_dash_in_segment", "tenant/-users"},
-		{"leading_dot_in_segment", "tenant/.users"},
-		{"dot_dot_segment", "tenant/../users"}, // the name is an object path as it is
 		{"plus", "tenant+users"},
 		{"equals", "tenant=users"},
 		{"at", "tenant@users"},
 		{"hash", "tenant#users"},
+		{"dollar", "tenant/$common"},
 		{"ampersand", "tenant&users"},
 		{"space", "tenant users"},
 		{"tab", "tenant\tusers"},
@@ -72,19 +66,29 @@ func TestValidateCatalog_Rejected(t *testing.T) {
 		{"asterisk", "tenant*users"},
 		{"question_mark", "tenant?users"},
 		{"control_char", "tenant\x00users"},
-		// No segment may end in an extension Lake uses or reserves for the
-		// files in a catalog's folder, in any letter case.
+		// The only "." a segment may have is one in front of it, followed by
+		// a letter, a digit or "_". The name is an object path as it is, so
+		// "." and ".." must never be segments.
+		{"dot_segment", "tenant/./users"},
+		{"dot_dot_segment", "tenant/../users"},
+		{"only_dot", "."},
+		{"only_dot_dot", ".."},
+		{"two_leading_dots", "..common"},
+		{"dot_then_dash", ".-common"},
+		{"trailing_dot", "users."},
+		{"dot_inside", "a.b"},
+		{"dot_inside_after_a_leading_dot", ".a.b"},
+		{"version_like", "v3.0.0-alpha.1"},
+		// So no segment can be a file name with an extension, Lake's own
+		// files included.
 		{"snapshot_file_name", "users/1700000000_5.snap"},
 		{"snapshot_file_name_of_a_generation", "users/1700000000_5-g2.snap"},
 		{"delta_file_name", "users/0123456789abcdef0123456789abcdef.dat"},
-		{"reserved_in_a_middle_segment", "a.snap/b"},
-		{"reserved_in_the_first_segment", "x.dat/users"},
-		{"upper_case", "users/X.SNAP"},
-		{"mixed_case", "users/config.Json"},
+		{"extension_in_a_middle_segment", "a.snap/b"},
+		{"data", "users/x.data"},
 		{"json", "users/config.json"},
-		{"jsonl", "users/events.jsonl"},
-		{"idx", "users/main.idx"},
-		{"index", "users/main.index"},
+		{"xls", "users/report.xls"},
+		{"pdf", "users/report.PDF"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

@@ -11,7 +11,7 @@
 // Catalog names are case-sensitive, so the filesystem must be too. A
 // catalog's snapshot files sit in the directory of its name, beside the
 // directories of the catalogs below it; the two never share a name, because
-// no segment of a catalog name may end in ".snap".
+// a segment of a catalog name has no "." except one in front of it.
 package file
 
 import (
@@ -72,7 +72,8 @@ func (b bucket) Put(_ context.Context, path string, data []byte) (err error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("file: put: %w", err)
 	}
-	tmp, err := os.CreateTemp(dir, ".put-*")
+	// ".put.NNN" has two dots, so it is never the name of a catalog's folder.
+	tmp, err := os.CreateTemp(dir, ".put.*")
 	if err != nil {
 		return fmt.Errorf("file: put: %w", err)
 	}
