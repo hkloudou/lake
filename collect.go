@@ -13,8 +13,8 @@ import (
 )
 
 // DefaultCollectWindow is the history Collectable and Collect leave in place
-// before a catalog's live snapshot when no window is given.
-const DefaultCollectWindow = time.Hour
+// before a catalog's live snapshot when no window is given: seven days.
+const DefaultCollectWindow = 7 * 24 * time.Hour
 
 // MinCollectWindow is the shortest window Collectable and Collect work with:
 // a shorter one is raised to it. Whatever lies within ten minutes of the live

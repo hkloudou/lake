@@ -1135,7 +1135,7 @@ until the program calls `Collect` for a catalog; `DeleteCatalog` and
 grow with history. That is correct — reads only ever touch the live snapshot
 and the deltas after it — just not free.
 
-**What is dead.** For one catalog and a window (one hour unless you give
+**What is dead.** For one catalog and a window (seven days unless you give
 another; ten minutes at the least, a shorter one is raised to that):
 
 ```
@@ -1156,11 +1156,17 @@ is how much absorbed history stays behind the live snapshot, not an age on
 the clock. No clock is read at all, so the answer depends on the catalog
 alone and is the same whenever and wherever it is asked.
 
+The window is what you keep: every delta and every snapshot saved inside it
+stays, the superseded snapshots too. A catalog that is snapshotted many
+times an hour holds that many snapshot objects for the whole window, so
+give such a catalog a shorter one.
+
 ```go
-list, err := client.Collectable(ctx, "acme/c42/orders", time.Hour) // lists, deletes nothing
+// 0 is the default window, lake.DefaultCollectWindow: seven days.
+list, err := client.Collectable(ctx, "acme/c42/orders", 0) // lists, deletes nothing
 // list.Cut, list.Deltas (TsSeq, URI), list.Snaps (URI, Size)
 
-res, err := client.Collect(ctx, "acme/c42/orders", time.Hour) // deletes what Collectable lists
+res, err := client.Collect(ctx, "acme/c42/orders", 0) // deletes what Collectable lists
 // res.Deltas, res.Snaps, res.Failed
 ```
 
@@ -1227,7 +1233,7 @@ has a snapshot:
 
 ```go
 _ = client.IterateSnaps(ctx, func(catalog string, _ lake.SnapInfo) bool {
-    res, err := client.Collect(ctx, catalog, time.Hour)
+    res, err := client.Collect(ctx, catalog, 0) // the default window
     if err != nil || res.Deltas+res.Snaps > 0 {
         log.Printf("lake collect %s: %+v err=%v", catalog, res, err)
     }

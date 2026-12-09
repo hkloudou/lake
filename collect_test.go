@@ -199,27 +199,35 @@ func TestCollect_Redis(t *testing.T) {
 
 // TestCollect_TheCutIsExact: the cut is a whole second. An entry of the
 // second before it is dead whatever its seq; an entry of the cut's own
-// second is kept. A window below one second means one hour.
+// second is kept. A window below one second means the default, seven days.
 func TestCollect_TheCutIsExact(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 	h := newHistory(t, c, store)
+	const week = 7 * 24 * time.Hour
 
-	h.n = 999998
-	before := h.delta("users", "data", time.Hour+time.Second) // cut - 1 s, seq 999999
-	h.n = 0
-	at := h.delta("users", "data", time.Hour) // the cut's second, seq 1
-	h.snap("users", 0, 5, `{}`, true)
+	for catalog, tc := range map[string]struct {
+		windows []time.Duration
+		back    time.Duration // what each of those windows comes to
+	}{
+		"hourly": {[]time.Duration{time.Hour}, time.Hour},
+		"weekly": {[]time.Duration{0, 5, week}, week},
+	} {
+		h.n = 999998
+		before := h.delta(catalog, "data", tc.back+time.Second) // cut - 1 s, seq 999999
+		h.n = 0
+		h.delta(catalog, "data", tc.back) // the cut's second, seq 1
+		h.snap(catalog, 0, 5, `{}`, true)
 
-	for _, window := range []time.Duration{time.Hour, 0, 5} {
-		list, err := c.Collectable(ctx, "users", window)
-		if err != nil || len(list.Deltas) != 1 || list.Deltas[0].URI != before {
-			t.Fatalf("window %v: dead = %+v, %v; want only %s", window, list, err, before)
+		for _, window := range tc.windows {
+			list, err := c.Collectable(ctx, catalog, window)
+			if err != nil || list.Cut != h.now-int64(tc.back/time.Second) || len(list.Deltas) != 1 || list.Deltas[0].URI != before {
+				t.Fatalf("%s, window %v: dead = %+v, %v; want only %s", catalog, window, list, err, before)
+			}
+		}
+		if list, err := c.Collectable(ctx, catalog, 2*tc.back); err != nil || len(list.Deltas) != 0 {
+			t.Fatalf("%s, with twice the window: %+v, %v; want nothing dead", catalog, list, err)
 		}
 	}
-	if list, err := c.Collectable(ctx, "users", 2*time.Hour); err != nil || len(list.Deltas) != 0 {
-		t.Fatalf("with a two-hour window: %+v, %v; want nothing dead", list, err)
-	}
-	_ = at
 }
 
 // TestCollect_TheWindowIsAtLeastTenMinutes: a window shorter than
