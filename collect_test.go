@@ -92,9 +92,6 @@ func indexed(t *testing.T, c *Client, catalog string) []string {
 	return uris
 }
 
-// pastGrace makes the client see every snapshot as stored an hour ago.
-func pastGrace(c *Client) { c.now = func() time.Time { return time.Now().Add(time.Hour) } }
-
 // TestCollect_Redis is the rule end to end. With a one-hour window and the
 // live snapshot stopping 30 minutes ago, the cut is 90 minutes ago: the
 // deltas and snapshots from before it are listed and then deleted — objects
@@ -135,16 +132,6 @@ func TestCollect_Redis(t *testing.T) {
 	waitFor(func() bool { s, _ := c.idx.GetLatestSnap(ctx, catalog); return s != nil && s.URI != live })
 	newLive, _ := c.idx.GetLatestSnap(ctx, catalog)
 
-	// It was stored a moment ago: too new to collect behind.
-	young, err := c.Collectable(ctx, catalog, time.Hour)
-	if err != nil || young.Wait <= 0 || young.Wait > collectGrace || len(young.Deltas)+len(young.Snaps) != 0 {
-		t.Fatalf("with a snapshot just stored: %+v, %v; want only a Wait", young, err)
-	}
-	if res, err := c.Collect(ctx, catalog, time.Hour); err != nil || res.Wait <= 0 || res.Deltas+res.Snaps+res.Failed != 0 || !exists(store, dead1) {
-		t.Fatalf("Collect with a snapshot just stored = %+v, %v; want nothing done", res, err)
-	}
-
-	pastGrace(c)
 	// The live snapshot stops at the fresh write, so the cut is one hour
 	// before now: the objects from two and three hours ago are dead, the
 	// ones from 30 and 45 minutes ago are inside the window.
@@ -152,7 +139,7 @@ func TestCollect_Redis(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if list.Snap == nil || list.Snap.URI != newLive.URI || list.Cut != newLive.StopTsSeq.Timestamp-3600 || list.Wait != 0 {
+	if list.Snap == nil || list.Snap.URI != newLive.URI || list.Cut != newLive.StopTsSeq.Timestamp-3600 {
 		t.Fatalf("Collectable = %+v, want the live snapshot %s and a cut one hour before its stop", list, newLive.URI)
 	}
 	var deltas, snaps []string
@@ -216,7 +203,6 @@ func TestCollect_Redis(t *testing.T) {
 func TestCollect_TheCutIsExact(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 	h := newHistory(t, c, store)
-	pastGrace(c)
 
 	h.n = 999998
 	before := h.delta("users", "data", time.Hour+time.Second) // cut - 1 s, seq 999999
@@ -234,6 +220,79 @@ func TestCollect_TheCutIsExact(t *testing.T) {
 		t.Fatalf("with a two-hour window: %+v, %v; want nothing dead", list, err)
 	}
 	_ = at
+}
+
+// TestCollect_TheWindowIsAtLeastTenMinutes: a window shorter than
+// MinCollectWindow is raised to it, so what lies within ten minutes of the
+// live snapshot's stop is never dead, whatever window is asked for.
+func TestCollect_TheWindowIsAtLeastTenMinutes(t *testing.T) {
+	for window, want := range map[time.Duration]time.Duration{
+		0: DefaultCollectWindow, 999 * time.Millisecond: DefaultCollectWindow,
+		time.Second: MinCollectWindow, 9 * time.Minute: MinCollectWindow, MinCollectWindow: MinCollectWindow,
+		11 * time.Minute: 11 * time.Minute, 24 * time.Hour: 24 * time.Hour,
+	} {
+		if got := collectWindow(window); got != want {
+			t.Errorf("collectWindow(%v) = %v, want %v", window, got, want)
+		}
+	}
+
+	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
+	h := newHistory(t, c, store)
+	dead := h.delta("users", "data", 11*time.Minute)
+	recent := h.delta("users", "data", 9*time.Minute)
+	deadSnap := h.snap("users", 11*time.Minute, 1, `{"k1":1}`, false)
+	recentSnap := h.snap("users", 9*time.Minute, 2, `{"k1":1,"k2":2}`, false)
+	h.snap("users", 0, 5, `{"k1":1,"k2":2}`, true)
+
+	for _, window := range []time.Duration{time.Second, time.Minute, MinCollectWindow} {
+		list, err := c.Collectable(ctx, "users", window)
+		if err != nil || list.Cut != h.now-600 || len(list.Deltas) != 1 || list.Deltas[0].URI != dead ||
+			len(list.Snaps) != 1 || list.Snaps[0].URI != deadSnap {
+			t.Fatalf("window %v: %+v, %v; want the cut ten minutes back and only what is older dead", window, list, err)
+		}
+	}
+	if res, err := c.Collect(ctx, "users", time.Second); err != nil || res != (Collected{Deltas: 1, Snaps: 1}) {
+		t.Fatalf("Collect = %+v, %v; want one delta and one snapshot", res, err)
+	}
+	if !exists(store, recent) || !exists(store, recentSnap) || !slices.Equal(indexed(t, c, "users"), []string{recent}) {
+		t.Fatal("something from the last ten minutes was collected")
+	}
+}
+
+// TestCollect_AReadThatLosesAnObjectFailsWhole is the one thing the window
+// does not cover. It is measured on the catalog's timeline, so a catalog
+// that was written for hours and never read has all of that behind the cut
+// the moment its first snapshot is published. A read that listed it before
+// then, and has not fetched yet, loses the objects to a Collect in between:
+// it fails, it does not return the catalog without those writes, and the
+// next read is whole.
+func TestCollect_AReadThatLosesAnObjectFailsWhole(t *testing.T) {
+	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
+	h := newHistory(t, c, store)
+	h.delta("users", "data", 5*time.Hour)
+	h.delta("users", "data", 4*time.Hour)
+	h.delta("users", "data", 10*time.Minute)
+
+	early := c.List(ctx, "users") // listed with no snapshot: all three deltas, none fetched
+	if early.Err != nil || early.LatestSnap != nil || len(early.Entries) != 3 {
+		t.Fatalf("the early list = %+v", early)
+	}
+	// Another read finishes first; its snapshot stops at the third delta.
+	live := h.snap("users", 10*time.Minute, 3, `{"k1":1,"k2":2,"k3":3}`, true)
+	if res, err := c.Collect(ctx, "users", time.Hour); err != nil || res != (Collected{Deltas: 2}) {
+		t.Fatalf("Collect = %+v, %v; want the two old deltas", res, err)
+	}
+
+	got, err := ReadString(ctx, early)
+	if err == nil || !strings.Contains(err.Error(), "load deltas") {
+		t.Fatalf("the early read = %q, %v; want it to fail on the collected deltas", got, err)
+	}
+	if snap, _ := c.idx.GetLatestSnap(ctx, "users"); snap == nil || snap.URI != live {
+		t.Fatalf("the failed read changed the live snapshot: %+v", snap)
+	}
+	if got, err := ReadString(ctx, c.List(ctx, "users")); err != nil || got != `{"k1":1,"k2":2,"k3":3}` {
+		t.Fatalf("the next read = %s, %v", got, err)
+	}
 }
 
 // TestCollect_NothingWithoutASnapshot: a catalog that has never been
@@ -312,7 +371,6 @@ func TestCollect_AnIndexEntryGoesOnlyAfterItsObject(t *testing.T) {
 			return nil
 		}}, nil
 	}, WithSnapTarget("mem", "snaps"))
-	pastGrace(c)
 	h := newHistory(t, c, store)
 
 	blocked := h.delta("users", "data", 5*time.Hour)
@@ -369,7 +427,6 @@ func TestCollect_RefusesWhatItCannotDoSafely(t *testing.T) {
 		c := newClient(prefix, rdb, func(_ storage.Kind, _, bucket string) (storage.Storage, error) {
 			return wrap(store.Bucket(bucket)), nil
 		}, WithSnapTarget("mem", "snaps"))
-		pastGrace(c)
 		h := newHistory(t, c, store)
 		dead := h.delta("users", "data", 5*time.Hour)
 		live := h.snap("users", 0, 9, `{"k1":1}`, true)
@@ -448,7 +505,6 @@ func TestCollect_ManyEntriesAndFailuresInBetween(t *testing.T) {
 			return nil
 		}}, nil
 	}, WithSnapTarget("mem", "snaps"))
-	pastGrace(c)
 
 	const total = 2*collectPage + 300
 	now := time.Now().Unix()
@@ -490,9 +546,11 @@ func TestCollect_ManyEntriesAndFailuresInBetween(t *testing.T) {
 // catalog reads as the sum of all its writes, and each Collect removes
 // exactly what lay more than the window behind the live snapshot — the
 // second one including the first round's snapshot.
+//
+// Real writes cannot lie ten minutes apart in a test, so this goes through
+// collect, which is Collect without the minimum window.
 func TestCollect_RealWritesStayReadable_Redis(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
-	pastGrace(c)
 	const catalog = "acme/c42/orders"
 	want := map[string]any{}
 	n := 0
@@ -531,7 +589,7 @@ func TestCollect_RealWritesStayReadable_Redis(t *testing.T) {
 			firstSnap = snap
 		}
 
-		res, err := c.Collect(ctx, catalog, time.Second)
+		res, err := c.collect(ctx, catalog, time.Second)
 		if err != nil || res != wantRes {
 			t.Fatalf("round %d: Collect = %+v, %v; want %+v", round, res, err, wantRes)
 		}

@@ -16,13 +16,11 @@ import (
 // before a catalog's live snapshot when no window is given.
 const DefaultCollectWindow = time.Hour
 
-// collectGrace is how long a catalog's live snapshot must have been in
-// storage before anything it absorbed is collected. A read that listed the
-// catalog before that snapshot was published may still be fetching the
-// deltas it absorbed; the window cannot protect that read, because it is
-// measured on the catalog's own timeline (a snapshot's stop is the tsSeq of
-// its last write, however long ago that was) and not on the clock.
-const collectGrace = 10 * time.Minute
+// MinCollectWindow is the shortest window Collectable and Collect work with:
+// a shorter one is raised to it. Whatever lies within ten minutes of the live
+// snapshot's stop is never dead, so a read that listed the catalog under a
+// snapshot from those ten minutes still finds everything it listed.
+const MinCollectWindow = 10 * time.Minute
 
 // collectPage is how many index entries one round reads, deletes and trims.
 const collectPage = 1000
@@ -34,12 +32,16 @@ const collectPage = 1000
 // the snapshot objects in the catalog's folder whose stop is before the cut.
 // The live snapshot holds everything from before the cut, so no read that
 // starts now fetches any of it; the snapshot itself is never among the dead.
+//
+// Everything is measured on the catalog's own timeline, the timestamps of
+// its tsSeqs: a delta by the tsSeq the index gave it, a snapshot by the stop
+// in its name, which is the tsSeq of the last delta it holds. No clock is
+// read, so the answer depends on the catalog alone.
 type Collectable struct {
 	Catalog string
-	Snap    *SnapInfo     // the live snapshot; nil when there is none, and then nothing is dead
-	Cut     int64         // Unix second; 0 when nothing can be dead
-	Wait    time.Duration // > 0: the live snapshot is too new to collect behind, and nothing is listed until this has passed
-	Deltas  []DeadDelta   // oldest first
+	Snap    *SnapInfo   // the live snapshot; nil when there is none, and then nothing is dead
+	Cut     int64       // Unix second; 0 when nothing can be dead
+	Deltas  []DeadDelta // oldest first
 	Snaps   []DeadSnap
 }
 
@@ -58,15 +60,15 @@ type DeadSnap struct {
 
 // Collected is what one Collect did.
 type Collected struct {
-	Deltas int           // index entries removed, each after its object was deleted
-	Snaps  int           // snapshot objects deleted
-	Failed int           // objects that could not be deleted; the index entries naming them are kept
-	Wait   time.Duration // > 0: nothing was done, the live snapshot is too new (see Collectable.Wait)
+	Deltas int // index entries removed, each after its object was deleted
+	Snaps  int // snapshot objects deleted
+	Failed int // objects that could not be deleted; the index entries naming them are kept
 }
 
 // Collectable lists what Collect would delete for the catalog, and deletes
 // nothing. A window shorter than a second, zero included, means
-// DefaultCollectWindow. See the Collectable type for what is dead.
+// DefaultCollectWindow; any other window shorter than MinCollectWindow is
+// raised to it. See the Collectable type for what is dead.
 //
 // It needs the bucket that holds the catalog's snapshots to be a
 // storage.Lister: the index names only the live snapshot, so the older ones
@@ -80,7 +82,7 @@ func (c *Client) Collectable(ctx context.Context, catalog string, window time.Du
 	if err != nil {
 		return nil, err
 	}
-	for out.Wait == 0 {
+	for {
 		for _, d := range page.Deltas {
 			out.Deltas = append(out.Deltas, DeadDelta{TsSeq: d.TsSeq, URI: d.URI})
 		}
@@ -108,11 +110,18 @@ func (c *Client) Collectable(ctx context.Context, catalog string, window time.Du
 //   - Entries are chosen in one atomic step with the snapshot pointer, and
 //     removed one by one by their exact content, so no live write is ever
 //     touched, whatever happens to the catalog meanwhile.
-//   - Nothing is collected until the live snapshot has been in storage for
-//     ten minutes (Wait), so a read that listed before it was published has
-//     finished. If the live snapshot is not in storage at all, nothing is
-//     collected and that is the error returned: the deltas are then all
-//     that is left of the catalog.
+//   - If the live snapshot is not in storage, nothing is collected and that
+//     is the error returned: the deltas are then all that is left of the
+//     catalog.
+//   - A read in flight keeps everything it listed as long as the snapshot it
+//     listed stops inside the window, which is ten minutes at the least.
+//
+// What it does not guard against: a read that listed the catalog under a
+// snapshot from before the cut and is still fetching. That takes a catalog
+// that went unread for longer than the window while it was written, and a
+// Collect in the moment between the publication of its new snapshot and the
+// end of a read that began before it. That read fails with an error, never
+// with part of the catalog, and the next one succeeds.
 //
 // What it changes: after a Collect, the live snapshot is the only copy of
 // the history before the cut. It can no longer be rebuilt from the deltas.
@@ -124,13 +133,17 @@ func (c *Client) Collect(ctx context.Context, catalog string, window time.Durati
 	if err := utils.ValidateCatalog(catalog); err != nil {
 		return res, err
 	}
-	window = collectWindow(window)
+	return c.collect(ctx, catalog, collectWindow(window))
+}
+
+// collect is Collect with the window taken as it is.
+func (c *Client) collect(ctx context.Context, catalog string, window time.Duration) (res Collected, err error) {
 	plan, page, err := c.survey(ctx, catalog, window)
 	if err != nil {
 		return res, err
 	}
-	if res.Wait = plan.Wait; res.Wait > 0 || plan.Cut == 0 {
-		return res, nil // too early, or no snapshot to collect behind
+	if plan.Cut == 0 {
+		return res, nil // no snapshot to collect behind
 	}
 	defer func() {
 		c.emitEvent(catalog, "Collect", map[string]any{"deltas": res.Deltas, "snaps": res.Snaps, "failed": res.Failed})
@@ -179,16 +192,18 @@ func (c *Client) Collect(ctx context.Context, catalog string, window time.Durati
 	return res, nil
 }
 
+// collectWindow is the window the exported calls work with: the default for
+// none, and never less than MinCollectWindow.
 func collectWindow(window time.Duration) time.Duration {
 	if window < time.Second {
 		return DefaultCollectWindow
 	}
-	return window
+	return max(window, MinCollectWindow)
 }
 
 // survey takes the first atomic observation of the catalog's dead entries
 // and, from the folder of its snapshots, finds the dead snapshot objects and
-// the age of the live one.
+// makes sure the live one is there.
 func (c *Client) survey(ctx context.Context, catalog string, window time.Duration) (*Collectable, index.Dead, error) {
 	out := &Collectable{Catalog: catalog}
 	first, err := c.idx.Dead(ctx, catalog, window, 0, collectPage)
@@ -218,9 +233,6 @@ func (c *Client) survey(ctx context.Context, catalog string, window time.Duratio
 	for _, o := range objects {
 		if o.Path == livePath {
 			live = true
-			if age := c.now().Sub(o.ModTime); age < collectGrace {
-				out.Wait = collectGrace - age
-			}
 			continue
 		}
 		name, inFolder := strings.CutPrefix(o.Path, catalog+"/")
@@ -230,10 +242,6 @@ func (c *Client) survey(ctx context.Context, catalog string, window time.Duratio
 	}
 	if !live {
 		return nil, first, fmt.Errorf("lake: collect %s: the live snapshot %s is not in storage; nothing was collected", catalog, first.Snap.URI)
-	}
-	if out.Wait > 0 {
-		out.Snaps = nil
-		return out, index.Dead{}, nil
 	}
 	return out, first, nil
 }

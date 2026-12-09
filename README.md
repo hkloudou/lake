@@ -1018,7 +1018,7 @@ client.Use(func(catalog, event string, attrs map[string]any) {
 | `SampleCacheError` | `indicator`, `key`, `op`, `err` — the memo write failed; the computed value is still returned |
 | `RemoveDelta` | `tsSeq` |
 | `DeleteCatalog` | — |
-| `Collect` | `deltas`, `snaps`, `failed` — when a `Collect` has gone through a catalog (not when it had nothing to consider or had to wait) |
+| `Collect` | `deltas`, `snaps`, `failed` — when a `Collect` has gone through a catalog (not for a catalog without a snapshot, which has nothing to consider) |
 | `SnapshotError` | `stop`, `err` — the async snapshot save failed (it is otherwise invisible: reads never wait for it) |
 
 Events fire at operation **start** (before validation / Redis I/O), so
@@ -1136,7 +1136,7 @@ grow with history. That is correct — reads only ever touch the live snapshot
 and the deltas after it — just not free.
 
 **What is dead.** For one catalog and a window (one hour unless you give
-another):
+another; ten minutes at the least, a shorter one is raised to that):
 
 ```
 cut = the second of the live snapshot's stop − window
@@ -1147,16 +1147,21 @@ cut = the second of the live snapshot's stop − window
 
 The live snapshot holds everything from before the cut, so no read that
 starts now fetches any of it. The live snapshot itself is never dead, and a
-catalog without a snapshot has nothing dead. The window is measured on the
-catalog's own timeline: it is how much absorbed history stays behind the
-live snapshot, not an age on the clock.
+catalog without a snapshot has nothing dead.
+
+Everything here is measured on the catalog's own timeline, the timestamps
+of its tsSeqs: a delta by the tsSeq the index gave it, a snapshot by the stop
+in its file name, which is the tsSeq of the last delta it holds. The window
+is how much absorbed history stays behind the live snapshot, not an age on
+the clock. No clock is read at all, so the answer depends on the catalog
+alone and is the same whenever and wherever it is asked.
 
 ```go
 list, err := client.Collectable(ctx, "acme/c42/orders", time.Hour) // lists, deletes nothing
-// list.Cut, list.Deltas (TsSeq, URI), list.Snaps (URI, Size), list.Wait
+// list.Cut, list.Deltas (TsSeq, URI), list.Snaps (URI, Size)
 
 res, err := client.Collect(ctx, "acme/c42/orders", time.Hour) // deletes what Collectable lists
-// res.Deltas, res.Snaps, res.Failed, res.Wait
+// res.Deltas, res.Snaps, res.Failed
 ```
 
 **Objects first, the index after.** `Collect` deletes an object and only then
@@ -1172,12 +1177,10 @@ rest. The next run tries those again.
 - *Live writes.* The entries are chosen in one atomic step together with the
   snapshot pointer and are removed by their exact content, so nothing a read
   still needs is touched, whatever happens to the catalog meanwhile.
-- *Reads in flight.* A read that listed the catalog before its live snapshot
-  was published may still be fetching deltas that snapshot absorbed, and the
-  window does not protect it: a snapshot's stop is the tsSeq of its last
-  write, however long ago that was. So nothing is collected until the live
-  snapshot has been in storage for ten minutes. Until then `Wait` says how
-  long is left, and nothing is listed or deleted.
+- *Reads in flight.* A read that listed the catalog under an older snapshot
+  is still fetching the deltas after it. It keeps all of them as long as
+  that snapshot stops inside the window, and the window is ten minutes at
+  the least: on a catalog that is read regularly, a read has that long.
 - *A missing live snapshot.* If the snapshot the index points at is not in
   storage, the deltas are all that is left of the catalog: nothing is
   deleted, and that is the error returned.
@@ -1189,6 +1192,16 @@ bucket that holds the snapshots, list a folder (`storage.Lister`): the index
 names only the live snapshot, so the older ones are found by listing. The
 three bundled backends do both; on OSS the credentials need permission to
 delete objects and to list the bucket.
+
+**What it does not take care of.** Because the window is not an age on the
+clock, one read is not covered: a catalog is written for longer than the
+window without being read; two reads then overlap; the first to finish
+publishes a snapshot, and the cut jumps forward over everything written
+until a window ago; a `Collect` runs before the other read has fetched it
+all. That read fails with an error — it never returns the catalog without
+the collected writes, and it saves no snapshot — and the next read succeeds.
+It takes all three in the same moment; run `Collect` when a catalog is
+quiet, or retry a failed read.
 
 **What it changes.** After a `Collect`, the live snapshot is the only copy of
 the catalog's history before the cut; it can no longer be rebuilt by
