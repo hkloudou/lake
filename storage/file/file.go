@@ -8,7 +8,10 @@
 // different place on each machine, because a recorded URI names only the
 // bucket and the path below it.
 //
-// Catalog names are case-sensitive, so the filesystem must be too.
+// Catalog names are case-sensitive, so the filesystem must be too. And a path
+// cannot be a file and a directory at once: a catalog whose name has a
+// segment equal to a snapshot file name of the catalog above it
+// ("users/1700000000_5.snap" under "users") cannot store its snapshots here.
 package file
 
 import (
@@ -34,7 +37,10 @@ func (s *Store) Bucket(name string) storage.Storage { return bucket{s.root, name
 type bucket struct{ root, name string }
 
 // file maps an object path to its file. Both parts must stay inside the root:
-// a name that is absolute or climbs out with ".." is refused.
+// a name that is absolute or climbs out with ".." is refused. The check is on
+// the name only. A symbolic link inside the tree is followed: nothing Lake
+// does creates one, so it is the operator's own, for example a bucket kept on
+// another disk.
 func (b bucket) file(path string) (string, error) {
 	if !filepath.IsLocal(b.name) || !filepath.IsLocal(filepath.FromSlash(path)) {
 		return "", fmt.Errorf("file: %q/%q is not a path inside the store", b.name, path)

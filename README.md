@@ -1082,6 +1082,13 @@ changes one of them is a design change, not a bug fix.
   directory tree (`storage/file`) that can hold snapshots only, since a
   filesystem cannot presign an upload. Any other store is a `storage.Storage`
   (and `storage.Presigner`) you implement.
+- **On the file backend, a name segment must not equal a snapshot file name
+  of the catalog above it.** A catalog's snapshots are files in the directory
+  of its name, and a path cannot be a file and a directory at once: the
+  catalog `users/1700000000_5.snap` needs a directory where `users` keeps a
+  snapshot file of that name. Such a catalog still reads correctly, but it
+  never gets a snapshot — every read replays all its deltas and emits
+  `SnapshotError`. Object stores have flat keys and no such clash.
 - **Object paths carry no hash shard.** All objects of a catalog share its
   name as their key prefix. Object stores partition by key prefix, and OSS's
   own guidance for sustained very high request rates is a randomised prefix;
