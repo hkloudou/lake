@@ -1,232 +1,197 @@
 package lake
 
 import (
-	"encoding/json"
-	"errors"
+	"context"
+	"strings"
 	"testing"
-	"time"
 
 	"github.com/hkloudou/lake/v3/internal/index"
 )
 
-// marshalSampleCache builds a memo entry exactly as loadAndCache stores it
-// (tests plant entries with it); an empty generation is normalised to "0".
-func marshalSampleCache(meta SampleMeta, data any) ([]byte, error) {
-	if meta.RemoveGen == "" {
-		meta.RemoveGen = "0"
-	}
-	return json.Marshal([4]any{meta.Score, meta.UpdatedAt, meta.RemoveGen, data})
-}
+// oneCatalog is the names function of a Sampler that reads the catalog its
+// key names — the single-document case.
+func oneCatalog(key string) []string { return []string{key} }
 
-// listAt builds a ListResult whose LastUpdated() == score.
-func listAt(score float64) *ListResult {
-	return &ListResult{Entries: []index.DeltaInfo{{Score: score}}}
-}
-
-// TestSampleCacheCodec round-trips the [score, updatedAt, removeGen, data]
-// format and confirms the legacy shorter formats fail to decode (so a
-// reader treats them as a miss and recomputes).
-func TestSampleCacheCodec(t *testing.T) {
-	raw, err := marshalSampleCache(SampleMeta{Score: 12.5, UpdatedAt: 1700, RemoveGen: "3"}, map[string]int{"a": 1})
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	meta, data, err := unmarshalSampleCache[map[string]int](raw)
+// TestSampleMemoCodec round-trips the [version, data] format and confirms
+// every other shape fails to decode (so a reader treats it as a miss and
+// recomputes).
+func TestSampleMemoCodec(t *testing.T) {
+	version, data, err := unmarshalSample[map[string]int](`["users@1700000000_5#0",{"a":1}]`)
 	if err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if meta.Score != 12.5 || meta.UpdatedAt != 1700 || meta.RemoveGen != "3" {
-		t.Fatalf("meta round-trip: got %+v", meta)
+	if version != "users@1700000000_5#0" || data["a"] != 1 {
+		t.Fatalf("round-trip: version=%q data=%+v", version, data)
 	}
-	if data["a"] != 1 {
-		t.Fatalf("data round-trip: got %+v", data)
-	}
-
-	// An empty generation is stored normalized, so a decoded entry always
-	// compares equal against a no-removals ListResult.
-	raw, _ = marshalSampleCache(SampleMeta{Score: 1, UpdatedAt: 1}, 0)
-	if meta, _, err := unmarshalSampleCache[int](raw); err != nil || meta.RemoveGen != "0" {
-		t.Fatalf("normalized gen: meta=%+v err=%v, want RemoveGen \"0\"", meta, err)
-	}
-
-	// Legacy 2- and 3-element formats must NOT decode as valid entries.
-	for _, legacy := range []string{`[12.5,{"a":1}]`, `[12.5,1700,{"a":1}]`} {
-		if _, _, err := unmarshalSampleCache[map[string]int]([]byte(legacy)); err == nil {
-			t.Fatalf("legacy cache value %s must fail to decode (forces recompute)", legacy)
+	for _, foreign := range []string{
+		`[12.5,1700,"0",{"a":1}]`, // the four-element format of earlier v3 builds
+		`["v"]`,                   // too short
+		`{"version":"v"}`,         // not an array
+		`[7,{"a":1}]`,             // version is not a string
+		`not json`,
+	} {
+		if _, _, err := unmarshalSample[map[string]int](foreign); err == nil {
+			t.Errorf("memo value %s must fail to decode (forces a recompute)", foreign)
 		}
 	}
 }
 
-// TestNewSamplerValidatesIndicator: the indicator is embedded verbatim in
-// the Redis memo key "<prefix>:m:<indicator>", so NewSampler enforces the
-// catalog charset on it (fail-fast panic, per package policy).
-func TestNewSamplerValidatesIndicator(t *testing.T) {
-	loader := func(*ListResult) (int, error) { return 0, nil }
+// TestNewSamplerValidates: the indicator is embedded verbatim in the Redis
+// memo key "lake3:m:<indicator>", so NewSampler enforces the catalog charset
+// on it; a nil names function or loader is equally a programmer error.
+func TestNewSamplerValidates(t *testing.T) {
+	loader := func(context.Context, string, []*ListResult) (int, error) { return 0, nil }
 
 	for _, ok := range []string{"x", "user-stats", "a/b", "A.B_c"} {
-		NewSampler[int](ok, loader) // must not panic
+		NewSampler(ok, oneCatalog, loader) // must not panic
 	}
-	for _, bad := range []string{"a:b", "a|b", "(paren", "has space", "中文"} {
-		func() {
-			defer func() {
-				if recover() == nil {
-					t.Errorf("indicator %q: expected panic, got none", bad)
-				}
-			}()
-			NewSampler[int](bad, loader)
+	mustPanic := func(name string, fn func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Errorf("%s: expected panic, got none", name)
+			}
 		}()
+		fn()
+	}
+	for _, bad := range []string{"", "a:b", "a|b", "(paren", "has space", "中文"} {
+		mustPanic("indicator "+bad, func() { NewSampler(bad, oneCatalog, loader) })
+	}
+	mustPanic("nil names", func() { NewSampler[string, int]("x", nil, loader) })
+	mustPanic("nil loader", func() { NewSampler[string, int]("x", oneCatalog, nil) })
+}
+
+// TestSampleField pins how a key becomes its memo hash field: the JSON of
+// the string or of the tuple, so no two keys can ever share a field.
+func TestSampleField(t *testing.T) {
+	if got, err := sampleField("c42"); err != nil || got != `"c42"` {
+		t.Errorf(`string key: got %s, %v; want "c42"`, got, err)
+	}
+	if got, err := sampleField([2]string{"A", "c42"}); err != nil || got != `["A","c42"]` {
+		t.Errorf(`pair key: got %s, %v; want ["A","c42"]`, got, err)
+	}
+	if got, err := sampleField([3]string{"A", "c42", "2026-11"}); err != nil || got != `["A","c42","2026-11"]` {
+		t.Errorf("triple key: got %s, %v", got, err)
+	}
+	if got, err := sampleField([4]string{"a", "b", "c", "d"}); err != nil || got != `["a","b","c","d"]` {
+		t.Errorf("quad key: got %s, %v", got, err)
+	}
+
+	// A joined string would map these two keys to the same "a/b/c".
+	left, _ := sampleField([2]string{"a/b", "c"})
+	right, _ := sampleField([2]string{"a", "b/c"})
+	if left == right {
+		t.Errorf("distinct keys share the field %s", left)
+	}
+	// Same strings, different tuple length: different keys, different fields.
+	pair, _ := sampleField([2]string{"a", "b"})
+	single, _ := sampleField("a")
+	if pair == single {
+		t.Errorf("a string key and a tuple key share the field %s", pair)
+	}
+
+	// An array literal that is one element short compiles with "" in the
+	// missing slot; that must be an error, not a read of some other catalog.
+	for name, bad := range map[string]func() (string, error){
+		"empty string":       func() (string, error) { return sampleField("") },
+		"short pair literal": func() (string, error) { return sampleField([2]string{"A"}) },
+		"empty middle":       func() (string, error) { return sampleField([3]string{"A", "", "x"}) },
+		"invalid utf-8":      func() (string, error) { return sampleField([2]string{"A", "\xff"}) },
+	} {
+		if got, err := bad(); err == nil {
+			t.Errorf("%s: expected an error, got field %s", name, got)
+		}
 	}
 }
 
-// TestSamplerIsStale locks in the layered staleness contract: the data-
-// version floor is mandatory, while maxAge and shouldRefresh can only ADD
-// refresh triggers — never suppress one the data version requires.
-func TestSamplerIsStale(t *testing.T) {
-	base := NewSampler[int]("x", func(*ListResult) (int, error) { return 0, nil })
-	noPeers := map[string]*ListResult(nil) // tests don't exercise peers here
+// TestInputsVersion pins the validity token: every input's name, newest
+// tsSeq and removal generation. A snapshot absorbing the deltas must not
+// change it; a write, a removal or a different set of names must.
+func TestInputsVersion(t *testing.T) {
+	ts := index.TimeSeqID{Timestamp: 1700000000, SeqID: 5}
+	withDeltas := &ListResult{Entries: []index.DeltaInfo{{TsSeq: index.TimeSeqID{Timestamp: 1700000000, SeqID: 4}}, {TsSeq: ts}}}
+	absorbed := &ListResult{LatestSnap: &index.SnapInfo{StopTsSeq: ts}}
+	empty := &ListResult{}
 
-	// Floor satisfied: cached version >= current, positive → fresh.
-	if base.isStale(SampleMeta{Score: 100, RemoveGen: "0"}, listAt(100), noPeers) {
-		t.Error("equal version should be fresh")
+	names := []string{"A/c42/orders", "_common/c42/profile"}
+	got := inputsVersion(names, []*ListResult{withDeltas, empty})
+	if want := "A/c42/orders@1700000000_5#0,_common/c42/profile@0#0"; got != want {
+		t.Fatalf("version = %q, want %q", got, want)
 	}
-	// Data advanced → stale regardless of anything else.
-	if !base.isStale(SampleMeta{Score: 100, RemoveGen: "0"}, listAt(200), noPeers) {
-		t.Error("advanced data version must be stale")
-	}
-	// Empty catalog: a sample computed at version 0 for a catalog still at
-	// version 0 is a valid hit — otherwise every pre-provisioned empty
-	// catalog would re-run its loader (and re-write the memo) on every call.
-	// The removal-generation check still guards a catalog emptied by
-	// RemoveDelta, and the first real write (version > 0) invalidates.
-	if base.isStale(SampleMeta{Score: 0, RemoveGen: "0"}, listAt(0), noPeers) {
-		t.Error("zero score for a still-empty catalog must be a hit")
-	}
-	// But a zero/garbage score never serves once the catalog has data.
-	if !base.isStale(SampleMeta{Score: 0, RemoveGen: "0"}, listAt(100), noPeers) {
-		t.Error("zero score with data present must be stale")
-	}
-	if !base.isStale(SampleMeta{Score: -1, RemoveGen: "0"}, listAt(0), noPeers) {
-		t.Error("negative (corrupt) score must be stale")
-	}
-	// Removal-generation mismatch is mandatory staleness in BOTH directions:
-	// the entry was not computed from the caller's view of the log.
-	if !base.isStale(SampleMeta{Score: 100, RemoveGen: "1"}, listAt(100), noPeers) {
-		t.Error("entry from a different generation must be stale")
-	}
-	genList := listAt(100)
-	genList.removeGen = "2"
-	if !base.isStale(SampleMeta{Score: 100, RemoveGen: "1"}, genList, noPeers) {
-		t.Error("generation mismatch must be stale")
-	}
-	genList.removeGen = "1"
-	if base.isStale(SampleMeta{Score: 100, RemoveGen: "1"}, genList, noPeers) {
-		t.Error("matching generations must be fresh")
+	if after := inputsVersion(names, []*ListResult{absorbed, empty}); after != got {
+		t.Errorf("a snapshot absorbing the deltas changed the version: %q -> %q", got, after)
 	}
 
-	// maxAge: fresh within the window, stale past it.
-	now := time.Now().Unix()
-	aged := NewSampler[int]("x", base.loader, WithMaxAge[int](10*time.Second))
-	if aged.isStale(SampleMeta{Score: 100, RemoveGen: "0", UpdatedAt: now - 5}, listAt(100), noPeers) {
-		t.Error("within maxAge should be fresh")
+	newer := &ListResult{Entries: []index.DeltaInfo{{TsSeq: index.TimeSeqID{Timestamp: 1700000001, SeqID: 1}}}}
+	if inputsVersion(names, []*ListResult{withDeltas, newer}) == got {
+		t.Error("a write to the second input must change the version")
 	}
-	if !aged.isStale(SampleMeta{Score: 100, RemoveGen: "0", UpdatedAt: now - 15}, listAt(100), noPeers) {
-		t.Error("past maxAge should be stale")
+	removed := &ListResult{Entries: withDeltas.Entries, removeGen: "1"}
+	if inputsVersion(names, []*ListResult{removed, empty}) == got {
+		t.Error("a removal generation bump must change the version")
 	}
-
-	// Sub-second maxAge must not truncate to "always stale": an entry
-	// computed this very second is younger than maxAge → fresh.
-	subSec := NewSampler[int]("x", base.loader, WithMaxAge[int](500*time.Millisecond))
-	if subSec.isStale(SampleMeta{Score: 100, RemoveGen: "0", UpdatedAt: now + 1}, listAt(100), noPeers) {
-		t.Error("sub-second maxAge with zero elapsed must be fresh")
-	}
-	if !subSec.isStale(SampleMeta{Score: 100, RemoveGen: "0", UpdatedAt: now - 1}, listAt(100), noPeers) {
-		t.Error("sub-second maxAge past one elapsed second must be stale")
-	}
-
-	// shouldRefresh is additive: true forces a refresh even when fresh...
-	force := NewSampler[int]("x", base.loader, WithShouldRefresh[int](
-		func(SampleMeta, *ListResult, map[string]*ListResult) bool { return true }))
-	if !force.isStale(SampleMeta{Score: 100, RemoveGen: "0"}, listAt(100), noPeers) {
-		t.Error("shouldRefresh=true must force a refresh")
-	}
-	// ...and false cannot suppress the data-version floor.
-	keep := NewSampler[int]("x", base.loader, WithShouldRefresh[int](
-		func(SampleMeta, *ListResult, map[string]*ListResult) bool { return false }))
-	if !keep.isStale(SampleMeta{Score: 100, RemoveGen: "0"}, listAt(200), noPeers) {
-		t.Error("shouldRefresh=false must not override the data-version floor")
+	if inputsVersion([]string{"A/c42/orders", "_common/c42/billing"}, []*ListResult{withDeltas, empty}) == got {
+		t.Error("reading a different catalog must change the version")
 	}
 }
 
-// TestSamplerCrossCatalogRefresh: the shouldRefresh predicate can read
-// a peer's LastUpdated() and force a recompute when the peer has moved
-// past the version the sample recorded as its dependency baseline.
-func TestSamplerCrossCatalogRefresh(t *testing.T) {
-	// Sentinel for "the sample was computed assuming peer B at version 50".
-	const baselineB = 50.0
+// TestSampleRejectsBadKeyBeforeAnything: an invalid key is reported for that
+// key alone, and neither the names function nor the loader runs for it.
+func TestSampleRejectsBadKeyBeforeAnything(t *testing.T) {
+	c := newDeadClient(t)
+	called := false
+	s := NewSampler("risk",
+		func(k [2]string) []string { called = true; return []string{k[0] + "/" + k[1]} },
+		func(context.Context, [2]string, []*ListResult) (int, error) { called = true; return 0, nil })
 
-	sampler := NewSampler[int]("x",
-		func(*ListResult) (int, error) { return 0, nil },
-		WithShouldRefresh[int](func(_ SampleMeta, _ *ListResult, peers map[string]*ListResult) bool {
-			b := peers["B"]
-			return b != nil && b.LastUpdated() > baselineB
-		}),
-	)
-	meta := SampleMeta{Score: 100, RemoveGen: "0"} // self's data version unchanged
-
-	// Peer B still at baseline → fresh.
-	peers := map[string]*ListResult{"A": listAt(100), "B": listAt(baselineB)}
-	if sampler.isStale(meta, peers["A"], peers) {
-		t.Error("peer at baseline must NOT trigger refresh")
+	if _, err := s.Sample(context.Background(), c, [2]string{"A"}); err == nil || !strings.Contains(err.Error(), "empty") {
+		t.Fatalf("short key: err = %v, want an empty-element error", err)
 	}
-
-	// Peer B advanced → predicate fires, refresh required.
-	peers["B"] = listAt(baselineB + 1)
-	if !sampler.isStale(meta, peers["A"], peers) {
-		t.Error("peer past baseline MUST trigger refresh")
-	}
-
-	// Peer absent from batch context: predicate can't see B → no refresh.
-	// Caller is responsible for including B in BatchList if they want
-	// this dependency evaluated.
-	peers = map[string]*ListResult{"A": listAt(100)}
-	if sampler.isStale(meta, peers["A"], peers) {
-		t.Error("absent peer must not trigger refresh (predicate sees nil)")
+	if called {
+		t.Fatal("names/loader must not run for an invalid key")
 	}
 }
 
-// TestSamplerFinalize verifies the error-handling contract: a loader error
-// is unwrapped (so caller errors.Is works), a fallback substitutes only
-// when it accepts the error, and non-loader (internal) errors propagate.
-func TestSamplerFinalize(t *testing.T) {
-	sentinel := errors.New("db down")
+// TestSampleWithoutClientOrCatalogs: the remaining misuse cases are per-key
+// errors, never panics.
+func TestSampleWithoutClientOrCatalogs(t *testing.T) {
+	loader := func(context.Context, string, []*ListResult) (int, error) { return 0, nil }
 
-	// No fallback: the original loader error surfaces, unwrapped.
-	plain := NewSampler[int]("x", func(*ListResult) (int, error) { return 0, nil })
-	if _, err := plain.finalize(0, &loaderError{err: sentinel}); !errors.Is(err, sentinel) {
-		t.Fatalf("expected unwrapped sentinel, got %v", err)
+	if _, err := NewSampler("x", oneCatalog, loader).Sample(context.Background(), nil, "users"); err == nil {
+		t.Error("nil Client: expected an error")
 	}
 
-	// Fallback default: substitutes a value, drops the error.
-	def := NewSampler[int]("x", plain.loader, WithLoaderErrorDefault[int](42))
-	if v, err := def.finalize(0, &loaderError{err: sentinel}); err != nil || v != 42 {
-		t.Fatalf("expected (42, nil), got (%d, %v)", v, err)
+	c := newDeadClient(t)
+	none := NewSampler("x", func(string) []string { return nil }, loader)
+	if _, err := none.Sample(context.Background(), c, "users"); err == nil || !strings.Contains(err.Error(), "reads no catalog") {
+		t.Errorf("no catalogs: err = %v", err)
 	}
 
-	// Fallback that declines (ok=false) propagates the unwrapped error.
-	decline := NewSampler[int]("x", plain.loader, WithLoaderErrorFallback[int](
-		func(error) (int, bool) { return 0, false }))
-	if _, err := decline.finalize(0, &loaderError{err: sentinel}); !errors.Is(err, sentinel) {
-		t.Fatalf("declined fallback must propagate sentinel, got %v", err)
+	// A names function that produces an invalid catalog name: the listing
+	// reports it, and the loader never runs.
+	ran := false
+	bad := NewSampler("x", func(k string) []string { return []string{k + "//profile"} },
+		func(context.Context, string, []*ListResult) (int, error) { ran = true; return 0, nil })
+	if _, err := bad.Sample(context.Background(), c, "users"); err == nil || !strings.Contains(err.Error(), "invalid catalog") {
+		t.Errorf("invalid catalog name: err = %v", err)
 	}
-
-	// A non-loader (internal) error is never eligible for the fallback.
-	internal := errors.New("marshal sample: boom")
-	if _, err := def.finalize(0, internal); !errors.Is(err, internal) {
-		t.Fatalf("internal error must propagate as-is, got %v", err)
+	if ran {
+		t.Error("loader must not run when an input failed to list")
 	}
+}
 
-	// Happy path is a passthrough.
-	if v, err := def.finalize(7, nil); err != nil || v != 7 {
-		t.Fatalf("expected (7, nil), got (%d, %v)", v, err)
+// TestBatchSample_EmptyAndDuplicateKeys: no keys in, empty map out; a key
+// given twice is one entry.
+func TestBatchSample_EmptyAndDuplicateKeys(t *testing.T) {
+	c := newDeadClient(t)
+	s := NewSampler("x", oneCatalog, func(context.Context, string, []*ListResult) (int, error) { return 0, nil })
+	if out := s.Batch(context.Background(), c, nil); len(out) != 0 {
+		t.Fatalf("expected empty result, got %v", out)
+	}
+	// The index Redis is unreachable here, so each key reports the listing
+	// error — once per distinct key.
+	out := s.Batch(context.Background(), c, []string{"a", "b", "a"})
+	if len(out) != 2 || out["a"] == nil || out["a"].Err == nil || out["b"] == nil || out["b"].Err == nil {
+		t.Fatalf("expected one error entry per distinct key, got %+v", out)
 	}
 }

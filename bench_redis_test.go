@@ -110,23 +110,19 @@ func BenchmarkRead(b *testing.B) {
 	}
 }
 
-// BenchmarkSampleHit measures the memoised sample fast path (one HGET, cache
-// hit, no loader run).
+// BenchmarkSampleHit measures the memoised sample fast path: one pipelined
+// listing and one HMGET, cache hit, no loader run.
 func BenchmarkSampleHit(b *testing.B) {
 	c, ctx := benchClient(b, 3)
-	sampler := NewSampler[int]("bench-ind", func(lr *ListResult) (int, error) {
-		return len(lr.Entries), nil
+	sampler := NewSampler("bench-ind", oneCatalog, func(_ context.Context, _ string, in []*ListResult) (int, error) {
+		return len(in[0].Entries), nil
 	})
-	lr := c.List(ctx, "bench")
-	if lr.Err != nil {
-		b.Fatal(lr.Err)
-	}
-	if _, err := sampler.Sample(ctx, lr); err != nil {
+	if _, err := sampler.Sample(ctx, c, "bench"); err != nil {
 		b.Fatal(err)
 	}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := sampler.Sample(ctx, lr); err != nil {
+		if _, err := sampler.Sample(ctx, c, "bench"); err != nil {
 			b.Fatal(err)
 		}
 	}

@@ -5,7 +5,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hkloudou/lake/v3/internal/index"
 	"github.com/hkloudou/lake/v3/storage/cached"
 	"github.com/hkloudou/lake/v3/storage/mem"
 )
@@ -21,7 +20,7 @@ import (
 //   - snap byte cache: one STRING per object WITH a TTL → TTL > 0, so it expires
 //     and evicts per key (LRU-friendly, self-bounding).
 //   - sample memo: one HASH per indicator with NO key TTL → TTL == -1. A hot hash
-//     resists LRU and grows one field per catalog forever; bound it another way.
+//     resists LRU and grows one field per sample key forever; bound it another way.
 //
 // Non-destructive: a unique prefix + targeted cleanup, never FlushDB.
 func TestCacheTier_Redis(t *testing.T) {
@@ -46,9 +45,8 @@ func TestCacheTier_Redis(t *testing.T) {
 
 	// Sample memo → cache tier (DB 14) via WithSampleCacheRedis.
 	c := newClient(prefix, idx, memResolver(), WithSampleCacheRedis(cache))
-	stop := index.TimeSeqID{Timestamp: 1700000100, SeqID: 500}
-	list := &ListResult{client: c, catalog: "users", Entries: []index.DeltaInfo{{TsSeq: stop, Score: stop.Score()}}}
-	if _, err := NewSampler[int]("daily", func(*ListResult) (int, error) { return 42, nil }).Sample(ctx, list); err != nil {
+	daily := NewSampler("daily", oneCatalog, func(context.Context, string, []*ListResult) (int, error) { return 42, nil })
+	if _, err := daily.Sample(ctx, c, "users"); err != nil {
 		t.Fatalf("Sample: %v", err)
 	}
 

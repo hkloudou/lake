@@ -25,5 +25,5 @@ func (x *Index) snapsKey() string               { return x.prefix + ":s" }
 func (x *Index) allocKey(catalog string) string { return x.prefix + ":seq:" + catalog }
 func (x *Index) dedupKey(uri string) string     { return x.prefix + ":n:" + uri }
 
-// SampleKey is the memo hash of one sample indicator (field = catalog).
+// SampleKey is the memo hash of one sample indicator (one field per sample key).
 func (x *Index) SampleKey(indicator string) string { return x.prefix + ":m:" + indicator }

@@ -146,17 +146,13 @@ func TestSampleEmptyCatalogCachesOnce_Redis(t *testing.T) {
 	c, _, ctx := newMemClient(t)
 
 	var runs atomic.Int32
-	sampler := NewSampler[string]("empty-ind", func(lr *ListResult) (string, error) {
+	sampler := NewSampler("empty-ind", oneCatalog, func(context.Context, string, []*ListResult) (string, error) {
 		runs.Add(1)
 		return "empty-result", nil
 	})
 
 	for i := 0; i < 3; i++ {
-		list := c.List(ctx, "no-such-catalog")
-		if list.Err != nil {
-			t.Fatal(list.Err)
-		}
-		v, err := sampler.Sample(ctx, list)
+		v, err := sampler.Sample(ctx, c, "no-such-catalog")
 		if err != nil || v != "empty-result" {
 			t.Fatalf("Sample #%d: v=%q err=%v", i, v, err)
 		}

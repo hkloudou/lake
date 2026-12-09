@@ -36,12 +36,25 @@ func (m ListResult) Exist() bool { return m.LatestSnap != nil || len(m.Entries) 
 
 // RemoveGen is the catalog's removal generation observed with this list
 // ("0" until the first RemoveDelta). A removal can lower or preserve
-// LastUpdated, so cross-catalog samplers compare this too.
+// LastUpdated, so a version check must compare this too.
 func (m ListResult) RemoveGen() string {
 	if m.removeGen == "" {
 		return "0"
 	}
 	return m.removeGen
+}
+
+// version identifies the state this list observed: its newest tsSeq and its
+// removal generation. A snapshot absorbing the deltas leaves it unchanged; a
+// write, a RemoveDelta or a DeleteCatalog changes it.
+func (m *ListResult) version() string {
+	last := "0"
+	if n := len(m.Entries); n > 0 {
+		last = m.Entries[n-1].TsSeq.String()
+	} else if m.LatestSnap != nil {
+		last = m.LatestSnap.StopTsSeq.String()
+	}
+	return last + "#" + m.RemoveGen()
 }
 
 // List reads the catalog's snap pointer and the deltas past it in one atomic

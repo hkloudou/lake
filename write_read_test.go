@@ -77,7 +77,7 @@ func TestWriteReadRoundTrip_Redis(t *testing.T) {
 	}
 
 	// ReadString triggered an async snapshot save (WithSnapTarget). Wait for it to
-	// be indexed, both to exercise that path and so its <prefix>:s write lands
+	// be indexed, both to exercise that path and so its "<prefix>:s" write lands
 	// before cleanup (a fire-and-forget goroutine otherwise writes after Cleanup).
 	if !waitFor(func() bool { s, _ := c.idx.GetLatestSnap(ctx, "users"); return s != nil }) {
 		t.Fatal("snapshot was not indexed within timeout")

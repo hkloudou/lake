@@ -70,17 +70,16 @@ func TestEmit_BatchListFiresOnInitFailure(t *testing.T) {
 func TestEmit_SampleFiresOnListErr(t *testing.T) {
 	c, spy := newClientWithSpy(t)
 
-	// Hand-craft a ListResult with Err so Sample short-circuits;
-	// emit must still fire.
-	list := &ListResult{client: c, catalog: "users", Err: errIntentional}
-	sampler := NewSampler[map[string]any]("report",
-		func(*ListResult) (map[string]any, error) { return nil, nil })
-	_, err := sampler.Sample(context.Background(), list)
+	// The index Redis is unreachable, so the listing fails and the loader
+	// never runs; emit must still fire.
+	sampler := NewSampler("report", oneCatalog,
+		func(context.Context, string, []*ListResult) (map[string]any, error) { return nil, nil })
+	_, err := sampler.Sample(context.Background(), c, "users")
 	if err == nil {
-		t.Fatal("expected list-err propagation, got nil")
+		t.Fatal("expected the listing error to propagate, got nil")
 	}
 	if !spy.seen("Sample") {
-		t.Fatal("Sample event must be emitted even when list.Err short-circuits")
+		t.Fatal("Sample event must be emitted even when the listing fails")
 	}
 }
 

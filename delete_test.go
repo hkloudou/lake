@@ -49,14 +49,14 @@ func TestDeleteCatalog_Redis(t *testing.T) {
 	runs := 0
 	// Exist, not len(Entries): the read above may already have snapshotted
 	// the catalog, which empties Entries without changing what exists.
-	sampler := NewSampler[int]("cnt", func(l *ListResult) (int, error) {
+	sampler := NewSampler("cnt", oneCatalog, func(_ context.Context, _ string, in []*ListResult) (int, error) {
 		runs++
-		if l.Exist() {
+		if in[0].Exist() {
 			return 1, nil
 		}
 		return 0, nil
 	})
-	if v, err := sampler.Sample(ctx, c.List(ctx, "users")); err != nil || v != 1 {
+	if v, err := sampler.Sample(ctx, c, "users"); err != nil || v != 1 {
 		t.Fatalf("sample = %d/%v, want 1", v, err)
 	}
 	if !waitFor(func() bool { s, _ := c.idx.GetLatestSnap(ctx, "users"); return s != nil }) {
@@ -83,7 +83,7 @@ func TestDeleteCatalog_Redis(t *testing.T) {
 	if got, _ := ReadString(ctx, list); got != "{}" {
 		t.Fatalf("read after delete = %q, want {}", got)
 	}
-	if v, err := sampler.Sample(ctx, list); err != nil || v != 0 || runs != 2 {
+	if v, err := sampler.Sample(ctx, c, "users"); err != nil || v != 0 || runs != 2 {
 		t.Fatalf("sample after delete = %d/%v (runs=%d), want 0 recomputed", v, err, runs)
 	}
 
