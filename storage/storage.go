@@ -2,7 +2,7 @@
 // storage-agnostic — it never imports a cloud SDK. The embedding program
 // supplies a Resolver that maps a (kind, provider, bucket) to a bucket-scoped
 // Storage; ready-made backends live in optional subpackages (storage/oss,
-// storage/mem).
+// storage/file, storage/mem).
 package storage
 
 import (
@@ -28,6 +28,34 @@ type Storage interface {
 // backend does not, and NewWriteHandle returns ErrPresignNotSupported for it.
 type Presigner interface {
 	PresignPut(ctx context.Context, path string, opts PresignOptions) (PresignedUpload, error)
+}
+
+// Deleter is an optional capability: a Storage that can delete an object.
+// Lake deletes only inside Client.Collect.
+//
+// Deleting an object that is not there is not an error: Delete returns nil
+// when the store says the object does not exist. Anything else — no
+// permission, no such bucket, a failed request — is an error, and Lake then
+// keeps the index entry that names the object.
+type Deleter interface {
+	Delete(ctx context.Context, path string) error
+}
+
+// Lister is an optional capability: a Storage that can list a folder. List
+// returns the objects directly inside dir — those whose path is dir, "/" and
+// one file name — and none from the folders below it; a folder that does not
+// exist is empty. Lake lists a catalog's folder only inside
+// Client.Collectable and Client.Collect, to find the snapshots it no longer
+// points at.
+type Lister interface {
+	List(ctx context.Context, dir string) ([]Object, error)
+}
+
+// Object is one entry of a Lister's result.
+type Object struct {
+	Path    string    // as Get and Delete take it
+	Size    int64     // bytes
+	ModTime time.Time // when the object was last written
 }
 
 // Kind tells a Resolver which class of object Lake is about to access, so it can
@@ -79,6 +107,13 @@ type PresignedUpload struct {
 	Method  string            `json:"method"`
 	Headers map[string]string `json:"headers"`
 }
+
+// ErrDeleteNotSupported and ErrListNotSupported are returned when a cleanup
+// needs a capability the resolved backend does not have.
+var (
+	ErrDeleteNotSupported = errors.New("storage: this backend cannot delete objects")
+	ErrListNotSupported   = errors.New("storage: this backend cannot list a folder")
+)
 
 // ErrPresignNotSupported is returned by backends without presign capability.
 var ErrPresignNotSupported = errors.New("storage: presigned uploads not supported by this backend")

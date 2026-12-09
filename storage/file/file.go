@@ -24,9 +24,12 @@ package file
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/hkloudou/lake/v3/storage"
 )
@@ -77,6 +80,47 @@ func (b bucket) Put(_ context.Context, path string, data []byte) error {
 		return err
 	}
 	return writeFile(name, true, data)
+}
+
+// Delete removes the object's file; one that is not there is not an error.
+func (b bucket) Delete(_ context.Context, path string) error {
+	name, err := b.file(path)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("file: delete: %w", err)
+	}
+	return nil
+}
+
+// List returns the files directly inside dir. The directories of the
+// catalogs below it and the temporary files of writes in progress are left
+// out; a directory that does not exist is empty.
+func (b bucket) List(_ context.Context, dir string) ([]storage.Object, error) {
+	name, err := b.file(dir)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("file: list: %w", err)
+	}
+	var out []storage.Object
+	for _, e := range entries {
+		if !e.Type().IsRegular() || strings.HasPrefix(e.Name(), ".put.") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue // removed since the directory was read
+		}
+		out = append(out, storage.Object{Path: dir + "/" + e.Name(), Size: info.Size(), ModTime: info.ModTime()})
+	}
+	return out, nil
 }
 
 // writeFile puts the parts, one after the other, at name through a temporary

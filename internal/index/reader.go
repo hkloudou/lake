@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -128,18 +129,72 @@ func (x *Index) GetLatestSnap(ctx context.Context, catalog string) (*SnapInfo, e
 	return &SnapInfo{StopTsSeq: stop, URI: uri}, nil
 }
 
-// Absorbed counts the delta entries at or before the catalog's snap stop —
-// the ones no read fetches any more. 0 without a snapshot. Not atomic with
-// the pointer read: against writes and snapshots that is fine (the pointer
-// only moves forward, so the count can only lag), but a DeleteCatalog in
-// between resets the sequence and the count may include the re-created
-// catalog's live deltas. Both are operator calls; they serialise them.
-func (x *Index) Absorbed(ctx context.Context, catalog string) (int64, error) {
-	snap, err := x.GetLatestSnap(ctx, catalog)
-	if err != nil || snap == nil {
-		return 0, err
+// Dead is one atomic observation of what a catalog no longer needs.
+type Dead struct {
+	Snap   *SnapInfo   // the live snapshot; nil when the catalog has none
+	Cut    int64       // Unix second: the snap stop's second less the window; 0 when nothing can be dead
+	Deltas []DeltaInfo // one page of the entries before the cut, oldest first
+}
+
+// Dead reads the snap pointer and up to limit delta entries from before the
+// cut in one atomic Lua call (see deadScript). after is the score of the last
+// entry of the previous page, 0 for the first.
+func (x *Index) Dead(ctx context.Context, catalog string, window time.Duration, after float64, limit int) (Dead, error) {
+	min := "-inf"
+	if after > 0 {
+		min = "(" + strconv.FormatFloat(after, 'f', 6, 64)
 	}
-	return x.rdb.ZCount(ctx, x.deltaKey(catalog), "-inf", strconv.FormatFloat(snap.Score(), 'f', 6, 64)).Result()
+	arr, err := luaDead.Run(ctx, x.rdb, []string{x.snapsKey(), x.deltaKey(catalog)},
+		catalog, int64(window/time.Second), min, limit).Slice()
+	if err != nil {
+		return Dead{}, fmt.Errorf("dead: %w", err)
+	}
+	if len(arr) != 3 {
+		return Dead{}, fmt.Errorf("dead: unexpected reply %v", arr)
+	}
+	raw, ok := arr[0].(string)
+	if !ok { // Lua false → nil → no snap
+		return Dead{}, nil
+	}
+	stop, uri, err := DecodeSnapValue(raw)
+	if err != nil {
+		return Dead{}, fmt.Errorf("decode snap: %w", err)
+	}
+	d := Dead{Snap: &SnapInfo{StopTsSeq: stop, URI: uri}}
+	d.Cut, _ = arr[1].(int64)
+	flat, _ := arr[2].([]any)
+	if len(flat)%2 != 0 {
+		return Dead{}, fmt.Errorf("dead: odd WITHSCORES reply length %d", len(flat))
+	}
+	for i := 0; i < len(flat); i += 2 {
+		member, _ := flat[i].(string)
+		scoreStr, _ := flat[i+1].(string)
+		score, err := strconv.ParseFloat(scoreStr, 64)
+		if err != nil {
+			return Dead{}, fmt.Errorf("dead: invalid score %q", scoreStr)
+		}
+		info, err := DecodeDeltaMember(member, score)
+		if err != nil {
+			return Dead{}, fmt.Errorf("decode delta: %w", err)
+		}
+		d.Deltas = append(d.Deltas, *info)
+	}
+	return d, nil
+}
+
+// Trim removes exactly these entries from the catalog's delta log and
+// returns how many were there. Only entries that Dead returned may be given:
+// a member holds the tsSeq and the URI of one write, so it can never be the
+// entry of another, and an entry that was dead stays dead.
+func (x *Index) Trim(ctx context.Context, catalog string, members []string) (int64, error) {
+	if len(members) == 0 {
+		return 0, nil
+	}
+	args := make([]any, len(members))
+	for i, m := range members {
+		args[i] = m
+	}
+	return x.rdb.ZRem(ctx, x.deltaKey(catalog), args...).Result()
 }
 
 // IterateSnaps streams every catalog's snap to fn via HSCAN (500 fields per

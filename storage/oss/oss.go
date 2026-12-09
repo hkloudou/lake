@@ -11,8 +11,10 @@ package oss
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -125,6 +127,52 @@ func (b *bucket) Put(ctx context.Context, path string, data []byte) error {
 		return err
 	}
 	return h.PutObject(path, bytes.NewReader(data), alioss.WithContext(ctx))
+}
+
+// Delete removes the object. OSS answers a delete of a missing object like
+// any other, and a NoSuchKey answer is taken the same way: the object is not
+// there, which is what was asked for. Every other failure — AccessDenied,
+// NoSuchBucket, the network — is returned.
+func (b *bucket) Delete(ctx context.Context, path string) error {
+	h, err := b.c.handle(b.name)
+	if err != nil {
+		return err
+	}
+	err = h.DeleteObject(path, alioss.WithContext(ctx))
+	var se alioss.ServiceError
+	if err == nil || (errors.As(err, &se) && se.StatusCode == http.StatusNotFound && se.Code == "NoSuchKey") {
+		return nil
+	}
+	return fmt.Errorf("oss: delete %s: %w", path, err)
+}
+
+// List returns the objects directly inside dir: the keys that are dir, "/"
+// and one file name. The "/" delimiter keeps the folders below it out.
+func (b *bucket) List(ctx context.Context, dir string) ([]storage.Object, error) {
+	h, err := b.c.handle(b.name)
+	if err != nil {
+		return nil, err
+	}
+	var (
+		out   []storage.Object
+		token string
+	)
+	for {
+		res, err := h.ListObjectsV2(alioss.Prefix(dir+"/"), alioss.Delimiter("/"), alioss.MaxKeys(1000),
+			alioss.ContinuationToken(token), alioss.WithContext(ctx))
+		if err != nil {
+			return nil, fmt.Errorf("oss: list %s: %w", dir, err)
+		}
+		for _, o := range res.Objects {
+			if o.Key != dir+"/" { // a zero-byte "folder" object some tools create
+				out = append(out, storage.Object{Path: o.Key, Size: o.Size, ModTime: o.LastModified})
+			}
+		}
+		if !res.IsTruncated {
+			return out, nil
+		}
+		token = res.NextContinuationToken
+	}
 }
 
 // PresignPut signs a PUT URL. UserMetadata is baked into the signature, so the

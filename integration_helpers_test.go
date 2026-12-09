@@ -38,6 +38,15 @@ func (presignBucket) PresignPut(context.Context, string, storage.PresignOptions)
 	return storage.PresignedUpload{URL: "mem://upload", Method: "PUT"}, nil
 }
 
+// Like a real object store, it also deletes and lists.
+func (b presignBucket) Delete(ctx context.Context, path string) error {
+	return b.Storage.(storage.Deleter).Delete(ctx, path)
+}
+
+func (b presignBucket) List(ctx context.Context, dir string) ([]storage.Object, error) {
+	return b.Storage.(storage.Lister).List(ctx, dir)
+}
+
 // newMemClient wires a Client against the test Redis (DB 13, under a key
 // prefix of its own that is cleaned up afterwards) and one in-memory store.
 func newMemClient(t testing.TB, opts ...func(*option)) (*Client, *mem.Store, context.Context) {

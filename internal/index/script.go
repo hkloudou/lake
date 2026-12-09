@@ -100,6 +100,34 @@ end
 return {snap or false, rg, redis.call("ZRANGEBYSCORE", KEYS[2], min, "+inf", "WITHSCORES")}
 `
 
+// deadScript reads the snap pointer and a page of the delta entries the
+// catalog no longer needs, in ONE atomic step: the entries whose score lies
+// before the cut, which is the second of the snap stop less the window.
+// Everything before the cut is at or before the snap stop, so the snapshot
+// holds it and no read that lists from now on fetches it. Reading both
+// together is what makes that true of every entry returned, whatever happens
+// to the catalog a moment later.
+// KEYS[1] = snaps hash, KEYS[2] = delta zset; ARGV[1] = catalog, ARGV[2] =
+// window seconds, ARGV[3] = lower score bound ("-inf", or "(score" to resume
+// after a page), ARGV[4] = page size.
+// Returns {snapValue|false, cut, [member, score, ...]}.
+const deadScript = snapScoreLua + `
+local snap = redis.call("HGET", KEYS[1], ARGV[1])
+if not snap then
+  return {false, 0, {}}
+end
+local score = snap_score(snap)
+if not score then
+  return redis.error_reply("undecodable snap value for " .. ARGV[1])
+end
+local cut = math.floor(score) - tonumber(ARGV[2])
+if cut <= 0 then
+  return {snap, 0, {}}
+end
+return {snap, cut, redis.call("ZRANGEBYSCORE", KEYS[2], ARGV[3], "(" .. string.format("%d", cut),
+  "WITHSCORES", "LIMIT", 0, tonumber(ARGV[4]))}
+`
+
 // addSnapScript upserts the snap entry only when the new stop is strictly
 // newer than the stored one (async saves may race across processes) AND the
 // snapshot was computed under the catalog's current removal generation — a
@@ -158,6 +186,7 @@ return 1
 var (
 	luaNotify        = redis.NewScript(notifyScript)
 	luaList          = redis.NewScript(listScript)
+	luaDead          = redis.NewScript(deadScript)
 	luaAddSnap       = redis.NewScript(addSnapScript)
 	luaRemoveDelta   = redis.NewScript(removeDeltaScript)
 	luaDeleteCatalog = redis.NewScript(deleteCatalogScript)

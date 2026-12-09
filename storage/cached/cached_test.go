@@ -2,6 +2,7 @@ package cached
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/hkloudou/lake/v3/storage"
 	"github.com/hkloudou/lake/v3/storage/file"
+	"github.com/hkloudou/lake/v3/storage/mem"
 )
 
 // countingStore is a minimal in-memory storage.Storage that counts Get/Put so a
@@ -202,5 +204,35 @@ func TestResolver_DirectoryCacheInFrontOfABucket(t *testing.T) {
 	}
 	if n := base.gets.Load(); n != 0 {
 		t.Fatalf("the bucket was read %d times; the directory should have answered", n)
+	}
+}
+
+// TestWrap_DeleteAndListGoToTheBackend: a cleanup works through the caching
+// wrapper as it does without it. Delete and List reach the backend when it
+// can do them; when it cannot, the wrapper says so instead of pretending.
+func TestWrap_DeleteAndListGoToTheBackend(t *testing.T) {
+	ctx := context.Background()
+	backend := mem.New().Bucket("snaps")
+	w := Wrap("mem/snaps", backend, newMapCache())
+	if err := w.Put(ctx, "users/1_1.snap", []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	objs, err := w.(storage.Lister).List(ctx, "users")
+	if err != nil || len(objs) != 1 || objs[0].Path != "users/1_1.snap" {
+		t.Fatalf("List through the wrapper = %+v, %v", objs, err)
+	}
+	if err := w.(storage.Deleter).Delete(ctx, "users/1_1.snap"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := backend.Get(ctx, "users/1_1.snap"); err == nil {
+		t.Fatal("the object is still in the backend after a delete through the wrapper")
+	}
+
+	bare := Wrap("p/b", newCountingStore(), newMapCache()) // Get and Put only
+	if err := bare.(storage.Deleter).Delete(ctx, "users/1_1.snap"); !errors.Is(err, storage.ErrDeleteNotSupported) {
+		t.Errorf("Delete on a backend that cannot delete = %v, want ErrDeleteNotSupported", err)
+	}
+	if _, err := bare.(storage.Lister).List(ctx, "users"); !errors.Is(err, storage.ErrListNotSupported) {
+		t.Errorf("List on a backend that cannot list = %v, want ErrListNotSupported", err)
 	}
 }

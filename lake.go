@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/hkloudou/lake/v3/internal/index"
 	"github.com/hkloudou/lake/v3/internal/utils"
@@ -34,6 +35,8 @@ type Client struct {
 
 	handlers atomic.Pointer[[]EventHandler]
 	useMu    sync.Mutex
+
+	now func() time.Time // the clock Collect measures a snapshot's age with
 }
 
 type option struct {
@@ -75,6 +78,7 @@ func newClient(prefix string, rdb *redis.Client, resolve storage.Resolver, opts 
 		snapBucket:    o.snapBucket,
 		snapMinDeltas: o.snapMinDeltas,
 		stores:        map[string]storage.Storage{},
+		now:           time.Now,
 	}
 }
 
