@@ -22,7 +22,10 @@
   never appears in the index — no pending phase, nothing to roll back. Notify is
   idempotent, so a client retry after a lost response never duplicates a write
 - **📜 RFC Standard** — Full RFC 7396 (JSON Merge Patch), plus simple field Replace
-- **⚡ High Throughput** — Up to 999,999 writes/sec per catalog (Lua-bound seqid)
+- **⚡ One Redis call per commit** — `WriteNotify` is a single Lua call. The
+  seqid space allows 999,999 writes per catalog per second, but that is a
+  bound on numbering: the measured rate is about 13,000 commits per second on
+  one connection to a local Redis (`BenchmarkNotify`)
 - **🧩 Storage-agnostic** — Lake core imports no cloud SDK. You inject one
   `func(kind, provider, bucket) (Storage, error)` resolver; each delta records its
   own `provider://bucket/path` locator, so a catalog's bodies can span buckets/clouds
@@ -30,8 +33,9 @@
   write-through Put) routes by object **Kind**: cache snapshots, skip short-lived
   deltas — so the next read skips a cold object-store fetch
 - **🎯 Snapshot Acceleration** — read-path packed snapshots, async generation
-- **🧮 Generic Sampling** — `NewSampler[T]` computes derived data on demand with
-  a layered staleness policy; replaces v2's separate "meta" concept
+- **🧮 Derived values** — a `Sampler` computes a value from the catalogs it
+  declares and caches it until one of them changes; replaces v2's separate
+  "meta" concept
 - **🔍 Event Middleware** — `client.Use(handler)` for logging / monitoring
 
 ## 🧠 How it works
@@ -47,8 +51,9 @@ Two stores, with distinct jobs:
   and the latest-snapshot pointer (one Hash). Never document bodies. It owns the
   *order* of writes — which object storage alone can't reconstruct — so it is
   **authoritative and must persist**.
-- **Object storage — the bodies.** Every delta and snapshot body lives here (OSS
-  / S3 / memory). Lake core imports no cloud SDK: you pass a **Resolver**,
+- **Object storage — the bodies.** Every delta and snapshot body lives here
+  (Aliyun OSS ships as a backend, memory for tests; any other store through
+  your own `Storage`). Lake core imports no cloud SDK: you pass a **Resolver**,
   `func(kind, provider, bucket) (Storage, error)`, and Lake only ever calls `Get`
   / `Put` on what it returns.
 
@@ -79,10 +84,51 @@ the read's critical path (every read with new deltas by default; raise
 document); wrap the resolver in the recommended `storage/cached` decorator and
 bodies come from cache, not a cold fetch.
 
-**Derived data** (`NewSampler`) is memoised in Redis keyed by the catalog's
-version, so a service that reads samples rather than raw documents never
-touches object storage on its hot path — see *Lake is a lazily materialized
-view system* under Design Philosophy.
+**Derived data** (`NewSampler`) is memoised in Redis together with the version
+of every catalog it was computed from, so a service that reads samples rather
+than raw documents never touches object storage on its hot path — see *Lake is
+a lazily materialized view system* under Design Philosophy.
+
+## 🧭 Mental model
+
+Lake is built from a few first principles, and each one removes something.
+They explain what is in the API and — more often — why something is not.
+
+1. **Lake creates one thing: the order of writes.** A body goes from the
+   client straight to object storage; the only act Lake performs is the
+   notify script, which reads Redis's clock, assigns the catalog's next
+   `tsSeq` and appends the entry. Everything else — the merged document,
+   snapshots, samples — is derived from that ordered log and can be rebuilt
+   from it.
+2. **A name is all the structure there is.** A catalog name is free-form
+   segments joined by `/`, and Lake never parses them. Tenants, entities and
+   "fields" are a convention you put in the name — `acme/c42/orders`,
+   `_common/c42/profile` — and what your application calls one record may be
+   several catalogs. Lake has no tenant, no schema, no parent/child relation
+   and no way to list names by prefix: you already know the names you wrote.
+3. **A derived value is a function of the catalogs it reads.** A `Sampler`
+   declares those catalogs for a key, and its cached value is valid exactly
+   while none of them has changed. That is the whole refresh rule — no timer,
+   no custom predicate, no invalidation call — and it is sound only when the
+   loader depends on nothing else.
+4. **Two truths, everything else a cache.** Object storage is the truth for
+   bodies, the index Redis is the truth for their order. Snapshots, cached
+   bodies and sample values are rebuildable: losing them costs a recompute,
+   never data.
+5. **Fixed beats configurable.** Redis keys always start with `lake3`, an
+   object path is the catalog name as it is, a Sampler takes no options.
+   Every knob is a way for two processes of one deployment to disagree, so a
+   knob exists only where deployments genuinely differ (where snapshots go,
+   which Redis holds the cache).
+6. **Lake does not delete and does not run in the background.** No
+   compaction, no reaper, no timers; the only goroutine that outlives a call
+   is the snapshot save a read hands off. What to keep and when to sweep is
+   yours.
+7. **When in doubt, leave it to the caller.** Authentication, tenancy,
+   retention, body validation, upload size, "recompute on write" — each is a
+   policy the embedding program already has. Lake does the part that has one
+   correct answer and stays out of the rest. The price of that choice is
+   written down, not hidden: see [Limitations](#-limitations).
 
 ## 🚀 Quick Start
 
@@ -141,7 +187,7 @@ func main() {
         return nil // deltas: read straight from object storage
     })
 
-    client := lake.New("my-lake", rdb, resolve,
+    client := lake.New(rdb, resolve,
         lake.WithSnapTarget("oss", "my-bucket"), // snapshots (cached by Kind)
     )
 
@@ -168,8 +214,15 @@ func main() {
     for k, v := range h.Upload.Headers {
         req.Header.Set(k, v)
     }
-    if _, err := http.DefaultClient.Do(req); err != nil {
+    resp, err := http.DefaultClient.Do(req)
+    if err != nil {
         log.Fatal(err)
+    }
+    resp.Body.Close()
+    if resp.StatusCode != http.StatusOK {
+        // Notify only once the object store accepted the body: Lake does not
+        // check that the object exists.
+        log.Fatalf("upload: %s", resp.Status)
     }
 
     // 4. Notify Lake — records the delta (carrying h.URI). No storage op here.
@@ -219,12 +272,11 @@ wiring (snap vs delta vs the sample memo) and the Redis policy table are in
 ### Client creation
 
 ```go
-func New(prefix string, rdb *redis.Client, resolve storage.Resolver, opts ...func(*option)) *Client
+func New(rdb *redis.Client, resolve storage.Resolver, opts ...func(*option)) *Client
 ```
 
 | Argument | Description |
 |----------|-------------|
-| `prefix` | Namespaces every Redis key and the seqid counter |
 | `rdb` | The authoritative **index** Redis (must persist) |
 | `resolve` | The single storage-injection point: `func(kind storage.Kind, provider, bucket string) (storage.Storage, error)` |
 
@@ -232,13 +284,24 @@ func New(prefix string, rdb *redis.Client, resolve storage.Resolver, opts ...fun
 |--------|-------------|
 | `WithSnapTarget(provider, bucket)` | Where Lake writes auto-generated snapshots. Omit — or pass both empty — → no auto-snapshotting (reads replay all deltas) |
 | `WithSnapMinDeltas(n)` | Snapshot only once `n` deltas have accumulated past the current snap (default 1). Each snapshot uploads the whole document, so on a large, frequently written catalog the default turns every write into a full-document upload; `n` trades that for replaying up to `n-1` deltas per read |
-| `WithSampleCacheRedis(rdb)` | Route the Sampler memo hash (`<prefix>:m:*`) to a separate, evictable Redis |
+| `WithSampleCacheRedis(rdb)` | Route the Sampler memo hashes (`lake3:m:*`) to a separate, evictable Redis |
 | `(*Client) Use(handler EventHandler)` | Register an event handler (safe on a live Client; copy-on-write) |
 
-A Client has no background goroutines and nothing to close. `New` panics on an
-empty `prefix`, nil `rdb`, or nil `resolve`; option constructors panic on
-invalid input (`WithSnapTarget` on an ambiguous provider/bucket,
-`WithSnapMinDeltas(0)`) — all programmer errors, caught at construction time.
+A Client has no background goroutines and nothing to close. `New` panics on a
+nil `rdb` or nil `resolve`; option constructors panic on invalid input
+(`WithSnapTarget` on an ambiguous provider/bucket, `WithSnapMinDeltas(0)`) —
+all programmer errors, caught at construction time.
+
+**One Redis DB holds one Lake.** Every key Lake writes starts with the fixed
+prefix `lake3`; there is no per-deployment prefix. Two deployments (test and
+production, two products) therefore use separate Redis DBs or instances — for
+the index and for the sample cache alike.
+
+**Several Lakes may share a bucket only if their catalog names never
+collide.** An object path is the catalog name as it is, so two Lakes writing
+the same name would share a folder and overwrite each other's snapshot
+objects. Keeping the names apart — a leading segment per Lake, say — is the
+caller's job.
 
 > **Redis compatibility**: developed and tested against Redis 7.x. The notify
 > script calls `TIME` before writing, which relies on effect-based script
@@ -368,7 +431,7 @@ http.HandleFunc("POST /write/begin", func(w http.ResponseWriter, r *http.Request
 
 ```go
 // Notify side — index Redis and the SAME resolver, no presigning.
-client := lake.New("my-lake", rdb, resolve)
+client := lake.New(rdb, resolve)
 
 http.HandleFunc("POST /write/notify", func(w http.ResponseWriter, r *http.Request) {
     var h lake.WriteHandle
@@ -385,9 +448,9 @@ http.HandleFunc("POST /write/notify", func(w http.ResponseWriter, r *http.Reques
 ```
 
 Three things make the split safe. The handle is untrusted on the notify side:
-its URI must name a delta object of its own `Catalog` (that catalog's path
-prefix, a well-formed UUID, `.dat`), so it can only ever commit a delta into
-the catalog it was issued for. The resolver is
+its URI must name a delta object of its own `Catalog` (the catalog name, `/`,
+a well-formed UUID, `.dat`), so it can only ever commit a delta into the
+catalog it was issued for. The resolver is
 the single definition of what `(provider, bucket)` means, so the URI the
 issuing side records and the backend the notify side's readers fetch from can
 never disagree. And the resolver is called once per handle, possibly
@@ -402,7 +465,7 @@ commits what it is given.
 
 **Handle integrity**: handles round-trip through clients Lake does not trust,
 so `WriteNotify` checks that the URI's object path is a delta path of the
-handle's own `Catalog` — that catalog's prefix, a 32-hex UUID, `.dat`. The
+handle's own `Catalog` — the catalog name, `/`, a 32-hex UUID, `.dat`. The
 provider, bucket, key and UUID live only in the URI, so there is no separate
 field that could disagree with it, and a tampered handle can never point one
 catalog's index at another catalog's objects or at anything that is not a
@@ -413,7 +476,7 @@ catalog is decided at the HTTP layer in front of Lake.
 `Provider` / `Bucket` must be ASCII `[a-zA-Z0-9][a-zA-Z0-9._-]*`, at most 128
 bytes — Lake's own backend-agnostic sanity bound (both parts are recorded in
 every delta's URI). Real
-object stores impose tighter rules of their own (OSS / S3 buckets: 63 chars),
+object stores impose tighter rules of their own (an OSS bucket name: 63 chars),
 surfaced by the backend itself. They are embedded in the recorded URI, so `/`
 `:` `|` are rejected by `NewWriteHandle` (an ambiguous name would make the URI parse
 back to a different object), and WriteNotify re-checks the parsed parts of the
@@ -453,11 +516,12 @@ lake.MergeTypeRFC7396  // = 2: RFC 7396 JSON Merge Patch (null removes)
 | `Read[T any](ctx, *ListResult) (*T, error)` | Generic typed read |
 
 A `ListResult` exposes `LatestSnap`, `Entries` and `Err`, plus three
-accessors: `Exist()` (any persisted state), `LastUpdated()` (the data version:
-score of the newest delta, else the snap stop, else 0) and `RemoveGen()` (the
-removal generation observed with the list, `"0"` until the first
-`RemoveDelta`). The last two are what a cross-catalog `WithShouldRefresh`
-predicate compares against its recorded baseline.
+accessors: `Exist()` (any persisted state), `LastUpdated()` (the score of the
+newest delta, else the snap stop, else 0) and `RemoveGen()` (the removal
+generation observed with the list, `"0"` until the first `RemoveDelta` or
+`DeleteCatalog`). The last two together identify the state a list observed —
+a removal can leave `LastUpdated()` unchanged — and they are what a `Sampler`
+records for every catalog it reads.
 
 ```go
 list := client.List(ctx, "users")
@@ -475,10 +539,11 @@ A `Read*` call takes the `ListResult` through four steps:
    the first failure cancels the rest. A 0-byte object is an error naming the
    delta's tsSeq (the client uploaded nothing — unblock with `RemoveDelta`).
 2. **Memoise.** Fetched delta bodies are kept on the `ListResult`, so reading
-   the same `ListResult` again — or handing it to a `Sampler` loader that
-   reads it — fetches no delta twice. The snapshot body is not kept: each
-   `Read*` call fetches it again (from cache when the policy caches `Snap`).
-   A `ListResult` is not safe for concurrent `Read*` calls.
+   the same `ListResult` again fetches no delta twice. The snapshot body is
+   not kept: each `Read*` call fetches it again (from cache when the policy
+   caches `Snap`). Because of that write-back a `ListResult` is not safe for
+   concurrent `Read*` calls; a `Sampler` hands every loader run copies of its
+   own.
 3. **Merge** in score order, `Replace` then `RFC 7396` as recorded. The result
    never aliases a cached body, so callers may mutate it.
 4. **Snapshot.** With `WithSnapTarget` set and at least `WithSnapMinDeltas`
@@ -489,44 +554,89 @@ A `Read*` call takes the `ListResult` through four steps:
 
 ### Sample (computed, cached)
 
-`NewSampler[T]` is the single entry point for deriving secondary state from a
-catalog. Construct one per `(indicator, T, loader)` and reuse it; it memoises
-each catalog's computed value in the `<prefix>:m:<indicator>` Redis hash and
-recomputes only when stale.
+A `Sampler` derives a value from one or more catalogs and caches it. It is
+three things, fixed at construction:
+
+- an **indicator** — the name of the computation (same charset as a catalog);
+- a **names** function — for a key, the catalogs the value is computed from;
+- a **loader** — computes the value from the listings of exactly those
+  catalogs.
 
 | API | Description |
 |-----|-------------|
-| `NewSampler[T](indicator, loader, …opts) *Sampler[T]` | Build a reusable sampler |
-| `(*Sampler[T]) Sample(ctx, *ListResult) (T, error)` | One catalog: hit → 1 HGET, miss → loader + HSET |
-| `(*Sampler[T]) Batch(ctx, map[string]*ListResult) map[string]*SampleResult[T]` | Many catalogs: 1 HMGET + concurrent loaders for misses |
+| `NewSampler(indicator, names, loader) *Sampler[K, T]` | Build a reusable sampler. No options |
+| `(*Sampler[K, T]) Sample(ctx, *Client, key K) (T, error)` | One key: one pipelined listing of its catalogs + 1 `HMGET`; the loader only on a miss |
+| `(*Sampler[K, T]) Batch(ctx, *Client, keys []K) map[K]*SampleResult[T]` | Many keys: still one listing round-trip (a catalog shared by several keys is listed once) + 1 `HMGET`; loaders run 10 at a time, for the misses only; errors are per key |
+
+The key type `K` is a `string` or a fixed-length `[2]string`, `[3]string` or
+`[4]string`. The length is part of the type, so a sampler declared for a
+`(tenant, company)` pair cannot be called with three strings, and `Batch`
+returns its results keyed by the same value. Each element of a tuple is one
+name segment:
+
+- it cannot be empty — an array literal that is one element short still
+  compiles, with `""` in the missing slot;
+- it cannot contain `/` — joined into a catalog name, `{"a/b", "c"}` and
+  `{"a", "b", "c"}` would be the same thing under two keys.
+
+A plain `string` key has no such structure and may be a whole catalog name,
+`/` included.
 
 ```go
-sampler := lake.NewSampler[Report]("daily",
-    func(l *lake.ListResult) (Report, error) {
-        data, err := lake.ReadMap(ctx, l)
-        if err != nil {
-            return Report{}, err
+// A risk score per (tenant, company), computed from the tenant's own
+// document and one that every tenant shares. The naming is this
+// application's convention — Lake only sees catalog names.
+var risk = lake.NewSampler("risk",
+    func(k [2]string) []string { // k = {tenant, company}
+        return []string{
+            k[0] + "/" + k[1] + "/orders",  // the tenant's own data
+            "_common/" + k[1] + "/profile", // shared by every tenant
         }
-        return buildReport(data), nil
     },
-    lake.WithMaxAge(time.Hour),                              // recompute hourly even if unchanged
-    lake.WithLoaderErrorDefault(Report{Status: "degraded"}), // served on loader error, never cached
-)
+    func(ctx context.Context, k [2]string, in []*lake.ListResult) (Risk, error) {
+        orders, err := lake.ReadMap(ctx, in[0]) // in[i] lists the i-th name
+        if err != nil {
+            return Risk{}, err
+        }
+        profile, err := lake.ReadMap(ctx, in[1])
+        if err != nil {
+            return Risk{}, err
+        }
+        return score(orders, profile), nil
+    })
 
-report, err := sampler.Sample(ctx, client.List(ctx, "users"))
+r, err := risk.Sample(ctx, client, [2]string{"acme", "c42"})
+
+// Many keys at once; "_common/c42/profile" is listed once for both.
+out := risk.Batch(ctx, client, [][2]string{{"acme", "c42"}, {"globex", "c42"}})
+for key, res := range out {
+    fmt.Println(key, res.Value, res.Err)
+}
 ```
 
-Staleness is layered: a **data-version floor** (always on) recomputes when the
-catalog advanced past the cached version; `WithMaxAge(d)` and a custom
-`WithShouldRefresh(fn)` predicate can only *add* recomputes. Loader errors (and
-their `WithLoaderErrorDefault` / `WithLoaderErrorFallback` substitutes) are
-per-call and never written back, so a transient blip can't freeze a degraded
-value into the cache. The memo hash may live on a dedicated cache-tier Redis
-(`WithSampleCacheRedis`); it's a derived cache — flush/restart merely
-recomputes. There is no explicit invalidation call: when a loader's logic
-changes, change the indicator name (`"daily"` → `"daily-v2"`). A deleted
-catalog's entries linger (rejected by generation, overwritten on the next
-compute) — Lake sweeps nothing.
+**The refresh rule is one sentence**: a cached value is served only while
+every catalog its key reads is unchanged — no write, no `RemoveDelta`, no
+`DeleteCatalog` since it was computed. Above, a write to
+`_common/c42/profile` recomputes every tenant's score for that company on its
+next read; a write to `acme/c42/orders` recomputes only acme's. A snapshot
+absorbing the deltas changes nothing. There is no time-based expiry and no
+custom predicate, so **the loader must depend on nothing but its inputs** — a
+loader that also reads a database or the clock keeps serving its first answer.
+
+- **Where it lives.** One Redis hash per indicator, `lake3:m:<indicator>`,
+  one field per key (the key as JSON: `"c42"`, `["acme","c42"]`). The value
+  records the version of every input next to the data. The hash may live on
+  a separate, evictable Redis (`WithSampleCacheRedis`); if that Redis is
+  unreachable, or has evicted the hash, the loader simply runs.
+- **Errors.** A loader error is returned as it is and never cached; a listing
+  error names the input that failed. Nothing substitutes a default value.
+- **No invalidation call.** When the loader's logic changes, the cached
+  values are wrong and Lake cannot know. Delete the hash
+  (`DEL lake3:m:risk`) or give the sampler a new indicator (`"risk-v2"`).
+  Changing what the names function returns needs neither: the names are part
+  of the recorded version.
+- **No sweep.** Fields are never removed; a key nobody asks for any more
+  keeps its last value until the hash is deleted or evicted.
 
 ### Backup
 
@@ -582,24 +692,34 @@ and the catalog may be written again immediately from an empty document.
   dots were forbidden) fails that catalog's `List`. The error quotes the
   entry, tsSeq included, so it can be removed with `RemoveDelta`
 
+### Catalog names
+
+A catalog name is one or more segments joined by a single `/`. Each segment
+is ASCII `[a-zA-Z0-9_][a-zA-Z0-9_.-]*`, and the whole name is at most 128
+bytes. Names are case-sensitive: `Users` and `users` are two catalogs. The
+charset needs no escaping in a Redis key or in an object path, so the name is
+used in both exactly as written. Sample indicators follow the same rules.
+
+Segments mean whatever the application decides; Lake compares whole names and
+nothing else. A common layout is `tenant/entity/field` — `acme/c42/orders`,
+`_common/c42/profile` — which splits one entity's data across catalogs that
+are written, snapshotted and sampled independently. There is no relation
+between `a` and `a/b`, and no call that lists names by prefix.
+
 ### Storage URI
 
 Each delta records where its body lives as `provider://bucket/path`, a complete
 and portable object locator (`ossutil cp oss://bucket/path .` just works). The
-object path is a Lake convention:
+object path is the catalog name followed by one file name:
 
 ```
-{md5(catalog)[0:4]}/{encoded(catalog)}/{uuid}.dat       # delta
-{md5(catalog)[0:4]}/{encoded(catalog)}/{stopTsSeq}.snap # snap
+{catalog}/{uuid}.dat               # delta
+{catalog}/{stopTsSeq}.snap         # snapshot
+{catalog}/{stopTsSeq}-g{gen}.snap  # snapshot saved after a removal (generation gen)
 ```
 
-For path safety the catalog is encoded: pure-lowercase `users` → `(users`,
-pure-uppercase `USERS` → `)USERS`, mixed / non-ASCII → lowercased base32.
-Catalog validation forbids `:` `|` `(` `)` so the forms never collide, and
-names are capped at 128 bytes so the encoded form always fits one path
-component on every backend (the base32 form of 128 bytes is 208 chars, under
-the 255-byte filesystem limit). Sample indicators follow the same rules as
-catalogs.
+Nothing is hashed or encoded, so a bucket can be browsed by catalog. Reads
+never derive a path: they fetch the URI the index entry names.
 
 ### Three-step direct upload
 
@@ -618,27 +738,30 @@ An aborted write leaves at most one orphaned object.
 ### Redis index
 
 ```
-{prefix}:d:{catalog}    ZSet  # delta — per-catalog change log
+lake3:d:{catalog}    ZSet  # delta — per-catalog change log
   score  = timestamp + seqid/1e6        (e.g. 1700000000.000123)
   member = [mergeType, path, tsSeq, uri] (JSON array; written by the notify Lua via cjson)
 
-{prefix}:s              Hash  # snap — deployment-wide, field = catalog
+lake3:s              Hash  # snap — one hash for the whole Lake, field = catalog
   value  = [tsSeq, uri]                 (JSON array; HSCAN drives IterateSnaps)
   field "{catalog}:rg" = removal generation (integer; absent until the first
   RemoveDelta / DeleteCatalog, read as "0"; IterateSnaps skips these fields)
 
-{prefix}:m:{indicator}  Hash  # sample (memo) — per-indicator, field = catalog
-  value  = [score, updatedAt, removeGen, data]  (score = data version, updatedAt = compute time)
+lake3:m:{indicator}  Hash  # sample (memo) — per-indicator, field = the sample key as JSON
+  value  = {"v": version, "d": data}
+  version = "{catalog}@{newest tsSeq}#{removal generation}" of every input, comma-joined
 
-{prefix}:seq:{catalog}  String  # tsSeq allocator — last issued "ts_seq" (7-day TTL)
+lake3:seq:{catalog}  String  # tsSeq allocator — last issued "ts_seq" (7-day TTL)
   Notify floors each allocation by this pair, the snap stop, and the newest
   delta, so a backwards Redis clock step (failover, NTP) can never mint a
   duplicate tsSeq or a write that sorts below the snapshot bound.
 
-{prefix}:n:{uri}        String  # notify dedup — the member committed for this write (1-hour TTL)
+lake3:n:{uri}        String  # notify dedup — the member committed for this write (1-hour TTL)
   A repeat WriteNotify for the same handle returns this entry instead of
   allocating again, so a retried write never overtakes later ones.
 ```
+
+The `lake3` prefix is fixed, which is why one Redis DB holds one Lake.
 
 ### Read flow
 
@@ -677,7 +800,7 @@ resolve := cached.Resolver(backends, func(kind storage.Kind, provider, bucket st
     }
 })
 
-client := lake.New("my-lake",
+client := lake.New(
     redis.NewClient(&redis.Options{Addr: "main-redis:6379"}), // index (durable)
     resolve,
     lake.WithSnapTarget("oss", "my-bucket"),
@@ -685,10 +808,12 @@ client := lake.New("my-lake",
 )
 ```
 
-Cache keys are namespaced by `provider|bucket`, **not** by Lake prefix: two
+Cache keys are namespaced by `provider|bucket` and nothing else: two
 deployments sharing one cache Redis whose resolvers map the same logical
 `(provider, bucket)` to *different* physical buckets would read each other's
 bytes. Give such deployments separate cache instances / DBs, or distinct names.
+The sample memo is keyed by indicator alone, so two Lakes never share a
+sample-cache DB.
 
 Everything in the cache Redis — snapshot bytes *and* the sample memo
 (`WithSampleCacheRedis`) — is rebuildable, so `maxmemory-policy allkeys-lru` plus
@@ -716,8 +841,8 @@ client.Use(func(catalog, event string, attrs map[string]any) {
 | `List` / `BatchList` | — |
 | `Read` | — (every `Read*` call, before bodies are fetched) |
 | `WriteNotify` | `path`, `uri` |
-| `Sample` / `BatchSample` | `indicator` |
-| `SampleCacheError` | `op`, `err` |
+| `Sample` | `indicator`, `key` — once per key, from `Sample` and `Batch` alike. The event's catalog is empty; the catalogs it lists fire `BatchList` |
+| `SampleCacheError` | `indicator`, `key`, `op`, `err` — the memo write failed; the computed value is still returned |
 | `RemoveDelta` | `tsSeq` |
 | `DeleteCatalog` | — |
 | `SnapshotError` | `stop`, `err` — the async snapshot save failed (it is otherwise invisible: reads never wait for it) |
@@ -763,15 +888,15 @@ never fails a user-visible operation.
 
 Put the Sampler next to the log and the shape is familiar: the **raw log** lives
 in object storage, the **views** (sample values) live in Redis, and a view is
-invalidated by the log's own version — the catalog's `LastUpdated()` score and
-its removal generation, both recorded with each cached sample. So on the paths
-a service actually runs, nothing touches object storage:
+invalidated by the log's own version — for every catalog it read, the newest
+tsSeq and the removal generation, recorded with each cached sample. So on the
+paths a service actually runs, nothing touches object storage:
 
 | Path | What it costs |
 |------|---------------|
 | Write commit (`WriteNotify`) | one Redis Lua call |
-| Derived read (`Sample` on a hit) | `List` + `HGET`: two Redis round-trips |
-| Derived read, many catalogs (`Batch`) | `BatchList` + `HMGET`: two round-trips for the whole set |
+| Derived read (`Sample` on a hit) | one pipelined listing + `HMGET`: two Redis round-trips |
+| Derived read, many keys (`Batch`) | the same two round-trips for the whole set |
 | Recompute (first read after a change) | the snapshot + the deltas since it, then the loader |
 
 Object storage is left with two jobs — holding history cheaply, and supplying
@@ -794,7 +919,7 @@ Three consequences to plan around:
   that per process; two processes can both recompute and both `HSET` — correct,
   just redundant.
 - Sample values are Redis-resident, so they are priced as memory:
-  `size(T) × catalogs × indicators`. Route large samples to an evictable
+  `size(T) × keys × indicators`. Route large samples to an evictable
   instance with `WithSampleCacheRedis`; that option exists for exactly this.
 - Freshness is read-driven, not time-driven. Nothing recomputes until someone
   calls `Sample`; a push-style "recompute on write" belongs in your
@@ -849,7 +974,7 @@ a naive one loses data:
   grace longer than your longest read, started when *you* observed the
   pointer's identity (stop + URI, via `List` or `IterateSnaps`) and restarted
   whenever it changes. The index trim itself
-  (`ZREMRANGEBYSCORE {prefix}:d:{catalog} -inf {stop score}`) needs no grace:
+  (`ZREMRANGEBYSCORE lake3:d:{catalog} -inf {stop score}`) needs no grace:
   reads observe pointer and log in one atomic call. (A `ZREM` on a *live*
   delta is never safe; that is what `RemoveDelta` is for.)
 - **In-flight snapshot saves.** A snapshot object exists before its pointer is
@@ -866,13 +991,107 @@ a naive one loses data:
   sweep has already deleted that object, the replay is a poison delta: repair
   it with `RemoveDelta`, and treat a replay that late as the client bug it is.
 
+## 🚧 Limitations
+
+What Lake does not do, stated plainly. Most of it follows from the
+[mental model](#-mental-model): these are chosen trade-offs, and anything that
+changes one of them is a design change, not a bug fix.
+
+**Status and deployment**
+
+- **Alpha.** The v3 API may still change before `v3.0.0`, and a change may
+  alter the object-path or Redis-key format with no migration path.
+- **One Redis DB holds one Lake.** The key prefix is fixed at `lake3`; two
+  Lakes in one DB would share every key. The same holds for the sample-cache
+  Redis.
+- **A shared bucket needs disjoint catalog names.** Object paths are the
+  catalog name as it is, so two Lakes writing the same name into one bucket
+  overwrite each other's snapshot objects.
+- **The index Redis cannot be rebuilt from object storage.** A body is
+  uploaded before its order is assigned: an object carries its catalog in its
+  path (and, on OSS, its field path and merge type as metadata), but not its
+  tsSeq, nor whether it was ever committed.
+  Lose the index and the bodies remain while their order is gone. Persist it
+  and back it up like a database.
+- **One Redis primary takes every commit; Redis Cluster is not supported.**
+  The measured rate is about 13,000 commits per second on one connection to a
+  local Redis (`BenchmarkNotify`). The 999,999-per-second seqid space bounds
+  the numbering, not the throughput.
+- **One storage backend ships**: Aliyun OSS, plus memory for tests. Any other
+  store is a `storage.Storage` (and `storage.Presigner`) you implement.
+- **Object paths carry no hash shard.** All objects of a catalog share its
+  name as their key prefix. Object stores partition by key prefix, and OSS's
+  own guidance for sustained very high request rates is a randomised prefix;
+  Lake does not add one.
+
+**Data model**
+
+- **A catalog is one JSON document, always read whole.** A read fetches the
+  snapshot and every delta after it and merges the entire document in memory;
+  there is no field projection, no range read, no streaming. A snapshot save
+  uploads the whole document again. Size documents accordingly — split a
+  large entity into several catalogs.
+- **Field paths address object members only.** Segments are identifiers
+  (`/a/b`), so an array element cannot be addressed, and a key with a `.`, a
+  `-` or a leading digit cannot be written by path (write its parent instead).
+- **A write under a non-object parent is not rejected up front.** If `/tags`
+  holds an array, a later write to `/tags/x` fails the merge and — like any
+  body that cannot be applied — fails every read of the catalog until that
+  delta is removed with `RemoveDelta`. If `/tags` holds a string, a number or
+  `null`, it is silently replaced by an object. `WriteNotify` cannot tell: it
+  never sees the document.
+- **Bodies are not validated at write time.** `WriteNotify` neither fetches
+  the object nor checks that it exists; an invalid, empty or missing body
+  surfaces on the next read, as an error naming the delta.
+- **No transaction across catalogs, no conditional write within one.**
+  Writers to one catalog are ordered by when they notify, and later writes
+  apply on top of earlier ones.
+- **Order is notify order, in the Redis clock's seconds.** A tsSeq says when
+  a write was committed, not when its body was produced or uploaded.
+- **Notify is idempotent for one hour.** A handle notified again after that
+  appends a second delta naming the same object.
+- **Catalogs cannot be enumerated.** There is no "list catalogs" and no
+  prefix query; `IterateSnaps` walks only the catalogs that have a snapshot.
+
+**Derived values (`Sampler`)**
+
+- **The loader must be a pure function of its declared catalogs.** There is
+  no time-based refresh and no custom predicate; anything else the loader
+  reads goes stale without Lake noticing.
+- **No invalidation API.** After changing loader logic, delete
+  `lake3:m:<indicator>` or rename the indicator.
+- **Inputs are not one consistent cut.** Each catalog is observed atomically,
+  the set of them is not: a sample over two catalogs may combine states a few
+  milliseconds apart. The recorded version is exact for what was read, so the
+  next call recomputes if either has moved since.
+- **Keys are a `string` or a `[2]string` … `[4]string`** — no slice, no
+  struct; a tuple element is never empty and never contains `/`.
+- **The memo only grows.** One hash per indicator with no TTL, one field per
+  key, and nothing removes a field. Put large or high-cardinality samples on
+  an evictable Redis — where eviction drops a whole indicator at once.
+- **The first read after a change pays the recompute**, and two processes may
+  both pay it.
+
+**Operations**
+
+- **Nothing is deleted.** No compaction, retention or garbage collection for
+  index entries, delta objects, superseded snapshots or sample fields.
+  Storage grows with history until you sweep it yourself (see *Lake never
+  deletes*).
+- **No authentication or authorization, no upload size limit, no encryption
+  or compression of bodies.** Each belongs to the layer in front of Lake or to
+  the object store.
+- **A `ListResult` is single-goroutine** for `Read*` calls.
+- **No background repair.** A failed snapshot save is retried only by the
+  next read; an upload that is never notified stays in the bucket.
+
 ## 🔄 Migrating from v2 to v3
 
 v3 is **not** wire-compatible with v2. The headline changes:
 
 - **Module path**: `…/lake/v2` → `…/lake/v3`.
 - **Construction**: `NewLake(metaUrl, opts)` + Redis `lake.setting` → explicit
-  `New(prefix, rdb, resolve, opts)`. `lake.setting`, `WithStorage`, and the
+  `New(rdb, resolve, opts)`. `lake.setting`, `WithStorage`, and the
   `internal/config` layer are gone; storage is injected via a `Resolver`.
 - **Storage is per-write + self-describing**: `WriteRequest` gains
   `Provider` + `Bucket`; the delta records `provider://bucket/path`. The delta
@@ -883,7 +1102,7 @@ v3 is **not** wire-compatible with v2. The headline changes:
 - **`ClearHistory` removed** — Lake no longer deletes anything; `Collectable`
   reports what a sweep of yours may remove. **`AllSnaps` removed** — use
   `IterateSnaps`. **File API**, **`WriteRequest.Meta`**, and **`MotionSample`**
-  removed (use `NewSampler[T]`).
+  removed (use `NewSampler`).
 - **Snapshots auto-generate** to `WithSnapTarget`; omit it to disable.
 
 If you depend on a removed surface and cannot rewrite yet, the v2 line is still
