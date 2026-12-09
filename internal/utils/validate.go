@@ -5,11 +5,10 @@ import (
 	"regexp"
 )
 
-// Length caps, in bytes. A catalog is base32-encoded into ONE object-path
-// component for mixed-case names (base32(128) = 208, under the 255-byte
-// filesystem limit); the field path is recorded verbatim in every delta
-// member; provider / bucket are embedded in every URI (real object stores
-// impose tighter limits of their own and report them themselves).
+// Length caps, in bytes. A catalog is the folder part of every object path
+// it owns and of two Redis keys; the field path is recorded verbatim in every
+// delta member; provider / bucket are embedded in every URI (real object
+// stores impose tighter limits of their own and report them themselves).
 const (
 	MaxCatalogLen     = 128
 	MaxFieldPathLen   = 512
@@ -23,7 +22,8 @@ var (
 	// ever needs escaping.
 	fieldPathRegex = regexp.MustCompile(`^/([a-zA-Z_$][a-zA-Z0-9_$]*(/[a-zA-Z_$][a-zA-Z0-9_$]*)*)?$`)
 	// Catalog (and sample indicator): ASCII segments joined by single "/".
-	// ":" "|" "(" ")" are Redis / member delimiters and path-encoding markers.
+	// It is used as it is in Redis keys and in object paths, so the charset
+	// is one that needs no escaping in either (":" delimits Redis keys).
 	catalogRegex = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.\-]*(/[a-zA-Z0-9_][a-zA-Z0-9_.\-]*)*$`)
 	// Provider / bucket: ParseURI splits on the first "://" and the first
 	// "/", so neither part may contain "/" or ":".
@@ -45,7 +45,7 @@ func ValidateCatalog(catalog string) error {
 		return fmt.Errorf("invalid catalog: %d bytes exceeds the %d-byte limit", len(catalog), MaxCatalogLen)
 	}
 	if !catalogRegex.MatchString(catalog) {
-		return fmt.Errorf(`invalid catalog %q: each segment ASCII [a-zA-Z0-9_][a-zA-Z0-9_.\-]*; segments joined by single "/"; ":" "|" "(" ")" forbidden`, catalog)
+		return fmt.Errorf(`invalid catalog %q: segments of ASCII [a-zA-Z0-9_][a-zA-Z0-9_.\-]* joined by single "/"`, catalog)
 	}
 	return nil
 }

@@ -15,7 +15,7 @@ func TestRemoveDelta(t *testing.T) {
 
 	ctx := context.Background()
 	const catalog = "users"
-	const uri = "oss://bucket/4f3a/(users/abc.dat"
+	const uri = "oss://bucket/users/abc.dat"
 
 	var stops []TimeSeqID
 	for i := 0; i < 3; i++ {

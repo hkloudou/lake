@@ -130,7 +130,7 @@ func NewWriteHandle(ctx context.Context, req WriteRequest, resolve storage.Resol
 // response returns success without appending a second delta.
 //
 // Handles round-trip through clients Lake does not trust, so the URI's object
-// path must be a delta path of this handle's own Catalog (its prefix, a
+// path must be a delta path of this handle's own Catalog (the catalog, "/", a
 // well-formed UUID, ".dat") — a tampered handle can never point one catalog's
 // index at another's objects, or at anything that is not a delta. Whether
 // the caller may commit this Catalog / Path / MergeType is the HTTP layer's

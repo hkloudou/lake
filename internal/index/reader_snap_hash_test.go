@@ -62,7 +62,7 @@ func TestSnapHashRoundTrip(t *testing.T) {
 
 	ctx := context.Background()
 	stop := TimeSeqID{Timestamp: 1700000100, SeqID: 500}
-	uri := "oss://my-bucket/4f3a/(users/1700000100_500.snap"
+	uri := "oss://my-bucket/users/1700000100_500.snap"
 
 	if err := x.AddSnap(ctx, "users", stop, uri, ""); err != nil {
 		t.Fatalf("AddSnap: %v", err)

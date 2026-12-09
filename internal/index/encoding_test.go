@@ -8,7 +8,7 @@ import (
 	"github.com/hkloudou/lake/v3/internal/utils"
 )
 
-const testURI = "oss://my-bucket/4f3a/(users/0123456789abcdef.dat"
+const testURI = "oss://my-bucket/users/0123456789abcdef.dat"
 
 // mkMember builds a delta member the way the notify Lua script does:
 // a JSON array [mergeType, fieldPath, tsSeq, uri].
@@ -64,7 +64,7 @@ func TestDecodeMember(t *testing.T) {
 
 func TestSnapValue(t *testing.T) {
 	stop := TimeSeqID{1700000100, 500}
-	uri := "oss://my-bucket/4f3a/(users/1700000100_500.snap"
+	uri := "oss://my-bucket/users/1700000100_500.snap"
 
 	val, err := EncodeSnapValue(stop, uri)
 	if err != nil {
