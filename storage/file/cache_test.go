@@ -1,6 +1,7 @@
 package file
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io/fs"
@@ -276,4 +277,60 @@ func TestCache_SweepEdges(t *testing.T) {
 	if _, _, err := NewCache(root, time.Hour).Sweep(cancelled); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Sweep with a cancelled context = %v, want context.Canceled", err)
 	}
+}
+
+// TestCache_DeletesBesideReadersAreOnlyMisses: files vanish under the
+// readers' feet — entries expire almost at once, and both the writes and a
+// sweep running in a loop delete them — yet every Take returns the whole,
+// right bytes and no error. A deleted file is a miss, never a conflict.
+func TestCache_DeletesBesideReadersAreOnlyMisses(t *testing.T) {
+	ctx := context.Background()
+	c := NewCache(t.TempDir(), time.Millisecond)
+	keys := []string{"a/1_1.snap", "a/2_1.snap", "b/1_1.snap", "b/c/1_1.snap"}
+	body := func(key string) []byte { return bytes.Repeat([]byte(key+"|"), 4096) } // ~50 KB each
+
+	var (
+		wg      sync.WaitGroup
+		stop    = make(chan struct{})
+		removed atomic.Int64
+		takes   atomic.Int64
+	)
+	running := func() bool {
+		select {
+		case <-stop:
+			return false
+		default:
+			return true
+		}
+	}
+	wg.Go(func() {
+		for running() {
+			n, _, err := c.Sweep(ctx)
+			if err != nil {
+				t.Errorf("Sweep: %v", err)
+				return
+			}
+			removed.Add(int64(n))
+		}
+	})
+	for range 8 {
+		wg.Go(func() {
+			for i := 0; running(); i++ {
+				key := keys[i%len(keys)]
+				got, err := c.Take(ctx, "ns", key, func() ([]byte, error) { return body(key), nil })
+				if err != nil || !bytes.Equal(got, body(key)) {
+					t.Errorf("Take(%s) = %d bytes, %v; want the whole entry and no error", key, len(got), err)
+					return
+				}
+				takes.Add(1)
+			}
+		})
+	}
+	time.Sleep(300 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+	if removed.Load() == 0 || takes.Load() == 0 {
+		t.Fatalf("%d reads, %d files deleted by the sweep: the test did not exercise deletes beside readers", takes.Load(), removed.Load())
+	}
+	t.Logf("%d reads beside %d sweep deletions", takes.Load(), removed.Load())
 }
