@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/hkloudou/lake/v3/storage"
 	"github.com/hkloudou/lake/v3/storage/file"
@@ -170,7 +171,7 @@ func TestResolver_DirectoryCacheInFrontOfABucket(t *testing.T) {
 
 	ctx, root := context.Background(), t.TempDir()
 	base := newCountingStore()
-	dirCache := file.NewCache(root, 2)
+	dirCache := file.NewCache(root, time.Hour)
 	resolve := Resolver(
 		func(storage.Kind, string, string) (storage.Storage, error) { return base, nil },
 		func(kind storage.Kind, _, _ string) Cache {

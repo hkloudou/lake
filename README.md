@@ -327,7 +327,7 @@ your resolver:
 | Package | Constructor | Presign |
 |---------|-------------|---------|
 | `storage/oss` | `oss.New(oss.Config{...}) → (*Client).Bucket(name)` | ✅ |
-| `storage/file` | `file.New(root) → (*Store).Bucket(name)`; `file.NewCache(root, seconds)` as a snapshot cache | ❌ (snapshots) |
+| `storage/file` | `file.New(root) → (*Store).Bucket(name)`; `file.NewCache(root, window)` as a snapshot cache | ❌ (snapshots) |
 | `storage/mem` | `mem.New() → (*Store).Bucket(name)` | ❌ (tests) |
 
 ```go
@@ -366,7 +366,7 @@ remains the place of record, and a directory answers the reads. This is the
 role for a local disk:
 
 ```go
-dirCache := lakefile.NewCache("/var/cache/lake", 2) // lakefile ".../storage/file"
+dirCache := lakefile.NewCache("/var/cache/lake", time.Hour) // lakefile ".../storage/file"
 resolve := cached.Resolver(backends, func(kind storage.Kind, provider, bucket string) cached.Cache {
     if kind == storage.Snap {
         return dirCache // a file at /var/cache/lake/<provider>/<bucket>/<catalog>/<stop>.snap
@@ -383,14 +383,17 @@ the way snapshots are used:
   newer one is saved, however long that takes. So nothing expires with age:
   an entry that is there is served.
 - Only the newest snapshots of a catalog are ever read. Each directory keeps
-  the snapshots of its newest stop seconds — `2` of them above — read from
-  the `{ts}` of the tsSeq in their file names, and when an entry is written,
-  the snapshots of earlier seconds are deleted. Seconds are counted, not
-  files, so the cache stays useful for a catalog written many times a
-  second: a reader is handed a snapshot when it lists and fetches it a
-  moment later, and with `2` that snapshot is still there for at least a
-  second after a newer one arrives. A catalog with ten snapshots a second
-  then holds up to twenty of them.
+  a window of its own history: the snapshots whose stop — the `{ts}` of the
+  tsSeq in their file names — lies within the given time before its newest
+  snapshot's. When an entry is written, the snapshots from before that are
+  deleted. The window is measured on the catalog's own timeline, not on the
+  clock: a catalog snapshotted once a day keeps its latest snapshot, one
+  snapshotted every second keeps an hour of them. It is how long a reader
+  may take between listing a catalog and fetching the snapshot it was
+  pointed at and still find it in the cache. A window below one second
+  means the default, one hour. Its cost is disk — every snapshot saved in
+  that span stays — so give a catalog that is snapshotted many times a
+  second a shorter one.
 - `dirCache.Sweep(ctx, 7*24*time.Hour)` clears the whole tree of files
   written longer ago than that. It is the fallback for what trimming cannot
   reach: a catalog nobody writes to any more. Nothing in Lake runs in the
@@ -1151,11 +1154,11 @@ changes one of them is a design change, not a bug fix.
   filesystem cannot presign an upload. Any other store is a `storage.Storage`
   (and `storage.Presigner`) you implement.
 - **The directory cache has no size limit and no timer.** `file.NewCache`
-  keeps the snapshots of a fixed number of seconds per catalog, and its
-  `Sweep` removes files by age, but only when the program calls it. Until
-  then a catalog that is no longer written keeps its last cached snapshots
-  on disk. Disk use is bounded by the number of catalogs cached, how fast
-  they are snapshotted and how often you sweep, not by a byte count.
+  keeps a time window of snapshots per catalog, and its `Sweep` removes
+  files by age, but only when the program calls it. Until then a catalog
+  that is no longer written keeps its last cached snapshots on disk. Disk
+  use is bounded by the number of catalogs cached, how fast they are
+  snapshotted, the window and how often you sweep, not by a byte count.
 - **Object paths carry no hash shard.** All objects of a catalog share its
   name as their key prefix. Object stores partition by key prefix, and OSS's
   own guidance for sustained very high request rates is a randomised prefix;

@@ -38,7 +38,7 @@ func TestConcurrentReadsSeeWholeWritesAndNeverGoBack_Redis(t *testing.T) {
 		caches  []*file.Cache
 	)
 	for range 2 {
-		dirCache := file.NewCache(t.TempDir(), 2)
+		dirCache := file.NewCache(t.TempDir(), time.Second)
 		resolve := cached.Resolver(presignResolver(store), func(kind storage.Kind, _, _ string) cached.Cache {
 			if kind == storage.Snap {
 				return dirCache

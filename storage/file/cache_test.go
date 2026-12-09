@@ -41,7 +41,7 @@ func files(t *testing.T, dir string) []string {
 // bytes at root/namespace/key; after that the loader is not needed.
 func TestCache_ReadThroughThenHit(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
-	c := NewCache(root, 2)
+	c := NewCache(root, time.Hour)
 	loads := 0
 	load := func() ([]byte, error) { loads++; return []byte(`{"a":1}`), nil }
 
@@ -69,7 +69,7 @@ func TestCache_ReadThroughThenHit(t *testing.T) {
 // saved, so it is served without asking the bucket.
 func TestCache_AnOldEntryIsStillServed(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
-	c := NewCache(root, 2)
+	c := NewCache(root, time.Hour)
 	if err := c.Set(ctx, "ns", "users/1_1.snap", []byte("current")); err != nil {
 		t.Fatal(err)
 	}
@@ -80,15 +80,14 @@ func TestCache_AnOldEntryIsStillServed(t *testing.T) {
 	}
 }
 
-// TestCache_KeepsTheNewestStopSeconds: a directory keeps the snapshots of
-// its keep newest stop seconds — every snapshot of those seconds, however
-// many — and drops the ones of earlier seconds. The second is read from the
-// file name, not from when the file was written, and a later removal
-// generation outranks any second of an earlier one. Whatever is not a
-// snapshot of that directory stays where it is.
-func TestCache_KeepsTheNewestStopSeconds(t *testing.T) {
+// TestCache_KeepsAWindowBeforeTheNewestSnapshot: a directory keeps the
+// snapshots whose stop lies within the window before its newest one's, every
+// one of them, and drops the ones from before. The stop is read from the
+// file name, not from when the file was written. Whatever is not a snapshot
+// of that directory stays where it is.
+func TestCache_KeepsAWindowBeforeTheNewestSnapshot(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
-	c := NewCache(root, 2)
+	c := NewCache(root, 2*time.Second)
 	dir := filepath.Join(root, "ns", "users")
 	set := func(key string) {
 		t.Helper()
@@ -97,43 +96,66 @@ func TestCache_KeepsTheNewestStopSeconds(t *testing.T) {
 		}
 	}
 
-	// Three snapshots within one second and one in the next: two seconds, all
-	// four files stay.
+	// Three snapshots within one second and one in the next: all inside the
+	// two seconds before the newest.
 	for _, key := range []string{"users/1700000000_12.snap", "users/1700000000_5.snap", "users/1700000001_1.snap", "users/1700000000_7.snap"} {
 		set(key)
 	}
 	want := []string{"1700000000_12.snap", "1700000000_5.snap", "1700000000_7.snap", "1700000001_1.snap"}
 	if got := files(t, dir); !slices.Equal(got, want) {
-		t.Fatalf("two seconds of snapshots: %v, want all of %v", got, want)
+		t.Fatalf("snapshots within the window: %v, want all of %v", got, want)
 	}
 
-	// A third second arrives: the whole oldest second goes.
-	set("users/1700000002_1.snap")
-	if got, want := files(t, dir), []string{"1700000001_1.snap", "1700000002_1.snap"}; !slices.Equal(got, want) {
-		t.Fatalf("after a third second: %v, want %v", got, want)
+	// The newest moves two seconds on: second 1700000000 is now before the
+	// window and goes, all three files of it.
+	set("users/1700000003_1.snap")
+	if got, want := files(t, dir), []string{"1700000001_1.snap", "1700000003_1.snap"}; !slices.Equal(got, want) {
+		t.Fatalf("after the newest moved on: %v, want %v", got, want)
 	}
 
 	// Not snapshots of this directory: a delta, and a catalog below.
 	set("users/0123456789abcdef0123456789abcdef.dat")
 	set("users/orders/1_1.snap")
-	// A snapshot of a later removal generation outranks both seconds, whatever its stop.
-	set("users/1700000000_3-g1.snap")
-	want = []string{"0123456789abcdef0123456789abcdef.dat", "1700000000_3-g1.snap", "1700000002_1.snap", "orders"}
+	// A snapshot from before the window is not taken in.
+	set("users/1700000000_9.snap")
+	want = []string{"0123456789abcdef0123456789abcdef.dat", "1700000001_1.snap", "1700000003_1.snap", "orders"}
 	if got := files(t, dir); !slices.Equal(got, want) {
-		t.Fatalf("after the generation-1 snapshot: %v, want %v", got, want)
+		t.Fatalf("after a delta, a catalog below and a too-old snapshot: %v, want %v", got, want)
 	}
 	if got := files(t, filepath.Join(dir, "orders")); !slices.Equal(got, []string{"1_1.snap"}) {
 		t.Fatalf("the catalog below was touched: %v", got)
 	}
 }
 
-// TestCache_ASnapshotOfAnEarlierSecondIsNotStored: a reader that still holds
-// a pointer from an earlier second gets its snapshot from the bucket, and
-// the cache does not take it in: it must not push a newer second out. An
-// older snapshot of a second that is kept is stored like any other.
-func TestCache_ASnapshotOfAnEarlierSecondIsNotStored(t *testing.T) {
+// TestCache_TheLatestGenerationSetsTheWindow: the newest snapshot is the one
+// a reader would be pointed at last, and that is decided by the removal
+// generation before the stop. A snapshot that was saved but never adopted,
+// from an earlier generation and with a later stop, must not make the cache
+// refuse the catalog's real current snapshot.
+func TestCache_TheLatestGenerationSetsTheWindow(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
-	c := NewCache(root, 1)
+	c := NewCache(root, 2*time.Second)
+	for _, key := range []string{
+		"users/1700009999_1.snap",    // generation 0, far later stop: never adopted
+		"users/1700000000_1-g1.snap", // generation 1: the current snapshot
+	} {
+		if err := c.Set(ctx, "ns", key, []byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []string{"1700000000_1-g1.snap", "1700009999_1.snap"}
+	if got := files(t, filepath.Join(root, "ns", "users")); !slices.Equal(got, want) {
+		t.Fatalf("directory = %v, want %v: the generation-1 snapshot must be stored", got, want)
+	}
+}
+
+// TestCache_ASnapshotFromBeforeTheWindowIsNotStored: a reader that still
+// holds a pointer from long ago gets its snapshot from the bucket, and the
+// cache does not take it in. One from inside the window is stored like any
+// other, older than the newest or not.
+func TestCache_ASnapshotFromBeforeTheWindowIsNotStored(t *testing.T) {
+	root, ctx := t.TempDir(), context.Background()
+	c := NewCache(root, time.Second)
 	if err := c.Set(ctx, "ns", "users/5_2.snap", []byte("newest")); err != nil {
 		t.Fatal(err)
 	}
@@ -141,53 +163,59 @@ func TestCache_ASnapshotOfAnEarlierSecondIsNotStored(t *testing.T) {
 	for range 2 {
 		got, err := c.Take(ctx, "ns", "users/3_1.snap", func() ([]byte, error) { loads++; return []byte("older"), nil })
 		if err != nil || string(got) != "older" {
-			t.Fatalf("Take of the earlier second = %q, %v", got, err)
+			t.Fatalf("Take from before the window = %q, %v", got, err)
 		}
 	}
 	if loads != 2 {
-		t.Errorf("the snapshot of the earlier second was loaded %d times, want 2: it is not kept", loads)
+		t.Errorf("the snapshot from before the window was loaded %d times, want 2: it is not kept", loads)
 	}
-	if err := c.Set(ctx, "ns", "users/5_1.snap", []byte("same second")); err != nil {
-		t.Fatal(err)
-	}
-	if got, want := files(t, filepath.Join(root, "ns", "users")), []string{"5_1.snap", "5_2.snap"}; !slices.Equal(got, want) {
-		t.Fatalf("directory = %v, want the two snapshots of the kept second %v", got, want)
-	}
-}
-
-// TestCache_KeepBelowOneKeepsAll: with keep < 1 nothing is ever trimmed.
-func TestCache_KeepBelowOneKeepsAll(t *testing.T) {
-	root, ctx := t.TempDir(), context.Background()
-	c := NewCache(root, 0)
-	for _, key := range []string{"users/1_1.snap", "users/2_1.snap", "users/3_1.snap"} {
-		if err := c.Set(ctx, "ns", key, []byte("x")); err != nil {
+	for _, key := range []string{"users/5_1.snap", "users/4_7.snap"} {
+		if err := c.Set(ctx, "ns", key, []byte("inside the window")); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if got := files(t, filepath.Join(root, "ns", "users")); len(got) != 3 {
-		t.Fatalf("directory = %v, want all three", got)
+	if got, want := files(t, filepath.Join(root, "ns", "users")), []string{"4_7.snap", "5_1.snap", "5_2.snap"}; !slices.Equal(got, want) {
+		t.Fatalf("directory = %v, want %v", got, want)
+	}
+}
+
+// TestCache_AWindowBelowASecondMeansTheDefault: zero, and a bare number
+// passed where a duration belongs, both mean one hour.
+func TestCache_AWindowBelowASecondMeansTheDefault(t *testing.T) {
+	for _, window := range []time.Duration{0, 2, -time.Minute} {
+		root, ctx := t.TempDir(), context.Background()
+		c := NewCache(root, window)
+		for _, key := range []string{"users/1700000000_1.snap", "users/1700003599_1.snap", "users/1700003600_1.snap", "users/1700003601_1.snap"} {
+			if err := c.Set(ctx, "ns", key, []byte("x")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		want := []string{"1700003599_1.snap", "1700003600_1.snap", "1700003601_1.snap"}
+		if got := files(t, filepath.Join(root, "ns", "users")); !slices.Equal(got, want) {
+			t.Errorf("window %v: directory = %v, want the hour before the newest %v", window, got, want)
+		}
 	}
 }
 
 // TestCache_TrimsEvenWhenTheWriteFails: the trimming comes before the write,
 // so a directory that cannot take the new entry — a full disk — still loses
-// its surplus snapshots, which is what makes room again.
+// the snapshots from before the window, which is what makes room again.
 func TestCache_TrimsEvenWhenTheWriteFails(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
-	c := NewCache(root, 1)
+	c := NewCache(root, time.Second)
 	if err := c.Set(ctx, "ns", "users/1_1.snap", []byte("x")); err != nil {
 		t.Fatal(err)
 	}
 	dir := filepath.Join(root, "ns", "users")
 	// A directory sits where the new entry's file should go: the write fails.
-	if err := os.Mkdir(filepath.Join(dir, "2_1.snap"), 0o755); err != nil {
+	if err := os.Mkdir(filepath.Join(dir, "5_1.snap"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Set(ctx, "ns", "users/2_1.snap", []byte("x")); err == nil {
+	if err := c.Set(ctx, "ns", "users/5_1.snap", []byte("x")); err == nil {
 		t.Fatal("the write was expected to fail")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "1_1.snap")); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("the surplus snapshot survived a failed write: %v", err)
+		t.Fatalf("the snapshot from before the window survived a failed write: %v", err)
 	}
 }
 
@@ -197,7 +225,7 @@ func TestCache_TrimsEvenWhenTheWriteFails(t *testing.T) {
 // bytes remain.
 func TestCache_Sweep(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
-	c := NewCache(root, 2)
+	c := NewCache(root, time.Hour)
 	for key, body := range map[string]string{
 		"idle/1_1.snap":         "gone-1",
 		"idle/nested/1_1.snap":  "gone-2",
@@ -242,7 +270,7 @@ func TestCache_Sweep(t *testing.T) {
 func TestCache_SweepEdges(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
 
-	c := NewCache(root, 2)
+	c := NewCache(root, time.Hour)
 	if err := c.Set(ctx, "ns", "users/1_1.snap", []byte("12345")); err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +284,7 @@ func TestCache_SweepEdges(t *testing.T) {
 		t.Fatalf("Sweep without an age = %d removed, %d bytes, %v; want 0 removed, %d bytes", removed, remaining, err, info.Size())
 	}
 
-	never := NewCache(filepath.Join(root, "never-created"), 2)
+	never := NewCache(filepath.Join(root, "never-created"), time.Hour)
 	if removed, remaining, err := never.Sweep(ctx, time.Hour); err != nil || removed != 0 || remaining != 0 {
 		t.Fatalf("Sweep of a missing root = %d, %d, %v; want an empty result", removed, remaining, err)
 	}
@@ -273,7 +301,7 @@ func TestCache_SweepEdges(t *testing.T) {
 func TestCache_LoaderErrorIsNotStored(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
 	sentinel := errors.New("bucket unavailable")
-	if _, err := NewCache(root, 2).Take(ctx, "ns", "users/1_1.snap", func() ([]byte, error) { return nil, sentinel }); !errors.Is(err, sentinel) {
+	if _, err := NewCache(root, time.Hour).Take(ctx, "ns", "users/1_1.snap", func() ([]byte, error) { return nil, sentinel }); !errors.Is(err, sentinel) {
 		t.Fatalf("err = %v, want the loader's error", err)
 	}
 	if _, err := os.Stat(filepath.Join(root, "ns", "users", "1_1.snap")); !errors.Is(err, fs.ErrNotExist) {
@@ -285,7 +313,7 @@ func TestCache_LoaderErrorIsNotStored(t *testing.T) {
 // while it is being loaded wait for that load instead of starting their own.
 func TestCache_ConcurrentMissSharesTheLoad(t *testing.T) {
 	ctx := context.Background()
-	c := NewCache(t.TempDir(), 2)
+	c := NewCache(t.TempDir(), time.Hour)
 	var loads atomic.Int32
 	entered, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
@@ -319,7 +347,7 @@ func TestCache_ConcurrentMissSharesTheLoad(t *testing.T) {
 // leave the cache directory.
 func TestCache_RefusesPathsOutsideTheRoot(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
-	c := NewCache(root, 2)
+	c := NewCache(root, time.Hour)
 	for _, tc := range []struct{ namespace, key string }{
 		{"ns", "../outside"},
 		{"..", "outside"},
@@ -346,7 +374,7 @@ func TestCache_RefusesPathsOutsideTheRoot(t *testing.T) {
 // never a conflict.
 func TestCache_DeletesBesideReadersAreOnlyMisses(t *testing.T) {
 	ctx := context.Background()
-	c := NewCache(t.TempDir(), 2)
+	c := NewCache(t.TempDir(), time.Second)
 	keys := []string{"a/1_1.snap", "a/2_1.snap", "a/3_1.snap", "a/4_1.snap", "b/1_1.snap", "b/c/1_1.snap"}
 	body := func(key string) []byte { return bytes.Repeat([]byte(key+"|"), 4096) } // ~50 KB each
 
@@ -418,7 +446,7 @@ func TestCache_AFileThatDoesNotCheckOutIsAMiss(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			root, ctx := t.TempDir(), context.Background()
-			c := NewCache(root, 2)
+			c := NewCache(root, time.Hour)
 			if err := c.Set(ctx, "ns", "users/1_1.snap", []byte(body)); err != nil {
 				t.Fatal(err)
 			}
@@ -452,7 +480,7 @@ func TestCache_AFileThatDoesNotCheckOutIsAMiss(t *testing.T) {
 // the test holds on both.
 func TestCache_NamesThatDifferOnlyInCaseNeverShareContent(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
-	c := NewCache(root, 2)
+	c := NewCache(root, time.Hour)
 	load := func(body string) func() ([]byte, error) {
 		return func() ([]byte, error) { return []byte(body), nil }
 	}
