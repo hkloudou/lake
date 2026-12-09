@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io/fs"
-	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -37,11 +36,10 @@ import (
 // So a full disk, or a Sweep running beside readers, costs reads of the
 // bucket and never an error.
 //
-// A cache must never answer with the wrong bytes, so every file starts with
-// eight bytes that the content has to agree with:
-//
-//	bytes 0-3  the length of the content, big-endian
-//	bytes 4-7  the CRC-32C of the entry's name, a zero byte, and the content
+// A cache must never answer with the wrong bytes, so every file ends with
+// four bytes the rest has to agree with: the CRC-32C, big-endian, of the
+// entry's name, a zero byte, and the content. The content comes first and
+// is the snapshot as it is.
 //
 // A file that does not check out is a miss like a missing one. That covers
 // a file cut short by a crash (which is why writes are not flushed to disk),
@@ -117,36 +115,36 @@ func (c *Cache) Set(_ context.Context, namespace, key string, data []byte) error
 // stored at all — the reader that asked for it holds its bytes, and nobody
 // will ask again.
 func (c *Cache) write(name, entry string, data []byte) error {
-	if !c.trim(filepath.Dir(name), filepath.Base(name)) || uint64(len(data)) > math.MaxUint32 {
+	if !c.trim(filepath.Dir(name), filepath.Base(name)) {
 		return nil
 	}
-	head := frame(entry, data)
-	return writeFile(name, false, head[:], data)
+	tail := checksum(entry, data)
+	return writeFile(name, false, data, tail[:])
 }
 
-const frameLen = 8
+const checksumLen = 4
 
 var crc32c = crc32.MakeTable(crc32.Castagnoli)
 
-// frame is what precedes the content of a cache file for data stored as
-// entry: its length, and a checksum that covers the entry's name as well.
-func frame(entry string, data []byte) (head [frameLen]byte) {
+// checksum is what follows the content of a cache file for data stored as
+// entry. It covers the entry's name as well as the content.
+func checksum(entry string, data []byte) (tail [checksumLen]byte) {
 	sum := crc32.Update(0, crc32c, []byte(entry))
 	sum = crc32.Update(sum, crc32c, []byte{0})
 	sum = crc32.Update(sum, crc32c, data)
-	binary.BigEndian.PutUint32(head[0:4], uint32(len(data)))
-	binary.BigEndian.PutUint32(head[4:8], sum)
-	return head
+	binary.BigEndian.PutUint32(tail[:], sum)
+	return tail
 }
 
 // unframe returns the content of a cache file, if the file is whole and is
 // the one for entry.
 func unframe(raw []byte, entry string) (data []byte, ok bool) {
-	if len(raw) < frameLen || uint64(len(raw)-frameLen) > math.MaxUint32 {
+	if len(raw) < checksumLen {
 		return nil, false
 	}
-	data = raw[frameLen:]
-	return data, [frameLen]byte(raw[:frameLen]) == frame(entry, data)
+	n := len(raw) - checksumLen
+	data = raw[:n:n] // capped, so that appending to it never reaches the checksum
+	return data, [checksumLen]byte(raw[n:]) == checksum(entry, data)
 }
 
 // trim deletes the snapshots of dir that fall outside the keep newest stop

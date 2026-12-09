@@ -404,9 +404,10 @@ unreadable entry is a miss, answered from the bucket, and a failed write is
 ignored. A full disk or a sweep beside live readers therefore costs reads of
 the bucket, never an error.
 
-A cache must also never answer with the wrong bytes, so each file starts with
-eight bytes the content has to agree with: its length, and a CRC-32C over the
-entry's name and the content. A file that does not check out is a miss too.
+A cache must also never answer with the wrong bytes, so each file is the
+snapshot as it is followed by four bytes it has to agree with: a CRC-32C over
+the entry's name and the content. A file that does not check out is a miss
+too.
 That covers a file cut short by a crash, one damaged later, and — on a
 filesystem that does not tell `Users` from `users`, the default on macOS and
 Windows — a file that belongs to the other catalog. The check costs about

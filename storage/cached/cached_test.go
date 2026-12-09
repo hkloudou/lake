@@ -193,7 +193,7 @@ func TestResolver_DirectoryCacheInFrontOfABucket(t *testing.T) {
 		t.Fatalf("bucket puts = %d, want 1: the bucket stays the place of record", n)
 	}
 	onDisk := filepath.Join(root, "oss", "my-bucket", "acme", ".common", "orders", "1700000000_5.snap")
-	if data, err := os.ReadFile(onDisk); err != nil || !strings.HasSuffix(string(data), `{"total":7}`) {
+	if data, err := os.ReadFile(onDisk); err != nil || !strings.HasPrefix(string(data), `{"total":7}`) {
 		t.Fatalf("cache file = %q, %v", data, err)
 	}
 	if got, err := snaps.Get(ctx, path); err != nil || string(got) != `{"total":7}` {

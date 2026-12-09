@@ -48,11 +48,11 @@ func TestCache_ReadThroughThenHit(t *testing.T) {
 	if got, err := c.Take(ctx, "oss/snaps", "users/1_1.snap", load); err != nil || string(got) != `{"a":1}` {
 		t.Fatalf("first Take = %q, %v", got, err)
 	}
-	// Eight bytes, then the content: its length, and the CRC-32C of the
-	// entry's name, a zero byte and the content (0x24144a81, computed apart
-	// from this code).
+	// The content as it is, then four bytes: the CRC-32C of the entry's
+	// name, a zero byte and the content (0x24144a81, computed apart from
+	// this code).
 	onDisk := filepath.Join(root, "oss", "snaps", "users", "1_1.snap")
-	want := append([]byte{0, 0, 0, 7, 0x24, 0x14, 0x4a, 0x81}, `{"a":1}`...)
+	want := append([]byte(`{"a":1}`), 0x24, 0x14, 0x4a, 0x81)
 	if data, err := os.ReadFile(onDisk); err != nil || !bytes.Equal(data, want) {
 		t.Fatalf("cache file = %q, %v; want %q", data, err, want)
 	}
@@ -404,14 +404,17 @@ func TestCache_AFileThatDoesNotCheckOutIsAMiss(t *testing.T) {
 	const body = `{"name":"Alice","orders":[1,2,3]}`
 	for name, damage := range map[string]func([]byte) []byte{
 		"cut short":         func(b []byte) []byte { return b[:len(b)-3] },
-		"one byte changed":  func(b []byte) []byte { b[len(b)-5] ^= 0x01; return b },
+		"cut at a boundary": func(b []byte) []byte { return b[:len(b)-4] }, // the content without its checksum
+		"one byte changed":  func(b []byte) []byte { b[len(b)-9] ^= 0x01; return b },
 		"empty":             func([]byte) []byte { return nil },
-		"header only":       func(b []byte) []byte { return b[:8] },
-		"no header":         func(b []byte) []byte { return b[8:] },
-		"longer than said":  func(b []byte) []byte { return append(b, '}') },
-		"length replaced":   func(b []byte) []byte { b[3]++; return b },
-		"checksum replaced": func(b []byte) []byte { copy(b[4:8], []byte{0, 0, 0, 0}); return b },
-		"another layout":    func(b []byte) []byte { return append([]byte("lake-cache/1 cff7d56a 33 x\n"), b[8:]...) },
+		"checksum only":     func(b []byte) []byte { return b[len(b)-4:] },
+		"a byte appended":   func(b []byte) []byte { return append(b, '}') },
+		"zeros appended":    func(b []byte) []byte { return append(b, 0, 0, 0, 0) },
+		"checksum replaced": func(b []byte) []byte { copy(b[len(b)-4:], []byte{0, 0, 0, 0}); return b },
+		// What a crash can leave when the size was recorded but not the data:
+		// the right length, with zeros where the end should be.
+		"end zero-filled": func(b []byte) []byte { clear(b[len(b)-12:]); return b },
+		"another layout":  func(b []byte) []byte { return append([]byte{0, 0, 0, 33, 1, 2, 3, 4}, b[:len(b)-4]...) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			root, ctx := t.TempDir(), context.Background()
