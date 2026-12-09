@@ -76,8 +76,15 @@ type sampleJob[K SampleKey, T any] struct {
 	field   string        // memo hash field: the key as JSON
 	names   []string      // the catalogs the key reads
 	inputs  []*ListResult // their listings, same order
-	version string        // names and listing versions; the memo's validity token
+	version string        // every input's name and state; the memo's validity token
 	res     *SampleResult[T]
+}
+
+// sampleMemo is the value of a memo field. Whatever does not decode into it
+// with the version the reader expects is a miss.
+type sampleMemo[T any] struct {
+	Version string `json:"v"`
+	Data    T      `json:"d"`
 }
 
 // Batch samples many keys: every catalog they read is listed in one
@@ -86,10 +93,12 @@ type sampleJob[K SampleKey, T any] struct {
 // Errors are per key.
 func (s *Sampler[K, T]) Batch(ctx context.Context, c *Client, keys []K) map[K]*SampleResult[T] {
 	out := make(map[K]*SampleResult[T], len(keys))
-	jobs := make([]*sampleJob[K, T], 0, len(keys))
-	var catalogs []string
+	var (
+		jobs     []*sampleJob[K, T]
+		catalogs []string
+	)
 	for _, key := range keys {
-		if _, dup := out[key]; dup {
+		if out[key] != nil {
 			continue
 		}
 		res := &SampleResult[T]{}
@@ -98,9 +107,7 @@ func (s *Sampler[K, T]) Batch(ctx context.Context, c *Client, keys []K) map[K]*S
 			res.Err = errors.New("lake: Sample requires a Client")
 			continue
 		}
-		if c.hasHandlers() {
-			c.emitEvent("", "Sample", map[string]any{"indicator": s.indicator, "key": key})
-		}
+		c.emitEvent("", "Sample", map[string]any{"indicator": s.indicator, "key": key})
 		field, err := sampleField(key)
 		if err != nil {
 			res.Err = err
@@ -120,26 +127,23 @@ func (s *Sampler[K, T]) Batch(ctx context.Context, c *Client, keys []K) map[K]*S
 
 	slices.Sort(catalogs)
 	lists := c.BatchList(ctx, slices.Compact(catalogs))
-	fields := make([]string, 0, len(jobs))
-	ready := jobs[:0]
+	var (
+		ready  []*sampleJob[K, T]
+		fields []string
+	)
 	for _, j := range jobs {
-		j.inputs = make([]*ListResult, len(j.names))
-		for i, name := range j.names {
+		for _, name := range j.names {
 			l := lists[name]
-			if l == nil {
-				j.res.Err = fmt.Errorf("lake: sample input %q: not listed", name)
-				break
-			}
 			if l.Err != nil {
 				j.res.Err = fmt.Errorf("lake: sample input %q: %w", name, l.Err)
 				break
 			}
-			j.inputs[i] = l
+			j.inputs = append(j.inputs, l)
 		}
 		if j.res.Err != nil {
 			continue
 		}
-		j.version = inputsVersion(j.names, j.inputs)
+		j.version = inputsVersion(j.inputs)
 		ready = append(ready, j)
 		fields = append(fields, j.field)
 	}
@@ -149,18 +153,18 @@ func (s *Sampler[K, T]) Batch(ctx context.Context, c *Client, keys []K) map[K]*S
 
 	vals, err := c.sampleRdb.HMGet(ctx, c.idx.SampleKey(s.indicator), fields...).Result()
 	if err != nil || len(vals) != len(ready) {
-		vals = make([]any, len(ready)) // cache-read failure: everything is a miss
+		vals = make([]any, len(ready)) // the cache cannot be read: everything is a miss
 	}
 	var (
 		wg  sync.WaitGroup
 		sem = make(chan struct{}, 10)
 	)
 	for i, j := range ready {
-		if raw, _ := vals[i].(string); raw != "" {
-			if version, v, err := unmarshalSample[T](raw); err == nil && version == j.version {
-				j.res.Value = v
-				continue
-			}
+		raw, _ := vals[i].(string)
+		var hit sampleMemo[T]
+		if json.Unmarshal([]byte(raw), &hit) == nil && hit.Version == j.version {
+			j.res.Value = hit.Data
+			continue
 		}
 		sem <- struct{}{}
 		wg.Go(func() {
@@ -178,7 +182,6 @@ func (s *Sampler[K, T]) Batch(ctx context.Context, c *Client, keys []K) map[K]*S
 // was computed from, so one computed from listings taken before a write or a
 // removal is simply not served afterwards — the write-back needs no barrier.
 func (s *Sampler[K, T]) loadAndCache(ctx context.Context, c *Client, j *sampleJob[K, T]) (T, error) {
-	var zero T
 	raw, err := c.sampleFlight.Do(s.indicator+"\x00"+j.field+"\x00"+j.version, func() (string, error) {
 		// One listing can feed several keys' loaders at once, and a Read*
 		// stores the bodies it fetches on the ListResult it is given — so
@@ -193,7 +196,7 @@ func (s *Sampler[K, T]) loadAndCache(ctx context.Context, c *Client, j *sampleJo
 		if err != nil {
 			return "", err
 		}
-		data, err := json.Marshal([2]any{j.version, v})
+		data, err := json.Marshal(sampleMemo[T]{Version: j.version, Data: v})
 		if err != nil {
 			return "", fmt.Errorf("marshal sample: %w", err)
 		}
@@ -202,11 +205,11 @@ func (s *Sampler[K, T]) loadAndCache(ctx context.Context, c *Client, j *sampleJo
 		}
 		return string(data), nil
 	})
-	if err != nil {
-		return zero, err
+	var memo sampleMemo[T]
+	if err == nil {
+		err = json.Unmarshal([]byte(raw), &memo)
 	}
-	_, v, err := unmarshalSample[T](raw)
-	return v, err
+	return memo.Data, err
 }
 
 // sampleField renders a key as its memo hash field: the JSON of the string,
@@ -215,13 +218,10 @@ func (s *Sampler[K, T]) loadAndCache(ctx context.Context, c *Client, j *sampleJo
 // too-short array literal compiles with "" in the missing slot, and that
 // must not quietly read some other catalog.
 func sampleField[K SampleKey](key K) (string, error) {
-	var (
-		parts  []string
-		single bool
-	)
+	var parts []string
 	switch k := any(key).(type) {
 	case string:
-		parts, single = []string{k}, true
+		parts = []string{k}
 	case [2]string:
 		parts = k[:]
 	case [3]string:
@@ -234,15 +234,7 @@ func sampleField[K SampleKey](key K) (string, error) {
 			return "", fmt.Errorf("lake: sample key %q has an empty or non-UTF-8 element", parts)
 		}
 	}
-	var (
-		b   []byte
-		err error
-	)
-	if single {
-		b, err = json.Marshal(parts[0])
-	} else {
-		b, err = json.Marshal(parts)
-	}
+	b, err := json.Marshal(key)
 	return string(b), err
 }
 
@@ -250,32 +242,10 @@ func sampleField[K SampleKey](key K) (string, error) {
 // entry is served only while this string is unchanged, so a write to — or a
 // removal from — any input recomputes, and so does a names function that
 // starts reading something else.
-func inputsVersion(names []string, in []*ListResult) string {
-	var b strings.Builder
+func inputsVersion(in []*ListResult) string {
+	parts := make([]string, len(in))
 	for i, l := range in {
-		if i > 0 {
-			b.WriteByte(',')
-		}
-		b.WriteString(names[i])
-		b.WriteByte('@')
-		b.WriteString(l.version())
+		parts[i] = l.catalog + "@" + l.version()
 	}
-	return b.String()
-}
-
-// Memo value: the JSON array [version, data]. Anything else reads as a miss.
-func unmarshalSample[T any](raw string) (version string, data T, err error) {
-	var arr []json.RawMessage
-	if err = json.Unmarshal([]byte(raw), &arr); err != nil {
-		return
-	}
-	if len(arr) != 2 {
-		err = errors.New("sample memo entry is not [version, data]")
-		return
-	}
-	if err = json.Unmarshal(arr[0], &version); err != nil {
-		return
-	}
-	err = json.Unmarshal(arr[1], &data)
-	return
+	return strings.Join(parts, ",")
 }

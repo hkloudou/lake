@@ -13,7 +13,7 @@ import (
 // panics must still free its key (via the deferred cleanup), so a later Do with
 // the same key runs fresh instead of blocking forever on the WaitGroup.
 func TestSingleFlight_PanicDoesNotWedgeKey(t *testing.T) {
-	g := NewSingleFlight[int]()
+	g := new(SingleFlight[int])
 
 	func() {
 		defer func() {
@@ -43,7 +43,7 @@ func TestSingleFlight_PanicDoesNotWedgeKey(t *testing.T) {
 // retries instead of flaking on a starved CI runner.
 func testAbnormalLeaderSurfacesErrorToWaiters(t *testing.T, abort func()) {
 	t.Helper()
-	g := NewSingleFlight[int]()
+	g := new(SingleFlight[int])
 
 	for attempt := 0; attempt < 100; attempt++ {
 		key := fmt.Sprintf("k%d", attempt)
@@ -102,7 +102,7 @@ func TestSingleFlight_GoexitSurfacesErrorToWaiters(t *testing.T) {
 // TestSingleFlight_ReturnsValueAndError covers the plain passthrough: Do returns
 // fn's value and error unchanged.
 func TestSingleFlight_ReturnsValueAndError(t *testing.T) {
-	g := NewSingleFlight[string]()
+	g := new(SingleFlight[string])
 
 	if v, err := g.Do("a", func() (string, error) { return "ok", nil }); v != "ok" || err != nil {
 		t.Fatalf(`Do("a") = (%q, %v), want ("ok", nil)`, v, err)

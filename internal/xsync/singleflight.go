@@ -9,9 +9,10 @@ import (
 // invocation of fn runs at a time per key; waiters share its result. If fn
 // does not complete normally (it panics, or exits via runtime.Goexit), the
 // abnormal exit keeps propagating in the leader caller and waiters receive
-// an explicit error.
-type SingleFlight[T any] interface {
-	Do(key string, fn func() (T, error)) (T, error)
+// an explicit error. The zero value is ready to use.
+type SingleFlight[T any] struct {
+	mu    sync.Mutex
+	calls map[string]*call[T]
 }
 
 type call[T any] struct {
@@ -20,16 +21,7 @@ type call[T any] struct {
 	err error
 }
 
-type flightGroup[T any] struct {
-	mu    sync.Mutex
-	calls map[string]*call[T]
-}
-
-func NewSingleFlight[T any]() SingleFlight[T] {
-	return &flightGroup[T]{calls: make(map[string]*call[T])}
-}
-
-func (g *flightGroup[T]) Do(key string, fn func() (T, error)) (T, error) {
+func (g *SingleFlight[T]) Do(key string, fn func() (T, error)) (T, error) {
 	g.mu.Lock()
 	if c, ok := g.calls[key]; ok {
 		g.mu.Unlock()
@@ -38,6 +30,9 @@ func (g *flightGroup[T]) Do(key string, fn func() (T, error)) (T, error) {
 	}
 	c := &call[T]{}
 	c.wg.Add(1)
+	if g.calls == nil {
+		g.calls = map[string]*call[T]{}
+	}
 	g.calls[key] = c
 	g.mu.Unlock()
 

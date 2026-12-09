@@ -18,7 +18,7 @@ type RedisCache struct {
 }
 
 func NewRedisCache(client *redis.Client, ttl time.Duration) *RedisCache {
-	return &RedisCache{client: client, ttl: ttl, flight: xsync.NewSingleFlight[[]byte]()}
+	return &RedisCache{client: client, ttl: ttl}
 }
 
 func (c *RedisCache) cacheKey(namespace, key string) string {

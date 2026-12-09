@@ -23,13 +23,6 @@ func (c *Client) Use(h EventHandler) {
 	c.handlers.Store(&next)
 }
 
-// hasHandlers is the hot-path guard call sites use to skip building the
-// attrs map entirely when nobody is listening (the common production case).
-func (c *Client) hasHandlers() bool {
-	hs := c.handlers.Load()
-	return hs != nil && len(*hs) > 0
-}
-
 func (c *Client) emitEvent(catalog, event string, attrs map[string]any) {
 	hs := c.handlers.Load()
 	if hs == nil {

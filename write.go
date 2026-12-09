@@ -141,9 +141,7 @@ func (c *Client) WriteNotify(ctx context.Context, h *WriteHandle) error {
 	if h == nil {
 		return errors.New("nil WriteHandle")
 	}
-	if c.hasHandlers() {
-		c.emitEvent(h.Catalog, "WriteNotify", map[string]any{"path": h.Path, "uri": h.URI})
-	}
+	c.emitEvent(h.Catalog, "WriteNotify", map[string]any{"path": h.Path, "uri": h.URI})
 	provider, bucket, path, err := objkey.ParseURI(h.URI)
 	if err != nil {
 		return err

@@ -75,7 +75,6 @@ func newClient(prefix string, rdb *redis.Client, resolve storage.Resolver, opts 
 		snapBucket:    o.snapBucket,
 		snapMinDeltas: o.snapMinDeltas,
 		stores:        map[string]storage.Storage{},
-		sampleFlight:  xsync.NewSingleFlight[string](),
 	}
 }
 

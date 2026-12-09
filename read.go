@@ -65,7 +65,7 @@ func (c *Client) fillBodies(ctx context.Context, catalog string, deltas []index.
 	var (
 		wg    sync.WaitGroup
 		sem   = make(chan struct{}, 10)
-		mu    sync.Mutex
+		once  sync.Once
 		first error
 	)
 	for i := range deltas {
@@ -73,31 +73,22 @@ func (c *Client) fillBodies(ctx context.Context, catalog string, deltas []index.
 		if len(d.Body) > 0 {
 			continue
 		}
-		select {
-		case sem <- struct{}{}:
-		case <-ctx.Done():
-			break
-		}
+		sem <- struct{}{}
 		if ctx.Err() != nil {
 			break
 		}
 		wg.Go(func() {
 			defer func() { <-sem }()
 			if err := c.fetchDelta(ctx, catalog, d); err != nil {
-				mu.Lock()
-				if first == nil {
-					first = err
-					cancel()
-				}
-				mu.Unlock()
+				once.Do(func() { first = err; cancel() })
 			}
 		})
 	}
 	wg.Wait()
-	if first == nil {
-		return ctx.Err()
+	if first != nil {
+		return first
 	}
-	return first
+	return ctx.Err()
 }
 
 // fetchDelta loads one body. A 0-byte object is an error in its own words:

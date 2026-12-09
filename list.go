@@ -47,7 +47,7 @@ func (m ListResult) RemoveGen() string {
 // version identifies the state this list observed: its newest tsSeq and its
 // removal generation. A snapshot absorbing the deltas leaves it unchanged; a
 // write, a RemoveDelta or a DeleteCatalog changes it.
-func (m *ListResult) version() string {
+func (m ListResult) version() string {
 	last := "0"
 	if n := len(m.Entries); n > 0 {
 		last = m.Entries[n-1].TsSeq.String()

@@ -58,7 +58,8 @@ func TestSampleForeignEntryRejected_Redis(t *testing.T) {
 	writeDelta(t, c, store, "users", "/", MergeTypeReplace, `{"n":1}`)
 
 	for name, planted := range map[string]string{
-		"other version": `["users@1_1#0",111]`,
+		"other version": `{"v":"users@1_1#0","d":111}`,
+		"no version":    `{"d":111}`,
 		"not an entry":  `[12.5,1700,"0",111]`,
 		"not json":      `garbage`,
 	} {

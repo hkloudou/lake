@@ -12,30 +12,6 @@ import (
 // key names — the single-document case.
 func oneCatalog(key string) []string { return []string{key} }
 
-// TestSampleMemoCodec round-trips the [version, data] format and confirms
-// every other shape fails to decode (so a reader treats it as a miss and
-// recomputes).
-func TestSampleMemoCodec(t *testing.T) {
-	version, data, err := unmarshalSample[map[string]int](`["users@1700000000_5#0",{"a":1}]`)
-	if err != nil {
-		t.Fatalf("unmarshal: %v", err)
-	}
-	if version != "users@1700000000_5#0" || data["a"] != 1 {
-		t.Fatalf("round-trip: version=%q data=%+v", version, data)
-	}
-	for _, foreign := range []string{
-		`["v"]`,           // too short
-		`["v",{"a":1},3]`, // too long
-		`{"version":"v"}`, // not an array
-		`[7,{"a":1}]`,     // version is not a string
-		`not json`,
-	} {
-		if _, _, err := unmarshalSample[map[string]int](foreign); err == nil {
-			t.Errorf("memo value %s must fail to decode (forces a recompute)", foreign)
-		}
-	}
-}
-
 // TestNewSamplerValidates: the indicator is embedded verbatim in the Redis
 // memo key "lake3:m:<indicator>", so NewSampler enforces the catalog charset
 // on it; a nil names function or loader is equally a programmer error.
@@ -109,28 +85,28 @@ func TestSampleField(t *testing.T) {
 // change it; a write, a removal or a different set of names must.
 func TestInputsVersion(t *testing.T) {
 	ts := index.TimeSeqID{Timestamp: 1700000000, SeqID: 5}
-	withDeltas := &ListResult{Entries: []index.DeltaInfo{{TsSeq: index.TimeSeqID{Timestamp: 1700000000, SeqID: 4}}, {TsSeq: ts}}}
-	absorbed := &ListResult{LatestSnap: &index.SnapInfo{StopTsSeq: ts}}
-	empty := &ListResult{}
+	own := func(l ListResult) *ListResult { l.catalog = "A/c42/orders"; return &l }
+	withDeltas := own(ListResult{Entries: []index.DeltaInfo{{TsSeq: index.TimeSeqID{Timestamp: 1700000000, SeqID: 4}}, {TsSeq: ts}}})
+	shared := &ListResult{catalog: "_common/c42/profile"}
 
-	names := []string{"A/c42/orders", "_common/c42/profile"}
-	got := inputsVersion(names, []*ListResult{withDeltas, empty})
+	got := inputsVersion([]*ListResult{withDeltas, shared})
 	if want := "A/c42/orders@1700000000_5#0,_common/c42/profile@0#0"; got != want {
 		t.Fatalf("version = %q, want %q", got, want)
 	}
-	if after := inputsVersion(names, []*ListResult{absorbed, empty}); after != got {
+	absorbed := own(ListResult{LatestSnap: &index.SnapInfo{StopTsSeq: ts}})
+	if after := inputsVersion([]*ListResult{absorbed, shared}); after != got {
 		t.Errorf("a snapshot absorbing the deltas changed the version: %q -> %q", got, after)
 	}
 
-	newer := &ListResult{Entries: []index.DeltaInfo{{TsSeq: index.TimeSeqID{Timestamp: 1700000001, SeqID: 1}}}}
-	if inputsVersion(names, []*ListResult{withDeltas, newer}) == got {
+	written := &ListResult{catalog: shared.catalog, Entries: []index.DeltaInfo{{TsSeq: index.TimeSeqID{Timestamp: 1700000001, SeqID: 1}}}}
+	if inputsVersion([]*ListResult{withDeltas, written}) == got {
 		t.Error("a write to the second input must change the version")
 	}
-	removed := &ListResult{Entries: withDeltas.Entries, removeGen: "1"}
-	if inputsVersion(names, []*ListResult{removed, empty}) == got {
+	removed := own(ListResult{Entries: withDeltas.Entries, removeGen: "1"})
+	if inputsVersion([]*ListResult{removed, shared}) == got {
 		t.Error("a removal generation bump must change the version")
 	}
-	if inputsVersion([]string{"A/c42/orders", "_common/c42/billing"}, []*ListResult{withDeltas, empty}) == got {
+	if inputsVersion([]*ListResult{withDeltas, {catalog: "_common/c42/billing"}}) == got {
 		t.Error("reading a different catalog must change the version")
 	}
 }
