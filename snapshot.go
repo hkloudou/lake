@@ -14,9 +14,11 @@ import (
 // goroutine, its document buffer and the catalog's save slot forever.
 const snapSaveTimeout = 5 * time.Minute
 
-// IterateSnaps streams every catalog's snap to fn via HSCAN; stops when fn
+// IterateSnaps streams every catalog's live snapshot to fn and stops when fn
 // returns false. Each snap.URI is a complete object locator, so backup
-// tooling can copy snapshots straight to an archive.
+// tooling can copy snapshots straight to an archive. It finds the catalogs
+// by scanning the Redis keyspace, so it costs in proportion to every key of
+// the database, and a catalog can be yielded twice.
 func (c *Client) IterateSnaps(ctx context.Context, fn func(catalog string, snap SnapInfo) bool) error {
 	return c.idx.IterateSnaps(ctx, fn)
 }
@@ -37,11 +39,13 @@ func (c *Client) saveSnapshotAsync(catalog string, stop index.TimeSeqID, removeG
 	_, _ = c.saveSnapshot(ctx, catalog, stop, removeGen, data)
 }
 
-// saveSnapshot uploads the snap object and publishes its pointer — only
-// monotonically, and only if removeGen still matches the catalog's removal
-// generation (AddSnap drops the upsert if a newer snap landed or a RemoveDelta
-// interleaved since the read that produced data). A failure is user-invisible
-// by design (the next read regenerates); a "SnapshotError" event reports it.
+// saveSnapshot uploads the snap object and records it in the index — only
+// if removeGen still matches the catalog's removal generation (AddSnap drops
+// the record if a RemoveDelta or DeleteCatalog interleaved since the read
+// that produced data). The recorded snapshot with the latest stop is the
+// live one, so a save that lands late does not replace a newer snapshot. A
+// failure is user-invisible by design (the next read regenerates); a
+// "SnapshotError" event reports it.
 func (c *Client) saveSnapshot(ctx context.Context, catalog string, stop index.TimeSeqID, removeGen string, data []byte) (uri string, err error) {
 	if c.snapProvider == "" {
 		return "", nil
@@ -53,8 +57,8 @@ func (c *Client) saveSnapshot(ctx context.Context, catalog string, stop index.Ti
 	}()
 	// Unique per (stop, generation): removing a non-latest delta leaves the
 	// stop unchanged, and if both generations shared one object path a stale
-	// Put could finish last and overwrite the bytes the published pointer
-	// references. Gen 0 keeps the plain name.
+	// Put could finish last and overwrite the bytes the live record names.
+	// Gen 0 keeps the plain name.
 	name := stop.String()
 	if removeGen != "" && removeGen != "0" {
 		name += "-g" + removeGen

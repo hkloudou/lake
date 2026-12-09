@@ -146,35 +146,6 @@ func (b *bucket) Delete(ctx context.Context, path string) error {
 	return fmt.Errorf("oss: delete %s: %w", path, err)
 }
 
-// List returns the objects directly inside dir: the keys that are dir, "/"
-// and one file name. The "/" delimiter keeps the folders below it out.
-func (b *bucket) List(ctx context.Context, dir string) ([]storage.Object, error) {
-	h, err := b.c.handle(b.name)
-	if err != nil {
-		return nil, err
-	}
-	var (
-		out   []storage.Object
-		token string
-	)
-	for {
-		res, err := h.ListObjectsV2(alioss.Prefix(dir+"/"), alioss.Delimiter("/"), alioss.MaxKeys(1000),
-			alioss.ContinuationToken(token), alioss.WithContext(ctx))
-		if err != nil {
-			return nil, fmt.Errorf("oss: list %s: %w", dir, err)
-		}
-		for _, o := range res.Objects {
-			if o.Key != dir+"/" { // a zero-byte "folder" object some tools create
-				out = append(out, storage.Object{Path: o.Key, Size: o.Size, ModTime: o.LastModified})
-			}
-		}
-		if !res.IsTruncated {
-			return out, nil
-		}
-		token = res.NextContinuationToken
-	}
-}
-
 // PresignPut signs a PUT URL. UserMetadata is baked into the signature, so the
 // client MUST send the listed headers verbatim — this keeps the OSS object
 // self-describing.

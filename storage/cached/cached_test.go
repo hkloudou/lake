@@ -207,19 +207,15 @@ func TestResolver_DirectoryCacheInFrontOfABucket(t *testing.T) {
 	}
 }
 
-// TestWrap_DeleteAndListGoToTheBackend: a cleanup works through the caching
-// wrapper as it does without it. Delete and List reach the backend when it
-// can do them; when it cannot, the wrapper says so instead of pretending.
-func TestWrap_DeleteAndListGoToTheBackend(t *testing.T) {
+// TestWrap_DeleteGoesToTheBackend: a cleanup works through the caching
+// wrapper as it does without it. Delete reaches the backend when it can
+// delete; when it cannot, the wrapper says so instead of pretending.
+func TestWrap_DeleteGoesToTheBackend(t *testing.T) {
 	ctx := context.Background()
 	backend := mem.New().Bucket("snaps")
 	w := Wrap("mem/snaps", backend, newMapCache())
 	if err := w.Put(ctx, "users/1_1.snap", []byte("x")); err != nil {
 		t.Fatal(err)
-	}
-	objs, err := w.(storage.Lister).List(ctx, "users")
-	if err != nil || len(objs) != 1 || objs[0].Path != "users/1_1.snap" {
-		t.Fatalf("List through the wrapper = %+v, %v", objs, err)
 	}
 	if err := w.(storage.Deleter).Delete(ctx, "users/1_1.snap"); err != nil {
 		t.Fatal(err)
@@ -231,8 +227,5 @@ func TestWrap_DeleteAndListGoToTheBackend(t *testing.T) {
 	bare := Wrap("p/b", newCountingStore(), newMapCache()) // Get and Put only
 	if err := bare.(storage.Deleter).Delete(ctx, "users/1_1.snap"); !errors.Is(err, storage.ErrDeleteNotSupported) {
 		t.Errorf("Delete on a backend that cannot delete = %v, want ErrDeleteNotSupported", err)
-	}
-	if _, err := bare.(storage.Lister).List(ctx, "users"); !errors.Is(err, storage.ErrListNotSupported) {
-		t.Errorf("List on a backend that cannot list = %v, want ErrListNotSupported", err)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -29,7 +30,7 @@ type DeltaInfo struct {
 	Body      []byte // populated lazily by readers
 }
 
-// Listing is one atomic observation of a catalog: the snap pointer, the
+// Listing is one atomic observation of a catalog: the live snapshot, the
 // deltas past it, and the removal generation ("0" until the first
 // RemoveDelta) that AddSnap later compares against.
 type Listing struct {
@@ -41,7 +42,11 @@ type Listing struct {
 
 // List reads the catalog in one atomic Lua call (see listScript).
 func (x *Index) List(ctx context.Context, catalog string) Listing {
-	return parseListing(luaList.Run(ctx, x.rdb, []string{x.snapsKey(), x.deltaKey(catalog)}, catalog))
+	return parseListing(luaList.Run(ctx, x.rdb, x.listKeys(catalog)))
+}
+
+func (x *Index) listKeys(catalog string) []string {
+	return []string{x.snapKey(catalog), x.deltaKey(catalog), x.genKey(catalog)}
 }
 
 // BatchList runs listScript for many catalogs in one pipelined round-trip.
@@ -53,14 +58,14 @@ func (x *Index) BatchList(ctx context.Context, catalogs []string) map[string]Lis
 	cmds := make(map[string]*redis.Cmd, len(catalogs))
 	pipe := x.rdb.Pipeline()
 	for _, c := range catalogs {
-		cmds[c] = luaList.EvalSha(ctx, pipe, []string{x.snapsKey(), x.deltaKey(c)}, c)
+		cmds[c] = luaList.EvalSha(ctx, pipe, x.listKeys(c))
 	}
 	_, _ = pipe.Exec(ctx)
 
 	retry := x.rdb.Pipeline()
 	for c, cmd := range cmds {
 		if redis.HasErrorPrefix(cmd.Err(), "NOSCRIPT") {
-			cmds[c] = luaList.Eval(ctx, retry, []string{x.snapsKey(), x.deltaKey(c)}, c)
+			cmds[c] = luaList.Eval(ctx, retry, x.listKeys(c))
 		}
 	}
 	_, _ = retry.Exec(ctx)
@@ -113,43 +118,60 @@ func parseListing(cmd *redis.Cmd) Listing {
 	return l
 }
 
-// GetLatestSnap reads the catalog's snap pointer alone (nil if none).
+// GetLatestSnap reads the catalog's live snapshot alone (nil if none): the
+// record with the highest score.
 func (x *Index) GetLatestSnap(ctx context.Context, catalog string) (*SnapInfo, error) {
-	val, err := x.rdb.HGet(ctx, x.snapsKey(), catalog).Result()
-	if err == redis.Nil {
-		return nil, nil
-	}
-	if err != nil {
+	top, err := x.rdb.ZRevRange(ctx, x.snapKey(catalog), 0, 0).Result()
+	if err != nil || len(top) == 0 {
 		return nil, err
 	}
-	stop, uri, err := DecodeSnapValue(val)
+	stop, uri, err := DecodeSnapValue(top[0])
 	if err != nil {
 		return nil, err
 	}
 	return &SnapInfo{StopTsSeq: stop, URI: uri}, nil
 }
 
+// SnapEntry is one snapshot record of a catalog, as its zset holds it.
+type SnapEntry struct {
+	Member string
+	Score  float64
+	SnapInfo
+}
+
 // Dead is one atomic observation of what a catalog no longer needs.
 type Dead struct {
 	Snap   *SnapInfo   // the live snapshot; nil when the catalog has none
-	Cut    int64       // Unix second: the snap stop's second less the window; 0 when nothing can be dead
+	Cut    int64       // Unix second: the live stop's second less the window; 0 when nothing can be dead
 	Deltas []DeltaInfo // one page of the entries before the cut, oldest first
+	Snaps  []SnapEntry // one page of the snapshot records before the cut, oldest first
 }
 
-// Dead reads the snap pointer and up to limit delta entries from before the
-// cut in one atomic Lua call (see deadScript). after is the score of the last
-// entry of the previous page, 0 for the first.
-func (x *Index) Dead(ctx context.Context, catalog string, window time.Duration, after float64, limit int) (Dead, error) {
-	min := "-inf"
-	if after > 0 {
-		min = "(" + strconv.FormatFloat(after, 'f', 6, 64)
+// NoPage, given to Dead as the place to resume from, asks for no page of
+// that kind.
+const NoPage = -1
+
+// Dead reads the live snapshot and up to limit delta entries and limit
+// snapshot records from before the cut, in one atomic Lua call (see
+// deadScript). afterDelta and afterSnap say where each page starts: the
+// score of the last entry of the previous page, 0 for the first page, NoPage
+// for none.
+func (x *Index) Dead(ctx context.Context, catalog string, window time.Duration, afterDelta, afterSnap float64, limit int) (Dead, error) {
+	from := func(after float64) string {
+		switch {
+		case after < 0:
+			return "+inf"
+		case after == 0:
+			return "-inf"
+		}
+		return "(" + strconv.FormatFloat(after, 'f', -1, 64)
 	}
-	arr, err := luaDead.Run(ctx, x.rdb, []string{x.snapsKey(), x.deltaKey(catalog)},
-		catalog, int64(window/time.Second), min, limit).Slice()
+	arr, err := luaDead.Run(ctx, x.rdb, []string{x.snapKey(catalog), x.deltaKey(catalog)},
+		int64(window/time.Second), from(afterDelta), from(afterSnap), limit).Slice()
 	if err != nil {
 		return Dead{}, fmt.Errorf("dead: %w", err)
 	}
-	if len(arr) != 3 {
+	if len(arr) != 4 {
 		return Dead{}, fmt.Errorf("dead: unexpected reply %v", arr)
 	}
 	raw, ok := arr[0].(string)
@@ -162,31 +184,66 @@ func (x *Index) Dead(ctx context.Context, catalog string, window time.Duration, 
 	}
 	d := Dead{Snap: &SnapInfo{StopTsSeq: stop, URI: uri}}
 	d.Cut, _ = arr[1].(int64)
-	flat, _ := arr[2].([]any)
+	if err := eachScored(arr[2], func(member string, score float64) error {
+		info, err := DecodeDeltaMember(member, score)
+		if err != nil {
+			return fmt.Errorf("decode delta: %w", err)
+		}
+		d.Deltas = append(d.Deltas, *info)
+		return nil
+	}); err != nil {
+		return Dead{}, fmt.Errorf("dead: %w", err)
+	}
+	if err := eachScored(arr[3], func(member string, score float64) error {
+		stop, uri, err := DecodeSnapValue(member)
+		if err != nil {
+			return fmt.Errorf("decode snap: %w", err)
+		}
+		d.Snaps = append(d.Snaps, SnapEntry{Member: member, Score: score, SnapInfo: SnapInfo{StopTsSeq: stop, URI: uri}})
+		return nil
+	}); err != nil {
+		return Dead{}, fmt.Errorf("dead: %w", err)
+	}
+	return d, nil
+}
+
+// eachScored walks a WITHSCORES reply: member, score, member, score, ...
+func eachScored(reply any, fn func(member string, score float64) error) error {
+	flat, _ := reply.([]any)
 	if len(flat)%2 != 0 {
-		return Dead{}, fmt.Errorf("dead: odd WITHSCORES reply length %d", len(flat))
+		return fmt.Errorf("odd WITHSCORES reply length %d", len(flat))
 	}
 	for i := 0; i < len(flat); i += 2 {
 		member, _ := flat[i].(string)
 		scoreStr, _ := flat[i+1].(string)
 		score, err := strconv.ParseFloat(scoreStr, 64)
 		if err != nil {
-			return Dead{}, fmt.Errorf("dead: invalid score %q", scoreStr)
+			return fmt.Errorf("invalid score %q", scoreStr)
 		}
-		info, err := DecodeDeltaMember(member, score)
-		if err != nil {
-			return Dead{}, fmt.Errorf("decode delta: %w", err)
+		if err := fn(member, score); err != nil {
+			return err
 		}
-		d.Deltas = append(d.Deltas, *info)
 	}
-	return d, nil
+	return nil
 }
 
-// Trim removes exactly these entries from the catalog's delta log and
+// TrimDeltas removes exactly these entries from the catalog's delta log and
 // returns how many were there. Only entries that Dead returned may be given:
 // a member holds the tsSeq and the URI of one write, so it can never be the
 // entry of another, and an entry that was dead stays dead.
-func (x *Index) Trim(ctx context.Context, catalog string, members []string) (int64, error) {
+func (x *Index) TrimDeltas(ctx context.Context, catalog string, members []string) (int64, error) {
+	return x.trim(ctx, x.deltaKey(catalog), members)
+}
+
+// TrimSnaps removes exactly these records from the catalog's snapshots and
+// returns how many were there. Only records that Dead returned may be given:
+// the live snapshot is never among them, and a snapshot that was dead stays
+// dead.
+func (x *Index) TrimSnaps(ctx context.Context, catalog string, members []string) (int64, error) {
+	return x.trim(ctx, x.snapKey(catalog), members)
+}
+
+func (x *Index) trim(ctx context.Context, key string, members []string) (int64, error) {
 	if len(members) == 0 {
 		return 0, nil
 	}
@@ -194,25 +251,44 @@ func (x *Index) Trim(ctx context.Context, catalog string, members []string) (int
 	for i, m := range members {
 		args[i] = m
 	}
-	return x.rdb.ZRem(ctx, x.deltaKey(catalog), args...).Result()
+	return x.rdb.ZRem(ctx, key, args...).Result()
 }
 
-// IterateSnaps streams every catalog's snap to fn via HSCAN (500 fields per
-// server call, so it never stalls Redis on a large fleet). Stops when fn
-// returns false. Removal-generation fields and undecodable values are skipped.
+// globEscaper makes a literal of a string for a SCAN MATCH pattern.
+var globEscaper = strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`, `[`, `\[`, `]`, `\]`)
+
+// IterateSnaps yields every catalog's live snapshot to fn and stops when fn
+// returns false. No key lists the catalogs, so it finds them by walking the
+// Redis keyspace with SCAN, 1000 keys per server call: nothing stalls Redis,
+// and the whole walk costs in proportion to every key of the database, not
+// to the catalogs. While Redis rehashes, SCAN can return a key twice, and
+// then so is its catalog. Undecodable values are skipped.
 func (x *Index) IterateSnaps(ctx context.Context, fn func(catalog string, snap SnapInfo) bool) error {
+	prefix := x.snapKeyPrefix()
 	var cursor uint64
 	for {
-		pairs, next, err := x.rdb.HScan(ctx, x.snapsKey(), cursor, "", 500).Result()
+		keys, next, err := x.rdb.Scan(ctx, cursor, globEscaper.Replace(prefix)+"*", 1000).Result()
 		if err != nil {
 			return err
 		}
-		for i := 0; i+1 < len(pairs); i += 2 {
-			stop, uri, err := DecodeSnapValue(pairs[i+1])
+		pipe := x.rdb.Pipeline()
+		tops := make([]*redis.StringSliceCmd, len(keys))
+		for i, key := range keys {
+			tops[i] = pipe.ZRevRange(ctx, key, 0, 0)
+		}
+		if _, err := pipe.Exec(ctx); err != nil {
+			return err
+		}
+		for i, key := range keys {
+			top := tops[i].Val()
+			if len(top) == 0 {
+				continue // deleted since the scan saw it
+			}
+			stop, uri, err := DecodeSnapValue(top[0])
 			if err != nil {
 				continue
 			}
-			if !fn(pairs[i], SnapInfo{StopTsSeq: stop, URI: uri}) {
+			if !fn(strings.TrimPrefix(key, prefix), SnapInfo{StopTsSeq: stop, URI: uri}) {
 				return nil
 			}
 		}

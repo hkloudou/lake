@@ -85,7 +85,7 @@ func TestRemoveDeltaNoStateForMissingTarget_Redis(t *testing.T) {
 	if removed, err := c.RemoveDelta(ctx, "no-such-catalog", "1700000000_1"); err != nil || removed {
 		t.Fatalf("RemoveDelta(missing) = %v, %v; want false, nil", removed, err)
 	}
-	if n, err := c.rdb.HExists(ctx, c.idx.Prefix()+":s", "no-such-catalog:rg").Result(); err != nil || n {
+	if n, err := c.rdb.Exists(ctx, c.idx.Prefix()+":rg:no-such-catalog").Result(); err != nil || n != 0 {
 		t.Fatalf("removal generation minted for a nonexistent catalog (exists=%v err=%v)", n, err)
 	}
 
@@ -94,7 +94,7 @@ func TestRemoveDeltaNoStateForMissingTarget_Redis(t *testing.T) {
 	if removed, err := c.RemoveDelta(ctx, "users", "1600000000_1"); err != nil || removed {
 		t.Fatalf("RemoveDelta(wrong tsSeq) = %v, %v; want false, nil", removed, err)
 	}
-	if n, _ := c.rdb.HExists(ctx, c.idx.Prefix()+":s", "users:rg").Result(); n {
+	if n, _ := c.rdb.Exists(ctx, c.idx.Prefix()+":rg:users").Result(); n != 0 {
 		t.Fatal("removal generation minted for a wrong-tsSeq removal attempt")
 	}
 

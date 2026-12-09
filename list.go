@@ -55,8 +55,8 @@ func (m ListResult) RemoveGen() string {
 // leaves it unchanged; a write, a RemoveDelta or a DeleteCatalog changes it.
 func (m ListResult) version() string { return m.last().String() + "#" + m.RemoveGen() }
 
-// List reads the catalog's snap pointer and the deltas past it in one atomic
-// Redis op (so an operator trimming absorbed entries can never race a read).
+// List reads the catalog's live snapshot and the deltas past it in one atomic
+// Redis op (so a Collect trimming absorbed entries can never race a read).
 func (c *Client) List(ctx context.Context, catalog string) *ListResult {
 	c.emitEvent(catalog, "List", nil)
 	if err := utils.ValidateCatalog(catalog); err != nil {

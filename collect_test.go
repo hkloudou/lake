@@ -53,8 +53,9 @@ func (h *history) delta(catalog, bucket string, ago time.Duration) string {
 }
 
 // snap stores a snapshot object holding doc, with its stop at `ago` before
-// now, and returns its URI. With publish it also becomes the live snapshot.
-func (h *history) snap(catalog string, ago time.Duration, seq int64, doc string, publish bool) string {
+// now, and returns its URI. With record it is also recorded in the index, as
+// a save does; the recorded snapshot with the latest stop is the live one.
+func (h *history) snap(catalog string, ago time.Duration, seq int64, doc string, record bool) string {
 	h.t.Helper()
 	ctx := context.Background()
 	stop := TimeSeqID{Timestamp: h.now - int64(ago/time.Second), SeqID: seq}
@@ -63,7 +64,7 @@ func (h *history) snap(catalog string, ago time.Duration, seq int64, doc string,
 		h.t.Fatal(err)
 	}
 	uri := objkey.BuildURI("mem", "snaps", path)
-	if publish {
+	if record {
 		if err := h.c.idx.AddSnap(ctx, catalog, stop, uri, "0"); err != nil {
 			h.t.Fatal(err)
 		}
@@ -77,6 +78,23 @@ func exists(store *mem.Store, uri string) bool {
 	return err == nil
 }
 
+// snapshots returns the URIs of the catalog's snapshot records, oldest first.
+func snapshots(t *testing.T, c *Client, catalog string) []string {
+	t.Helper()
+	members, err := c.rdb.ZRange(context.Background(), c.idx.Prefix()+":s:"+catalog, 0, -1).Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var uris []string
+	for _, m := range members {
+		var arr [2]string
+		_ = json.Unmarshal([]byte(m), &arr)
+		uris = append(uris, arr[1])
+	}
+	return uris
+}
+
+// indexed returns the URIs of the catalog's delta entries, oldest first.
 func indexed(t *testing.T, c *Client, catalog string) []string {
 	t.Helper()
 	members, err := c.rdb.ZRange(context.Background(), c.idx.Prefix()+":d:"+catalog, 0, -1).Result()
@@ -92,12 +110,12 @@ func indexed(t *testing.T, c *Client, catalog string) []string {
 	return uris
 }
 
-// TestCollect_Redis is the rule end to end. With a one-hour window and the
-// live snapshot stopping 30 minutes ago, the cut is 90 minutes ago: the
-// deltas and snapshots from before it are listed and then deleted — objects
-// and index entries — and nothing else is: not the absorbed delta inside the
-// window, not a snapshot inside the window, not the live snapshot, not a
-// write after it, and nothing of the catalog one level down.
+// TestCollect_Redis is the rule end to end. The cut is the live snapshot's
+// stop less the window: the deltas and snapshots from before it are listed
+// and then deleted — objects and index entries — and nothing else is: not
+// the absorbed delta inside the window, not a snapshot inside the window,
+// not the live snapshot, not a write after it, nothing of the catalog one
+// level down, and no file that the index has no record of.
 func TestCollect_Redis(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 	h := newHistory(t, c, store)
@@ -106,15 +124,22 @@ func TestCollect_Redis(t *testing.T) {
 	dead1 := h.delta(catalog, "data", 3*time.Hour)
 	dead2 := h.delta(catalog, "data2", 2*time.Hour) // a second bucket: every entry names its own
 	kept := h.delta(catalog, "data", 30*time.Minute)
-	deadSnap1 := h.snap(catalog, 3*time.Hour, 1, `{"k1":1}`, false)
-	deadSnap2 := h.snap(catalog, 2*time.Hour, 2, `{"k1":1,"k2":2}`, false)
-	keptSnap := h.snap(catalog, 45*time.Minute, 2, `{"k1":1,"k2":2}`, false)
+	// Recorded out of order, as late saves are: the latest stop is live.
 	live := h.snap(catalog, 30*time.Minute, 3, `{"k1":1,"k2":2,"k3":3}`, true)
+	deadSnap2 := h.snap(catalog, 2*time.Hour, 2, `{"k1":1,"k2":2}`, true)
+	deadSnap1 := h.snap(catalog, 3*time.Hour, 1, `{"k1":1}`, true)
+	keptSnap := h.snap(catalog, 45*time.Minute, 2, `{"k1":1,"k2":2}`, true)
+	// Old files with no record: Collect goes by the index, not by the bucket.
+	strayOld := h.snap(catalog, 4*time.Hour, 9, `{}`, false)
+	strayBody := objkey.BuildURI("mem", "data", objkey.DeltaPath(catalog, "ffffffffffffffffffffffffffffffff"))
+	if err := store.Bucket("data").Put(ctx, objkey.DeltaPath(catalog, "ffffffffffffffffffffffffffffffff"), []byte(`{}`)); err != nil {
+		t.Fatal(err)
+	}
 	after := writeDelta(t, c, store, catalog, "/", MergeTypeRFC7396, `{"fresh":true}`).URI
 
 	// One level down: old enough to be dead there, but not this catalog's.
 	nestedDelta := h.delta(catalog+"/items", "data", 5*time.Hour)
-	nestedSnap := h.snap(catalog+"/items", 5*time.Hour, 4, `{"k4":4}`, false)
+	nestedSnap := h.snap(catalog+"/items", 5*time.Hour, 4, `{"k4":4}`, true)
 
 	const want = `{"k1":1,"k2":2,"k3":3,"fresh":true}`
 	read := func() string {
@@ -148,15 +173,11 @@ func TestCollect_Redis(t *testing.T) {
 	}
 	for _, s := range list.Snaps {
 		snaps = append(snaps, s.URI)
-		if s.Size <= 0 {
-			t.Errorf("dead snapshot %s has size %d", s.URI, s.Size)
-		}
 	}
-	slices.Sort(snaps)
 	if !slices.Equal(deltas, []string{dead1, dead2}) || !slices.Equal(snaps, []string{deadSnap1, deadSnap2}) {
 		t.Fatalf("listed deltas %v and snaps %v;\nwant deltas %v and snaps %v", deltas, snaps, []string{dead1, dead2}, []string{deadSnap1, deadSnap2})
 	}
-	if !exists(store, dead1) || len(indexed(t, c, catalog)) != 4 {
+	if !exists(store, dead1) || !exists(store, deadSnap1) || len(indexed(t, c, catalog)) != 4 || len(snapshots(t, c, catalog)) != 5 {
 		t.Fatal("Collectable deleted something")
 	}
 
@@ -178,13 +199,19 @@ func TestCollect_Redis(t *testing.T) {
 			t.Errorf("%s is still in storage", uri)
 		}
 	}
-	for _, uri := range []string{kept, keptSnap, live, newLive.URI, after, nestedDelta, nestedSnap} {
+	for _, uri := range []string{kept, keptSnap, live, newLive.URI, after, nestedDelta, nestedSnap, strayOld, strayBody} {
 		if !exists(store, uri) {
 			t.Errorf("%s was deleted", uri)
 		}
 	}
 	if got := indexed(t, c, catalog); !slices.Equal(got, []string{kept, after}) {
 		t.Errorf("index after Collect = %v, want %v", got, []string{kept, after})
+	}
+	if got, want := snapshots(t, c, catalog), []string{keptSnap, live, newLive.URI}; !slices.Equal(got, want) {
+		t.Errorf("snapshot records after Collect = %v, want %v", got, want)
+	}
+	if got := snapshots(t, c, catalog+"/items"); !slices.Equal(got, []string{nestedSnap}) {
+		t.Errorf("the snapshot records of the catalog below = %v", got)
 	}
 	if got := indexed(t, c, catalog+"/items"); !slices.Equal(got, []string{nestedDelta}) {
 		t.Errorf("the index of the catalog below = %v", got)
@@ -248,8 +275,8 @@ func TestCollect_TheWindowIsAtLeastTenMinutes(t *testing.T) {
 	h := newHistory(t, c, store)
 	dead := h.delta("users", "data", 11*time.Minute)
 	recent := h.delta("users", "data", 9*time.Minute)
-	deadSnap := h.snap("users", 11*time.Minute, 1, `{"k1":1}`, false)
-	recentSnap := h.snap("users", 9*time.Minute, 2, `{"k1":1,"k2":2}`, false)
+	deadSnap := h.snap("users", 11*time.Minute, 1, `{"k1":1}`, true)
+	recentSnap := h.snap("users", 9*time.Minute, 2, `{"k1":1,"k2":2}`, true)
 	h.snap("users", 0, 5, `{"k1":1,"k2":2}`, true)
 
 	for _, window := range []time.Duration{time.Second, time.Minute, MinCollectWindow} {
@@ -332,11 +359,10 @@ func TestCollect_NothingWithoutASnapshot(t *testing.T) {
 	}
 }
 
-// guarded wraps a bucket so a test can decide what a delete or a list does.
+// guarded wraps a bucket so a test can decide what a delete does.
 type guarded struct {
 	storage.Storage
 	deleteErr func(path string) error // nil result: delete for real
-	noList    bool
 }
 
 func (g guarded) Delete(ctx context.Context, path string) error {
@@ -344,13 +370,6 @@ func (g guarded) Delete(ctx context.Context, path string) error {
 		return err
 	}
 	return g.Storage.(storage.Deleter).Delete(ctx, path)
-}
-
-func (g guarded) List(ctx context.Context, dir string) ([]storage.Object, error) {
-	if g.noList {
-		return nil, storage.ErrListNotSupported
-	}
-	return g.Storage.(storage.Lister).List(ctx, dir)
 }
 
 // TestCollect_AnIndexEntryGoesOnlyAfterItsObject: the object first, the
@@ -384,7 +403,7 @@ func TestCollect_AnIndexEntryGoesOnlyAfterItsObject(t *testing.T) {
 	blocked := h.delta("users", "data", 5*time.Hour)
 	missing := h.delta("users", "data", 4*time.Hour)
 	plain := h.delta("users", "data", 3*time.Hour)
-	blockedSnap := h.snap("users", 5*time.Hour, 1, `{"k1":1}`, false)
+	blockedSnap := h.snap("users", 5*time.Hour, 1, `{"k1":1}`, true)
 	h.snap("users", 0, 9, `{"k1":1,"k2":2,"k3":3}`, true)
 
 	for _, uri := range []string{blocked, blockedSnap} {
@@ -404,6 +423,9 @@ func TestCollect_AnIndexEntryGoesOnlyAfterItsObject(t *testing.T) {
 	if got := indexed(t, c, "users"); !slices.Equal(got, []string{blocked}) {
 		t.Fatalf("index = %v, want only the entry whose object could not be deleted", got)
 	}
+	if got := snapshots(t, c, "users"); len(got) != 2 || got[0] != blockedSnap {
+		t.Fatalf("snapshot records = %v, want the one whose object could not be deleted and the live one", got)
+	}
 	if !exists(store, blocked) || !exists(store, blockedSnap) || exists(store, plain) {
 		t.Fatal("storage does not match: the refused objects must remain, the plain one must be gone")
 	}
@@ -417,86 +439,41 @@ func TestCollect_AnIndexEntryGoesOnlyAfterItsObject(t *testing.T) {
 	if res, err := c.Collect(ctx, "users", time.Hour); err != nil || res != (Collected{Deltas: 1, Snaps: 1}) {
 		t.Fatalf("Collect once deletes work = %+v, %v; want the two leftovers", res, err)
 	}
-	if len(indexed(t, c, "users")) != 0 || exists(store, blocked) || exists(store, blockedSnap) {
+	if len(indexed(t, c, "users")) != 0 || len(snapshots(t, c, "users")) != 1 || exists(store, blocked) || exists(store, blockedSnap) {
 		t.Fatal("leftovers remain after the second Collect")
 	}
 }
 
-// TestCollect_RefusesWhatItCannotDoSafely: nothing is touched when the
-// snapshots cannot be listed, when the live snapshot is not in storage (the
-// deltas are then all that is left of the catalog), or when the backend
-// cannot delete.
-func TestCollect_RefusesWhatItCannotDoSafely(t *testing.T) {
-	setup := func(t *testing.T, wrap func(storage.Storage) storage.Storage) (*Client, *mem.Store, string, string) {
-		rdb := redisTestDB(t, 13)
-		prefix := testPrefix(t)
-		cleanupKeys(t, rdb, prefix+":*")
-		store := mem.New()
-		c := newClient(prefix, rdb, func(_ storage.Kind, _, bucket string) (storage.Storage, error) {
-			return wrap(store.Bucket(bucket)), nil
-		}, WithSnapTarget("mem", "snaps"))
-		h := newHistory(t, c, store)
-		dead := h.delta("users", "data", 5*time.Hour)
-		live := h.snap("users", 0, 9, `{"k1":1}`, true)
-		return c, store, dead, live
-	}
-	untouched := func(t *testing.T, c *Client, store *mem.Store, dead string) {
-		t.Helper()
-		if !exists(store, dead) || len(indexed(t, c, "users")) != 1 {
-			t.Fatal("something was deleted")
-		}
-	}
-	ctx := context.Background()
+// TestCollect_ABackendThatCannotDelete: with a backend that is not a
+// storage.Deleter nothing is deleted, in storage or in the index, and
+// Collect says why.
+func TestCollect_ABackendThatCannotDelete(t *testing.T) {
+	rdb := redisTestDB(t, 13)
+	prefix := testPrefix(t)
+	cleanupKeys(t, rdb, prefix+":*")
+	store, ctx := mem.New(), context.Background()
+	type plain struct{ storage.Storage } // Get and Put only
+	c := newClient(prefix, rdb, func(_ storage.Kind, _, bucket string) (storage.Storage, error) {
+		return plain{store.Bucket(bucket)}, nil
+	}, WithSnapTarget("mem", "snaps"))
+	h := newHistory(t, c, store)
+	dead := h.delta("users", "data", 5*time.Hour)
+	deadSnap := h.snap("users", 5*time.Hour, 1, `{"k1":1}`, true)
+	h.snap("users", 0, 9, `{"k1":1}`, true)
 
-	t.Run("cannot list", func(t *testing.T) {
-		c, store, dead, _ := setup(t, func(s storage.Storage) storage.Storage {
-			return guarded{Storage: s, noList: true, deleteErr: func(string) error { return nil }}
-		})
-		if _, err := c.Collectable(ctx, "users", time.Hour); !errors.Is(err, storage.ErrListNotSupported) {
-			t.Fatalf("Collectable err = %v, want ErrListNotSupported", err)
-		}
-		if _, err := c.Collect(ctx, "users", time.Hour); !errors.Is(err, storage.ErrListNotSupported) {
-			t.Fatalf("Collect err = %v, want ErrListNotSupported", err)
-		}
-		untouched(t, c, store, dead)
-	})
-	t.Run("no list capability at all", func(t *testing.T) {
-		type plain struct{ storage.Storage } // Get and Put only
-		c, store, dead, _ := setup(t, func(s storage.Storage) storage.Storage { return plain{s} })
-		if _, err := c.Collect(ctx, "users", time.Hour); !errors.Is(err, storage.ErrListNotSupported) {
-			t.Fatalf("err = %v, want ErrListNotSupported", err)
-		}
-		untouched(t, c, store, dead)
-	})
-	t.Run("live snapshot missing", func(t *testing.T) {
-		c, store, dead, live := setup(t, func(s storage.Storage) storage.Storage { return s })
-		_, bucket, path, _ := objkey.ParseURI(live)
-		_ = store.Bucket(bucket).(storage.Deleter).Delete(ctx, path)
-		if _, err := c.Collectable(ctx, "users", time.Hour); err == nil || !strings.Contains(err.Error(), "not in storage") {
-			t.Fatalf("Collectable err = %v, want the missing live snapshot reported", err)
-		}
-		if _, err := c.Collect(ctx, "users", time.Hour); err == nil || !strings.Contains(err.Error(), "not in storage") {
-			t.Fatalf("Collect err = %v, want the missing live snapshot reported", err)
-		}
-		untouched(t, c, store, dead)
-	})
-	t.Run("cannot delete", func(t *testing.T) {
-		type listOnly struct {
-			storage.Storage
-			storage.Lister
-		}
-		c, store, dead, _ := setup(t, func(s storage.Storage) storage.Storage { return listOnly{s, s.(storage.Lister)} })
-		res, err := c.Collect(ctx, "users", time.Hour)
-		if !errors.Is(err, storage.ErrDeleteNotSupported) || res != (Collected{Failed: 1}) {
-			t.Fatalf("Collect = %+v, %v; want ErrDeleteNotSupported and one failure", res, err)
-		}
-		untouched(t, c, store, dead)
-	})
+	res, err := c.Collect(ctx, "users", time.Hour)
+	if !errors.Is(err, storage.ErrDeleteNotSupported) || res != (Collected{Failed: 2}) {
+		t.Fatalf("Collect = %+v, %v; want ErrDeleteNotSupported and two failures", res, err)
+	}
+	if !exists(store, dead) || !exists(store, deadSnap) || len(indexed(t, c, "users")) != 1 || len(snapshots(t, c, "users")) != 2 {
+		t.Fatal("something was deleted")
+	}
 }
 
 // TestCollect_ManyEntriesAndFailuresInBetween: a history longer than one
-// round is collected to the end, and entries that cannot be deleted in an
-// early round do not stop the later ones or get retried forever.
+// round — of deltas and of snapshots — is collected to the end, and entries
+// that cannot be deleted in an early round do not stop the later ones or get
+// retried forever.
 func TestCollect_ManyEntriesAndFailuresInBetween(t *testing.T) {
 	rdb := redisTestDB(t, 13)
 	prefix := testPrefix(t)
@@ -527,24 +504,38 @@ func TestCollect_ManyEntriesAndFailuresInBetween(t *testing.T) {
 			denied[path] = true
 		}
 	}
+	const totalSnaps = collectPage + 200
+	for i := 1; i <= totalSnaps; i++ {
+		stop := TimeSeqID{Timestamp: now - 86400 + int64(i), SeqID: 1}
+		path := objkey.SnapPath("users", stop.String())
+		_ = store.Bucket("snaps").Put(ctx, path, []byte(`{"a":1}`))
+		member, _ := json.Marshal([2]string{stop.String(), objkey.BuildURI("mem", "snaps", path)})
+		pipe.ZAdd(ctx, prefix+":s:users", redis.Z{Score: stop.Score(), Member: string(member)})
+		if i == 5 {
+			denied[path] = true
+		}
+	}
 	if _, err := pipe.Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	newHistory(t, c, store).snap("users", 0, 9, `{"a":1}`, true)
 
 	list, err := c.Collectable(ctx, "users", time.Hour)
-	if err != nil || len(list.Deltas) != total {
-		t.Fatalf("Collectable listed %d entries, %v; want %d", len(list.Deltas), err, total)
+	if err != nil || len(list.Deltas) != total || len(list.Snaps) != totalSnaps {
+		t.Fatalf("Collectable listed %d deltas and %d snapshots, %v; want %d and %d", len(list.Deltas), len(list.Snaps), err, total, totalSnaps)
 	}
 	res, err := c.Collect(ctx, "users", time.Hour)
-	if err == nil || res != (Collected{Deltas: total - 3, Failed: 3}) {
-		t.Fatalf("Collect = %+v, %v; want %d removed and 3 failures", res, err, total-3)
+	if err == nil || res != (Collected{Deltas: total - 3, Snaps: totalSnaps - 1, Failed: 4}) {
+		t.Fatalf("Collect = %+v, %v; want %d deltas and %d snapshots removed and 4 failures", res, err, total-3, totalSnaps-1)
 	}
-	if attempts != total {
-		t.Errorf("%d delete attempts for %d entries: each is tried once per Collect", attempts, total)
+	if attempts != total+totalSnaps {
+		t.Errorf("%d delete attempts for %d entries: each is tried once per Collect", attempts, total+totalSnaps)
 	}
 	if left := indexed(t, c, "users"); len(left) != 3 {
 		t.Fatalf("%d entries left in the index, want the 3 whose objects remain", len(left))
+	}
+	if left := snapshots(t, c, "users"); len(left) != 2 {
+		t.Fatalf("%d snapshot records left, want the one whose object remains and the live one", len(left))
 	}
 }
 
@@ -561,10 +552,11 @@ func TestCollect_RealWritesStayReadable_Redis(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 	const catalog = "acme/c42/orders"
 	want := map[string]any{}
+	var bodies []string
 	n := 0
 	write := func() {
 		n++
-		writeDelta(t, c, store, catalog, "/", MergeTypeRFC7396, fmt.Sprintf(`{"k%d":%d}`, n, n))
+		bodies = append(bodies, writeDelta(t, c, store, catalog, "/", MergeTypeRFC7396, fmt.Sprintf(`{"k%d":%d}`, n, n)).URI)
 		want[fmt.Sprintf("k%d", n)] = float64(n)
 	}
 	readAndSnapshot := func() *SnapInfo {
@@ -612,8 +604,12 @@ func TestCollect_RealWritesStayReadable_Redis(t *testing.T) {
 	if exists(store, firstSnap.URI) {
 		t.Error("the first round's snapshot is still in storage after the second Collect")
 	}
-	objs, err := store.Bucket("data").(storage.Lister).List(ctx, catalog)
-	if err != nil || len(objs) != 1 {
-		t.Fatalf("%d delta objects left, %v; want the newest write's body only", len(objs), err)
+	for i, uri := range bodies {
+		if newest := i == len(bodies)-1; exists(store, uri) != newest {
+			t.Errorf("body %d of %d: in storage = %v; only the newest write's body should be left", i+1, len(bodies), !newest)
+		}
+	}
+	if got := snapshots(t, c, catalog); len(got) != 1 {
+		t.Errorf("snapshot records = %v, want the live one only", got)
 	}
 }

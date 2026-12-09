@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/hkloudou/lake/v3/storage"
 )
@@ -95,43 +94,15 @@ func TestNoPresign(t *testing.T) {
 	}
 }
 
-// TestDeleteAndList: a bucket lists the files directly inside a directory —
-// not the directories of the catalogs below it, not the temporary file of a
-// write in progress — and deletes one file at a time; deleting what is not
-// there is not an error, and neither call leaves the root.
-func TestDeleteAndList(t *testing.T) {
+// TestDelete: a bucket deletes one file at a time; deleting what is not
+// there is not an error, and a delete never leaves the root.
+func TestDelete(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
 	b := New(root).Bucket("snaps")
-	for path, body := range map[string]string{
-		"users/1_1.snap":        "12345",
-		"users/2_1.snap":        "1",
-		"users/orders/1_1.snap": "below",
-	} {
-		if err := b.Put(ctx, path, []byte(body)); err != nil {
+	for _, path := range []string{"users/1_1.snap", "users/orders/1_1.snap"} {
+		if err := b.Put(ctx, path, []byte("x")); err != nil {
 			t.Fatal(err)
 		}
-	}
-	if err := os.WriteFile(filepath.Join(root, "snaps", "users", ".put.123"), []byte("half"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	objs, err := b.(storage.Lister).List(ctx, "users")
-	if err != nil || len(objs) != 2 {
-		t.Fatalf("List = %+v, %v; want the two snapshot files", objs, err)
-	}
-	for _, o := range objs {
-		if o.Path != "users/1_1.snap" && o.Path != "users/2_1.snap" {
-			t.Errorf("unexpected entry %q", o.Path)
-		}
-		if o.Path == "users/1_1.snap" && o.Size != 5 {
-			t.Errorf("%s: Size = %d, want 5", o.Path, o.Size)
-		}
-		if time.Since(o.ModTime) > time.Minute || o.ModTime.IsZero() {
-			t.Errorf("%s: ModTime = %v", o.Path, o.ModTime)
-		}
-	}
-	if objs, err := b.(storage.Lister).List(ctx, "nobody"); err != nil || len(objs) != 0 {
-		t.Fatalf("List of a directory that does not exist = %v, %v", objs, err)
 	}
 
 	d := b.(storage.Deleter)
@@ -149,8 +120,5 @@ func TestDeleteAndList(t *testing.T) {
 	}
 	if err := d.Delete(ctx, "../outside"); err == nil {
 		t.Error("a delete outside the root was accepted")
-	}
-	if _, err := b.(storage.Lister).List(ctx, ".."); err == nil {
-		t.Error("a list outside the root was accepted")
 	}
 }

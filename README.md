@@ -48,8 +48,8 @@ document.
 
 Two stores, with distinct jobs:
 
-- **Redis — the index.** Small pointers only: the per-catalog delta log (a ZSet)
-  and the latest-snapshot pointer (one Hash). Never document bodies. It owns the
+- **Redis — the index.** Small pointers only: per catalog, the delta log and
+  the snapshots (a ZSet each). Never document bodies. It owns the
   *order* of writes — which object storage alone can't reconstruct — so it is
   **authoritative and must persist**.
 - **Object storage — the bodies.** Every delta and snapshot body lives here
@@ -76,9 +76,9 @@ state to roll back. `WriteNotify` is idempotent per handle (for an hour): a retr
 after a lost response returns success without appending a second delta, so a
 retried body can never overtake writes that landed in between.
 
-**A read** fetches the snapshot pointer + delta log (1 atomic Redis op — a Lua
-script returns both together, so a read can never pair a stale pointer with a
-trimmed log), loads the bodies through the resolver, and merges them. With a
+**A read** fetches the live snapshot + the delta log after it (1 atomic Redis
+op — a Lua script returns both together, so a read can never pair a stale
+snapshot with a trimmed log), loads the bodies through the resolver, and merges them. With a
 snapshot target configured a fresh snapshot is written back asynchronously, off
 the read's critical path (every read with new deltas by default; raise
 `WithSnapMinDeltas` on large, hot catalogs — each snapshot uploads the whole
@@ -336,8 +336,8 @@ Lake core is storage-agnostic — it never imports a cloud SDK. You provide a
 differently. Ready-made backends ship as optional subpackages you use *inside*
 your resolver:
 
-| Package | Constructor | Presign | Delete · List |
-|---------|-------------|---------|---------------|
+| Package | Constructor | Presign | Delete |
+|---------|-------------|---------|--------|
 | `storage/oss` | `oss.New(oss.Config{...}) → (*Client).Bucket(name)` | ✅ | ✅ |
 | `storage/file` | `file.New(root) → (*Store).Bucket(name)`; `file.NewCache(root, window)` as a snapshot cache | ❌ (snapshots) | ✅ |
 | `storage/mem` | `mem.New() → (*Store).Bucket(name)` | ❌ (tests) | ✅ |
@@ -354,10 +354,6 @@ type Presigner interface { // optional; OSS-class only
 type Deleter interface { // optional; used only by Collect
     // nil when the object is deleted or was not there; an error for anything else
     Delete(ctx context.Context, path string) error
-}
-type Lister interface { // optional; used only by Collectable and Collect
-    // the objects directly inside dir, none from the folders below it
-    List(ctx context.Context, dir string) ([]Object, error) // Object{Path, Size, ModTime}
 }
 type Kind uint8 // Delta | Snap — which object class is being resolved
 type Resolver func(kind Kind, provider, bucket string) (Storage, error)
@@ -686,8 +682,9 @@ A `Read*` call takes the `ListResult` through four steps:
 4. **Snapshot.** With `WithSnapTarget` set and at least `WithSnapMinDeltas`
    entries past the current snap, the merged document is handed to a detached
    goroutine (at most one per catalog in flight, bounded to 5 minutes) that
-   uploads it and publishes the pointer behind the monotonic + removal-
-   generation guard. Reads never wait for it.
+   uploads it and records it in the index behind the removal-generation
+   guard. The recorded snapshot with the latest stop is the one reads use.
+   Reads never wait for the save.
 
 ### Sample (computed, cached)
 
@@ -786,13 +783,18 @@ loader that also reads a database or the clock keeps serving its first answer.
 
 | Function | Description |
 |----------|-------------|
-| `(*Client) IterateSnaps(ctx, fn) error` | Stream each `(catalog, snap)` via HSCAN; stop when `fn` returns false |
+| `(*Client) IterateSnaps(ctx, fn) error` | Stream each catalog's live snapshot as `(catalog, snap)`; stop when `fn` returns false |
 
 `IterateSnaps` is the single enumeration primitive. Each `snap.URI` is a
 complete object locator, so backup tooling can copy snapshots straight to an
 archive. Accumulate a map inside `fn` if you want the whole set; Lake
 intentionally bundles no map helper and no archive step — that belongs in a
 caller-side `cmd`, not the core library.
+
+No key lists the catalogs, so `IterateSnaps` finds them by walking the Redis
+keyspace with `SCAN`, a thousand keys per call. Nothing stalls Redis, but the
+whole walk costs in proportion to every key of the database, not to the
+catalogs; and while Redis rehashes, a catalog can be yielded twice.
 
 ```go
 err := client.IterateSnaps(ctx, func(catalog string, snap lake.SnapInfo) bool {
@@ -805,7 +807,7 @@ err := client.IterateSnaps(ctx, func(catalog string, snap lake.SnapInfo) bool {
 | Function | Description |
 |----------|-------------|
 | `(*Client) RemoveDelta(ctx, catalog, tsSeq) (bool, error)` | Remove one poison delta from the index (the body object stays). The **only** correct way to unblock a catalog wedged by an unappliable body |
-| `(*Client) DeleteCatalog(ctx, catalog) (bool, error)` | Drop a catalog from the index — delta log, snap pointer, allocator; objects and cached samples stay. Returns whether it existed |
+| `(*Client) DeleteCatalog(ctx, catalog) (bool, error)` | Drop a catalog from the index — delta log, snapshot records, allocator; objects and cached samples stay. Returns whether it existed |
 | `(*Client) Collectable(ctx, catalog, window) (*Collectable, error)` | List what the catalog no longer needs — the deltas and snapshots from before the live snapshot's stop less `window` — and delete nothing. See *Lake deletes only when you call Collect* |
 | `(*Client) Collect(ctx, catalog, window) (Collected, error)` | Delete what `Collectable` lists: each object first, its index entry after and only if the delete succeeded (an object that is already gone counts). The only call that deletes from object storage |
 
@@ -903,10 +905,14 @@ lake3:d:{catalog}    ZSet  # delta — per-catalog change log
   score  = timestamp + seqid/1e6        (e.g. 1700000000.000123)
   member = [mergeType, path, tsSeq, uri] (JSON array; written by the notify Lua via cjson)
 
-lake3:s              Hash  # snap — one hash for the whole Lake, field = catalog
-  value  = [tsSeq, uri]                 (JSON array; HSCAN drives IterateSnaps)
-  field "{catalog}:rg" = removal generation (integer; absent until the first
-  RemoveDelta / DeleteCatalog, read as "0"; IterateSnaps skips these fields)
+lake3:s:{catalog}    ZSet  # snap — every snapshot saved for the catalog
+  score  = that of the stop tsSeq       (the same number as the delta it stops at)
+  member = [tsSeq, uri]                 (JSON array)
+  The member with the highest score is the live snapshot, the one reads use.
+  The others are superseded and stay until Collect deletes their objects.
+
+lake3:rg:{catalog}   String  # removal generation — an integer, absent (read
+  as "0") until the first RemoveDelta / DeleteCatalog
 
 lake3:m:{indicator}  Hash  # sample (memo) — per-indicator, field = the sample key as JSON
   value  = {"v": version, "d": data}
@@ -927,7 +933,7 @@ The `lake3` prefix is fixed, which is why one Redis DB holds one Lake.
 ### Read flow
 
 ```
-List          ── 1× Lua call (snap pointer + deltas after it, atomically)
+List          ── 1× Lua call (live snapshot + deltas after it, atomically)
    ├── load snapshot   (resolve(Snap, …).Get — cached when the policy caches Snap)
    ├── load deltas × N (resolve(Delta, …).Get, 10 workers)
    ↓
@@ -1082,7 +1088,7 @@ whether or not anyone looks. The closest relative is a CouchDB view, which is
 also refreshed on read and keyed by a sequence number.
 
 Snapshots bound the recompute's I/O, not just a plain read's: `List` returns
-the snapshot pointer and only the deltas *after* its stop, so a loader's
+the live snapshot and only the deltas *after* its stop, so a loader's
 `ReadMap` fetches one snapshot body plus at most `WithSnapMinDeltas`-ish
 deltas, never the catalog's whole history. The loader itself still runs over
 the full current document (there is no incremental-update hook; carry any
@@ -1143,18 +1149,19 @@ cut = the second of the live snapshot's stop − window
 ```
 
 - the delta entries from before the cut, and the objects they name;
-- the snapshot objects in the catalog's folder whose stop is before the cut.
+- the snapshot records from before the cut, and the objects they name.
 
 The live snapshot holds everything from before the cut, so no read that
 starts now fetches any of it. The live snapshot itself is never dead, and a
 catalog without a snapshot has nothing dead.
 
 Everything here is measured on the catalog's own timeline, the timestamps
-of its tsSeqs: a delta by the tsSeq the index gave it, a snapshot by the stop
-in its file name, which is the tsSeq of the last delta it holds. The window
-is how much absorbed history stays behind the live snapshot, not an age on
-the clock. No clock is read at all, so the answer depends on the catalog
-alone and is the same whenever and wherever it is asked.
+of its tsSeqs: a delta by the tsSeq the index gave it, a snapshot by its
+stop, which is the tsSeq of the last delta it holds. The window is how much
+absorbed history stays behind the live snapshot, not an age on the clock. No
+clock is read at all, and nothing is asked of object storage: both lists
+come from the index alone, so `Collectable` is cheap to ask and gives the
+same answer whenever and wherever it is asked.
 
 The window is what you keep: every delta and every snapshot saved inside it
 stays, the superseded snapshots too. A catalog that is snapshotted many
@@ -1164,7 +1171,7 @@ give such a catalog a shorter one.
 ```go
 // 0 is the default window, lake.DefaultCollectWindow: seven days.
 list, err := client.Collectable(ctx, "acme/c42/orders", 0) // lists, deletes nothing
-// list.Cut, list.Deltas (TsSeq, URI), list.Snaps (URI, Size)
+// list.Cut, list.Deltas (TsSeq, URI), list.Snaps (StopTsSeq, URI): read from Redis alone
 
 res, err := client.Collect(ctx, "acme/c42/orders", 0) // deletes what Collectable lists
 // res.Deltas, res.Snaps, res.Failed
@@ -1180,24 +1187,21 @@ rest. The next run tries those again.
 
 **What Collect takes care of**
 
-- *Live writes.* The entries are chosen in one atomic step together with the
-  snapshot pointer and are removed by their exact content, so nothing a read
-  still needs is touched, whatever happens to the catalog meanwhile.
+- *Live writes and the live snapshot.* The entries are chosen in one atomic
+  step together with the live snapshot and are removed by their exact
+  content, so nothing a read still needs is touched, whatever happens to the
+  catalog meanwhile.
 - *Reads in flight.* A read that listed the catalog under an older snapshot
   is still fetching the deltas after it. It keeps all of them as long as
   that snapshot stops inside the window, and the window is ten minutes at
   the least: on a catalog that is read regularly, a read has that long.
-- *A missing live snapshot.* If the snapshot the index points at is not in
-  storage, the deltas are all that is left of the catalog: nothing is
-  deleted, and that is the error returned.
-- *The catalogs below.* Only the files directly in the catalog's folder are
-  looked at; `users/orders` is another catalog.
+- *Files it has no record of.* What to delete comes from the index and from
+  nowhere else. No bucket is listed, and a file the index does not name is
+  never touched.
 
-**What it needs.** Backends that can delete (`storage.Deleter`) and, for the
-bucket that holds the snapshots, list a folder (`storage.Lister`): the index
-names only the live snapshot, so the older ones are found by listing. The
-three bundled backends do both; on OSS the credentials need permission to
-delete objects and to list the bucket.
+**What it needs.** Backends that can delete (`storage.Deleter`). The three
+bundled backends can; on OSS the credentials need permission to delete
+objects.
 
 **What it does not take care of.** Because the window is not an age on the
 clock, one read is not covered: a catalog is written for longer than the
@@ -1219,8 +1223,11 @@ replaying deltas. Keep snapshots in storage as durable as the bodies.
   catalog removed with `DeleteCatalog`: their index entries are gone, so
   nothing names them any more;
 - bodies that were uploaded and never notified;
-- snapshot objects whose stop is inside the window, superseded ones
-  included: they go once the catalog has moved on by a window.
+- a snapshot object whose save was never recorded: one refused because a
+  `RemoveDelta` or `DeleteCatalog` came between the read and the save, or
+  one whose process stopped between the upload and the record;
+- snapshots whose stop is inside the window, superseded ones included: they
+  go once the catalog has moved on by a window.
 
 **One hazard remains: replayed handles.** The notify dedup record lives one
 hour; a handle notified again after that commits a *new* entry with the
@@ -1330,7 +1337,8 @@ changes one of them is a design change, not a bug fix.
 - **Notify is idempotent for one hour.** A handle notified again after that
   appends a second delta naming the same object.
 - **Catalogs cannot be enumerated.** There is no "list catalogs" and no
-  prefix query; `IterateSnaps` walks only the catalogs that have a snapshot.
+  prefix query; `IterateSnaps` yields only the catalogs that have a
+  snapshot, and finds them by scanning the Redis keyspace.
 
 **Derived values (`Sampler`)**
 

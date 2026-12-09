@@ -3,7 +3,6 @@ package lake
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/hkloudou/lake/v3/internal/index"
@@ -28,21 +27,21 @@ const collectPage = 1000
 // Collectable is what a catalog no longer needs.
 //
 // The cut is the second of the live snapshot's stop, less the window. Dead
-// are the delta entries from before the cut, with the objects they name, and
-// the snapshot objects in the catalog's folder whose stop is before the cut.
-// The live snapshot holds everything from before the cut, so no read that
-// starts now fetches any of it; the snapshot itself is never among the dead.
+// are the delta entries from before the cut and the snapshot records from
+// before the cut, each with the object it names. The live snapshot holds
+// everything from before the cut, so no read that starts now fetches any of
+// it; the live snapshot itself is never among the dead.
 //
 // Everything is measured on the catalog's own timeline, the timestamps of
-// its tsSeqs: a delta by the tsSeq the index gave it, a snapshot by the stop
-// in its name, which is the tsSeq of the last delta it holds. No clock is
-// read, so the answer depends on the catalog alone.
+// its tsSeqs: a delta by the tsSeq the index gave it, a snapshot by its
+// stop, which is the tsSeq of the last delta it holds. No clock is read, and
+// nothing is asked of object storage: the answer is in the index alone.
 type Collectable struct {
 	Catalog string
 	Snap    *SnapInfo   // the live snapshot; nil when there is none, and then nothing is dead
 	Cut     int64       // Unix second; 0 when nothing can be dead
 	Deltas  []DeadDelta // oldest first
-	Snaps   []DeadSnap
+	Snaps   []SnapInfo  // superseded snapshots, oldest first
 }
 
 // DeadDelta is one committed write that the live snapshot has absorbed: an
@@ -52,16 +51,10 @@ type DeadDelta struct {
 	URI   string
 }
 
-// DeadSnap is a snapshot object the catalog no longer points at.
-type DeadSnap struct {
-	URI  string
-	Size int64 // bytes
-}
-
 // Collected is what one Collect did.
 type Collected struct {
-	Deltas int // index entries removed, each after its object was deleted
-	Snaps  int // snapshot objects deleted
+	Deltas int // delta entries removed, each after its object was deleted
+	Snaps  int // snapshot records removed, each after its object was deleted
 	Failed int // objects that could not be deleted; the index entries naming them are kept
 }
 
@@ -69,27 +62,35 @@ type Collected struct {
 // nothing. A window shorter than a second, zero included, means
 // DefaultCollectWindow; any other window shorter than MinCollectWindow is
 // raised to it. See the Collectable type for what is dead.
-//
-// It needs the bucket that holds the catalog's snapshots to be a
-// storage.Lister: the index names only the live snapshot, so the older ones
-// are found by listing the catalog's folder.
 func (c *Client) Collectable(ctx context.Context, catalog string, window time.Duration) (*Collectable, error) {
 	if err := utils.ValidateCatalog(catalog); err != nil {
 		return nil, err
 	}
 	window = collectWindow(window)
-	out, page, err := c.survey(ctx, catalog, window)
+	first, err := c.idx.Dead(ctx, catalog, window, 0, 0, collectPage)
 	if err != nil {
 		return nil, err
 	}
-	for {
+	out := &Collectable{Catalog: catalog, Snap: first.Snap, Cut: first.Cut}
+	for page := first; ; {
+		for _, s := range page.Snaps {
+			out.Snaps = append(out.Snaps, s.SnapInfo)
+		}
+		if len(page.Snaps) < collectPage {
+			break
+		}
+		if page, err = c.idx.Dead(ctx, catalog, window, index.NoPage, page.Snaps[len(page.Snaps)-1].Score, collectPage); err != nil {
+			return nil, err
+		}
+	}
+	for page := first; ; {
 		for _, d := range page.Deltas {
 			out.Deltas = append(out.Deltas, DeadDelta{TsSeq: d.TsSeq, URI: d.URI})
 		}
 		if len(page.Deltas) < collectPage {
 			break
 		}
-		if page, err = c.idx.Dead(ctx, catalog, window, page.Deltas[len(page.Deltas)-1].Score, collectPage); err != nil {
+		if page, err = c.idx.Dead(ctx, catalog, window, page.Deltas[len(page.Deltas)-1].Score, index.NoPage, collectPage); err != nil {
 			return nil, err
 		}
 	}
@@ -107,12 +108,10 @@ func (c *Client) Collectable(ctx context.Context, catalog string, window time.Du
 // Collect return an error after it has gone through the rest.
 //
 // What it guards against by itself:
-//   - Entries are chosen in one atomic step with the snapshot pointer, and
-//     removed one by one by their exact content, so no live write is ever
-//     touched, whatever happens to the catalog meanwhile.
-//   - If the live snapshot is not in storage, nothing is collected and that
-//     is the error returned: the deltas are then all that is left of the
-//     catalog.
+//   - Entries are chosen in one atomic step with the live snapshot, and
+//     removed one by one by their exact content, so no live write and never
+//     the live snapshot is touched, whatever happens to the catalog
+//     meanwhile.
 //   - A read in flight keeps everything it listed as long as the snapshot it
 //     listed stops inside the window, which is ten minutes at the least.
 //
@@ -136,13 +135,35 @@ func (c *Client) Collect(ctx context.Context, catalog string, window time.Durati
 	return c.collect(ctx, catalog, collectWindow(window))
 }
 
+// dead is one index entry Collect may remove, and the object it names.
+type dead struct {
+	member, uri string
+	score       float64
+}
+
+func deadSnaps(page index.Dead) []dead {
+	out := make([]dead, len(page.Snaps))
+	for i, s := range page.Snaps {
+		out[i] = dead{member: s.Member, uri: s.URI, score: s.Score}
+	}
+	return out
+}
+
+func deadDeltas(page index.Dead) []dead {
+	out := make([]dead, len(page.Deltas))
+	for i, d := range page.Deltas {
+		out[i] = dead{member: d.Member, uri: d.URI, score: d.Score}
+	}
+	return out
+}
+
 // collect is Collect with the window taken as it is.
 func (c *Client) collect(ctx context.Context, catalog string, window time.Duration) (res Collected, err error) {
-	plan, page, err := c.survey(ctx, catalog, window)
+	first, err := c.idx.Dead(ctx, catalog, window, 0, 0, collectPage)
 	if err != nil {
 		return res, err
 	}
-	if plan.Cut == 0 {
+	if first.Cut == 0 {
 		return res, nil // no snapshot to collect behind
 	}
 	defer func() {
@@ -150,38 +171,42 @@ func (c *Client) collect(ctx context.Context, catalog string, window time.Durati
 	}()
 
 	var firstFailure error
-	failed := func(uri string, err error) {
-		if res.Failed++; firstFailure == nil {
-			firstFailure = fmt.Errorf("%s: %w", uri, err)
-		}
-	}
-	for _, s := range plan.Snaps {
-		if err := c.deleteObject(ctx, storage.Snap, s.URI); err != nil {
-			failed(s.URI, err)
-			continue
-		}
-		res.Snaps++
-	}
-	for len(page.Deltas) > 0 {
-		gone := make([]string, 0, len(page.Deltas))
-		for _, d := range page.Deltas {
-			if err := c.deleteObject(ctx, storage.Delta, d.URI); err != nil {
-				failed(d.URI, err)
-				continue
+	// sweep deletes the objects of one page after another and removes from
+	// the index the entries whose object is gone. after turns the score of a
+	// page's last entry into where Dead resumes for this kind.
+	sweep := func(kind storage.Kind, of func(index.Dead) []dead, after func(score float64) (afterDelta, afterSnap float64),
+		trim func(context.Context, string, []string) (int64, error), removed *int) error {
+		for page := first; ; {
+			entries := of(page)
+			gone := make([]string, 0, len(entries))
+			for _, e := range entries {
+				if err := c.deleteObject(ctx, kind, e.uri); err != nil {
+					if res.Failed++; firstFailure == nil {
+						firstFailure = fmt.Errorf("%s: %w", e.uri, err)
+					}
+					continue
+				}
+				gone = append(gone, e.member)
 			}
-			gone = append(gone, d.Member)
+			n, err := trim(ctx, catalog, gone)
+			*removed += int(n)
+			if err != nil {
+				return fmt.Errorf("lake: collect %s: trim the index: %w", catalog, err)
+			}
+			if len(entries) < collectPage || ctx.Err() != nil {
+				return nil
+			}
+			afterDelta, afterSnap := after(entries[len(entries)-1].score)
+			if page, err = c.idx.Dead(ctx, catalog, window, afterDelta, afterSnap, collectPage); err != nil {
+				return err
+			}
 		}
-		n, err := c.idx.Trim(ctx, catalog, gone)
-		res.Deltas += int(n)
-		if err != nil {
-			return res, fmt.Errorf("lake: collect %s: trim the index: %w", catalog, err)
-		}
-		if len(page.Deltas) < collectPage || ctx.Err() != nil {
-			break
-		}
-		if page, err = c.idx.Dead(ctx, catalog, window, page.Deltas[len(page.Deltas)-1].Score, collectPage); err != nil {
-			return res, err
-		}
+	}
+	if err := sweep(storage.Snap, deadSnaps, func(s float64) (float64, float64) { return index.NoPage, s }, c.idx.TrimSnaps, &res.Snaps); err != nil {
+		return res, err
+	}
+	if err := sweep(storage.Delta, deadDeltas, func(s float64) (float64, float64) { return s, index.NoPage }, c.idx.TrimDeltas, &res.Deltas); err != nil {
+		return res, err
 	}
 	if err := ctx.Err(); err != nil {
 		return res, err
@@ -199,51 +224,6 @@ func collectWindow(window time.Duration) time.Duration {
 		return DefaultCollectWindow
 	}
 	return max(window, MinCollectWindow)
-}
-
-// survey takes the first atomic observation of the catalog's dead entries
-// and, from the folder of its snapshots, finds the dead snapshot objects and
-// makes sure the live one is there.
-func (c *Client) survey(ctx context.Context, catalog string, window time.Duration) (*Collectable, index.Dead, error) {
-	out := &Collectable{Catalog: catalog}
-	first, err := c.idx.Dead(ctx, catalog, window, 0, collectPage)
-	if err != nil {
-		return nil, first, err
-	}
-	if out.Snap, out.Cut = first.Snap, first.Cut; out.Cut == 0 {
-		return out, index.Dead{}, nil
-	}
-	provider, bucket, livePath, err := objkey.ParseURI(first.Snap.URI)
-	if err != nil {
-		return nil, first, err
-	}
-	st, err := c.storageFor(storage.Snap, provider, bucket)
-	if err != nil {
-		return nil, first, err
-	}
-	lister, ok := st.(storage.Lister)
-	if !ok {
-		return nil, first, fmt.Errorf("lake: collect %s: snapshots in %s://%s: %w", catalog, provider, bucket, storage.ErrListNotSupported)
-	}
-	objects, err := lister.List(ctx, catalog)
-	if err != nil {
-		return nil, first, fmt.Errorf("lake: collect %s: list snapshots in %s://%s: %w", catalog, provider, bucket, err)
-	}
-	live := false
-	for _, o := range objects {
-		if o.Path == livePath {
-			live = true
-			continue
-		}
-		name, inFolder := strings.CutPrefix(o.Path, catalog+"/")
-		if order, isSnap := objkey.SnapOrder(name); inFolder && isSnap && order[1] < uint64(first.Cut) {
-			out.Snaps = append(out.Snaps, DeadSnap{URI: objkey.BuildURI(provider, bucket, o.Path), Size: o.Size})
-		}
-	}
-	if !live {
-		return nil, first, fmt.Errorf("lake: collect %s: the live snapshot %s is not in storage; nothing was collected", catalog, first.Snap.URI)
-	}
-	return out, first, nil
 }
 
 // deleteObject deletes the object at uri through the Resolver. A backend

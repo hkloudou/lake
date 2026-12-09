@@ -34,8 +34,8 @@ func (s cachedStorage) Put(ctx context.Context, path string, data []byte) error 
 	return nil
 }
 
-// Delete and List go straight to the backend when it has the capability, and
-// say so when it has not. A deleted object is not taken out of the cache:
+// Delete goes straight to the backend when it has the capability, and says
+// so when it has not. A deleted object is not taken out of the cache:
 // Lake deletes only what nothing points at any more, so nothing will ask for
 // it, and the cache drops it in its own time.
 func (s cachedStorage) Delete(ctx context.Context, path string) error {
@@ -44,14 +44,6 @@ func (s cachedStorage) Delete(ctx context.Context, path string) error {
 		return storage.ErrDeleteNotSupported
 	}
 	return d.Delete(ctx, path)
-}
-
-func (s cachedStorage) List(ctx context.Context, dir string) ([]storage.Object, error) {
-	l, ok := s.base.(storage.Lister)
-	if !ok {
-		return nil, storage.ErrListNotSupported
-	}
-	return l.List(ctx, dir)
 }
 
 // cachedPresignStorage additionally exposes Presigner when the wrapped backend

@@ -41,23 +41,6 @@ type Deleter interface {
 	Delete(ctx context.Context, path string) error
 }
 
-// Lister is an optional capability: a Storage that can list a folder. List
-// returns the objects directly inside dir — those whose path is dir, "/" and
-// one file name — and none from the folders below it; a folder that does not
-// exist is empty. Lake lists a catalog's folder only inside
-// Client.Collectable and Client.Collect, to find the snapshots it no longer
-// points at.
-type Lister interface {
-	List(ctx context.Context, dir string) ([]Object, error)
-}
-
-// Object is one entry of a Lister's result.
-type Object struct {
-	Path    string    // as Get and Delete take it
-	Size    int64     // bytes
-	ModTime time.Time // when the object was last written
-}
-
 // Kind tells a Resolver which class of object Lake is about to access, so it can
 // route by class — cache snapshots, pick a storage tier, tag metrics — without
 // inspecting the path or relying on bucket naming. Object storage only ever
@@ -108,12 +91,9 @@ type PresignedUpload struct {
 	Headers map[string]string `json:"headers"`
 }
 
-// ErrDeleteNotSupported and ErrListNotSupported are returned when a cleanup
-// needs a capability the resolved backend does not have.
-var (
-	ErrDeleteNotSupported = errors.New("storage: this backend cannot delete objects")
-	ErrListNotSupported   = errors.New("storage: this backend cannot list a folder")
-)
+// ErrDeleteNotSupported is returned when Client.Collect has an object to
+// delete in a backend that is not a Deleter.
+var ErrDeleteNotSupported = errors.New("storage: this backend cannot delete objects")
 
 // ErrPresignNotSupported is returned by backends without presign capability.
 var ErrPresignNotSupported = errors.New("storage: presigned uploads not supported by this backend")

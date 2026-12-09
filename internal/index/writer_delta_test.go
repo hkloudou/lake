@@ -57,11 +57,11 @@ func TestRemoveDelta(t *testing.T) {
 	}
 
 	// Bump-before-delete: if the generation cannot advance (hand-corrupted
-	// non-integer ":rg"), the removal must fail with the delta INTACT — the
+	// non-integer value), the removal must fail with the delta INTACT — the
 	// reverse order would leave it gone under an unmoved generation, and an
 	// in-flight old-generation snapshot could resurrect it.
-	if err := rdb.HSet(ctx, x.snapsKey(), catalog+":rg", "corrupt").Err(); err != nil {
-		t.Fatalf("HSet corrupt rg: %v", err)
+	if err := rdb.Set(ctx, x.genKey(catalog), "corrupt", 0).Err(); err != nil {
+		t.Fatalf("set corrupt rg: %v", err)
 	}
 	if _, err := x.RemoveDelta(ctx, catalog, stops[0]); err == nil {
 		t.Fatal("RemoveDelta with corrupt rg must error")
@@ -69,8 +69,8 @@ func TestRemoveDelta(t *testing.T) {
 	if card := rdb.ZCard(ctx, x.deltaKey(catalog)).Val(); card != 2 {
 		t.Fatalf("delta removed despite failed generation bump: %d entries, want 2", card)
 	}
-	// Healing the field lets the removal proceed.
-	if err := rdb.HSet(ctx, x.snapsKey(), catalog+":rg", "1").Err(); err != nil {
+	// Healing the value lets the removal proceed.
+	if err := rdb.Set(ctx, x.genKey(catalog), "1", 0).Err(); err != nil {
 		t.Fatalf("heal rg: %v", err)
 	}
 	if removed, err := x.RemoveDelta(ctx, catalog, stops[0]); err != nil || !removed {
