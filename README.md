@@ -755,11 +755,19 @@ A catalog name is one or more segments joined by a single `/`:
 - it starts with a letter, a digit or `_` — never with `.` or `-`, so `.`
   and `..` are not segments;
 - the whole name is at most 128 bytes;
-- names are case-sensitive: `Users` and `users` are two catalogs.
+- names are case-sensitive: `Users` and `users` are two catalogs;
+- `.snap` appears nowhere in the name, in any letter case (`x.snap`,
+  `X.SNAP`, `db.snapshots`).
 
 As a pattern: `[a-zA-Z0-9_][a-zA-Z0-9_.-]*` per segment. The charset needs no
 escaping in a Redis key or in an object path, so the name is used in both
 exactly as written. Sample indicators follow the same rules.
+
+`.snap` is reserved because it is the extension of Lake's snapshot files. A
+catalog's snapshots sit in the folder of its name, beside the folders of the
+catalogs below it (`users/1700000000_5.snap` beside `users/orders/`), and on
+a filesystem one path cannot be a file and a folder at once. With the
+extension reserved, no name segment can ever be a snapshot file's name.
 
 Segments mean whatever the application decides; Lake compares whole names and
 nothing else. A common layout is `tenant/entity/field` — `acme/c42/orders`,
@@ -1082,13 +1090,6 @@ changes one of them is a design change, not a bug fix.
   directory tree (`storage/file`) that can hold snapshots only, since a
   filesystem cannot presign an upload. Any other store is a `storage.Storage`
   (and `storage.Presigner`) you implement.
-- **On the file backend, a name segment must not equal a snapshot file name
-  of the catalog above it.** A catalog's snapshots are files in the directory
-  of its name, and a path cannot be a file and a directory at once: the
-  catalog `users/1700000000_5.snap` needs a directory where `users` keeps a
-  snapshot file of that name. Such a catalog still reads correctly, but it
-  never gets a snapshot — every read replays all its deltas and emits
-  `SnapshotError`. Object stores have flat keys and no such clash.
 - **Object paths carry no hash shard.** All objects of a catalog share its
   name as their key prefix. Object stores partition by key prefix, and OSS's
   own guidance for sustained very high request rates is a randomised prefix;

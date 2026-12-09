@@ -3,6 +3,7 @@ package utils
 import (
 	"fmt"
 	"regexp"
+	"strings"
 )
 
 // Length caps, in bytes. A catalog is the folder part of every object path
@@ -26,6 +27,11 @@ var (
 	// digit or "_", so "." and ".." are never segments. The name is used as
 	// it is in Redis keys and in object paths, so the charset is one that
 	// needs no escaping in either (":" delimits Redis keys).
+	//
+	// A name also never contains ".snap", in any letter case. A catalog's
+	// snapshot files ("{stop}.snap") sit in the folder of its name, next to
+	// the folders of the catalogs below it; on a filesystem a path cannot be
+	// both, so no name segment may ever be a snapshot file's name.
 	catalogRegex = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.\-]*(/[a-zA-Z0-9_][a-zA-Z0-9_.\-]*)*$`)
 	// Provider / bucket: ParseURI splits on the first "://" and the first
 	// "/", so neither part may contain "/" or ":".
@@ -48,6 +54,9 @@ func ValidateCatalog(catalog string) error {
 	}
 	if !catalogRegex.MatchString(catalog) {
 		return fmt.Errorf(`invalid catalog %q: segments of ASCII [a-zA-Z0-9_][a-zA-Z0-9_.\-]* joined by single "/"`, catalog)
+	}
+	if strings.Contains(strings.ToLower(catalog), ".snap") {
+		return fmt.Errorf(`invalid catalog %q: ".snap" is reserved for snapshot files and cannot appear in a name, in any letter case`, catalog)
 	}
 	return nil
 }

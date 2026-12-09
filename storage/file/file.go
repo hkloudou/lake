@@ -8,10 +8,10 @@
 // different place on each machine, because a recorded URI names only the
 // bucket and the path below it.
 //
-// Catalog names are case-sensitive, so the filesystem must be too. And a path
-// cannot be a file and a directory at once: a catalog whose name has a
-// segment equal to a snapshot file name of the catalog above it
-// ("users/1700000000_5.snap" under "users") cannot store its snapshots here.
+// Catalog names are case-sensitive, so the filesystem must be too. A
+// catalog's snapshot files sit in the directory of its name, beside the
+// directories of the catalogs below it; the two never share a name, because
+// a catalog name cannot contain ".snap".
 package file
 
 import (

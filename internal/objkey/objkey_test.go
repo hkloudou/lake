@@ -1,6 +1,10 @@
 package objkey
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/hkloudou/lake/v3/internal/utils"
+)
 
 // The object path and URI shapes are part of Lake's DATA SPEC: every recorded
 // delta/snap URI must stay fetchable by future versions (and by plain
@@ -84,5 +88,17 @@ func TestIsDeltaPath(t *testing.T) {
 	}
 	if !IsDeltaPath("users/nested", DeltaPath("users/nested", uuid)) {
 		t.Error("a nested catalog must recognise its own delta")
+	}
+}
+
+// A snapshot's object path is never a valid catalog name. A catalog's
+// snapshots sit in the folder of its name, beside the folders of the catalogs
+// below it, so if a name could equal a snapshot path, a filesystem backend
+// would need one path to be a file and a folder at once.
+func TestSnapPathIsNeverACatalogName(t *testing.T) {
+	for _, name := range []string{"1700000000_42", "1700000000_42-g3"} {
+		if path := SnapPath("users", name); utils.ValidateCatalog(path) == nil {
+			t.Errorf("snapshot path %q is accepted as a catalog name", path)
+		}
 	}
 }

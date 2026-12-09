@@ -22,6 +22,9 @@ func TestValidateCatalog_Accepted(t *testing.T) {
 		"_common/c42/a-b", // every allowed character class in one name
 		"123-tenant",      // digit-led segment OK
 		"v3.0.0-alpha.1",
+		"snap/users", // the word alone is fine; only ".snap" is reserved
+		"users/snapshot",
+		"a.sna/p",
 		strings.Repeat("a", MaxCatalogLen), // exactly at the length cap
 	}
 	for _, c := range cases {
@@ -64,6 +67,13 @@ func TestValidateCatalog_Rejected(t *testing.T) {
 		{"asterisk", "tenant*users"},
 		{"question_mark", "tenant?users"},
 		{"control_char", "tenant\x00users"},
+		// ".snap" is the extension of snapshot files, which live in the
+		// catalog's own folder: no name may contain it, in any letter case.
+		{"snapshot_file_name", "users/1700000000_5.snap"},
+		{"snapshot_file_name_of_a_generation", "users/1700000000_5-g2.snap"},
+		{"snap_extension_upper_case", "users/X.SNAP"},
+		{"snap_extension_mixed_case", "a.Snap/b"},
+		{"snap_extension_inside_a_segment", "db.snapshots/users"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
