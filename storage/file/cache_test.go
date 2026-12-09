@@ -190,3 +190,90 @@ func TestCache_RefusesPathsOutsideTheRoot(t *testing.T) {
 		t.Fatalf("a file was written outside the root: %v", err)
 	}
 }
+
+// TestCache_WriteCleansEvenWhenItFails: the cleaning comes before the write,
+// so a directory that cannot take the new entry — a full disk — still loses
+// its expired files, which is what makes room again.
+func TestCache_WriteCleansEvenWhenItFails(t *testing.T) {
+	root, ctx := t.TempDir(), context.Background()
+	c := NewCache(root, time.Hour)
+	if err := c.Set(ctx, "ns", "users/1_1.snap", []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "ns", "users")
+	age(t, filepath.Join(dir, "1_1.snap"), 2*time.Hour)
+	// A directory sits where the new entry's file should go: the write fails.
+	if err := os.Mkdir(filepath.Join(dir, "2_1.snap"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := c.Set(ctx, "ns", "users/2_1.snap", []byte("x")); err == nil {
+		t.Fatal("the write was expected to fail")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "1_1.snap")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the expired entry survived a failed write: %v", err)
+	}
+}
+
+// TestCache_Sweep: a sweep reaches every directory, the ones nothing is
+// written to any more included. It deletes the expired files, keeps the
+// rest, and reports what it removed and how many bytes remain.
+func TestCache_Sweep(t *testing.T) {
+	root, ctx := t.TempDir(), context.Background()
+	c := NewCache(root, time.Hour)
+	for key, body := range map[string]string{
+		"idle/1_1.snap":         "gone-1",
+		"idle/nested/1_1.snap":  "gone-2",
+		"busy/1_1.snap":         "gone-3",
+		"busy/2_1.snap":         "kept-12345",
+		"other/deep/a/1_1.snap": "kept-1",
+	} {
+		if err := c.Set(ctx, "oss/snaps", key, []byte(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	base := filepath.Join(root, "oss", "snaps")
+	for _, old := range []string{"idle/1_1.snap", "idle/nested/1_1.snap", "busy/1_1.snap"} {
+		age(t, filepath.Join(base, filepath.FromSlash(old)), 2*time.Hour)
+	}
+
+	removed, remaining, err := c.Sweep(ctx)
+	if err != nil || removed != 3 || remaining != int64(len("kept-12345")+len("kept-1")) {
+		t.Fatalf("Sweep = %d removed, %d bytes remaining, %v; want 3 removed and 16 bytes", removed, remaining, err)
+	}
+	for key, want := range map[string]bool{
+		"idle/1_1.snap": false, "idle/nested/1_1.snap": false, "busy/1_1.snap": false,
+		"busy/2_1.snap": true, "other/deep/a/1_1.snap": true,
+	} {
+		_, err := os.Stat(filepath.Join(base, filepath.FromSlash(key)))
+		if (err == nil) != want {
+			t.Errorf("%s exists = %v, want %v", key, err == nil, want)
+		}
+	}
+}
+
+// TestCache_SweepEdges: without a ttl a sweep only measures; a cache that
+// was never written to is empty, not an error; a cancelled context stops it.
+func TestCache_SweepEdges(t *testing.T) {
+	root, ctx := t.TempDir(), context.Background()
+
+	forever := NewCache(root, 0)
+	if err := forever.Set(ctx, "ns", "users/1_1.snap", []byte("12345")); err != nil {
+		t.Fatal(err)
+	}
+	age(t, filepath.Join(root, "ns", "users", "1_1.snap"), 1000*time.Hour)
+	if removed, remaining, err := forever.Sweep(ctx); err != nil || removed != 0 || remaining != 5 {
+		t.Fatalf("Sweep without a ttl = %d removed, %d bytes, %v; want 0 removed, 5 bytes", removed, remaining, err)
+	}
+
+	never := NewCache(filepath.Join(root, "never-created"), time.Hour)
+	if removed, remaining, err := never.Sweep(ctx); err != nil || removed != 0 || remaining != 0 {
+		t.Fatalf("Sweep of a missing root = %d, %d, %v; want an empty result", removed, remaining, err)
+	}
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, _, err := NewCache(root, time.Hour).Sweep(cancelled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Sweep with a cancelled context = %v, want context.Canceled", err)
+	}
+}

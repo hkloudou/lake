@@ -377,11 +377,22 @@ resolve := cached.Resolver(backends, func(kind storage.Kind, provider, bucket st
 
 It goes wherever a `cached.NewRedisCache` would; which of the two a deployment
 uses is the program's choice. An entry older than the given time is not
-served, and it is deleted the next time an entry is written into its
-directory — so the old snapshots of a catalog go when a new one arrives.
-There is no background sweep: the directory of a catalog nobody writes to
-keeps its last file. A short time is fine, since a miss costs one read of the
-bucket; `0` keeps entries until something else removes them.
+served. A short time is fine, since a miss costs one read of the bucket; `0`
+keeps entries until something else removes them. Expired files are deleted
+at two moments:
+
+- when an entry is written, the expired files of its own directory go — so
+  the old snapshots of a catalog leave when a new one arrives;
+- `dirCache.Sweep(ctx)` clears the whole tree. Nothing in Lake runs in the
+  background, so the program calls it when it suits, for example nightly. It
+  is the only thing that reaches a catalog nobody writes to any more. It
+  returns the number of files removed and the bytes that remain; one walk
+  over 100,000 files took about a second on a local SSD.
+
+Any file of the cache may vanish at any moment without harm: a missing,
+unreadable or expired entry is a miss, answered from the bucket, and a failed
+write is ignored. A full disk or a sweep beside live readers therefore costs
+reads of the bucket, never an error.
 
 **As a storage backend**, at `root/bucket/path`. A filesystem cannot presign
 an upload, so it holds what Lake itself writes, the snapshots, and never the
@@ -1117,10 +1128,12 @@ changes one of them is a design change, not a bug fix.
   directory tree (`storage/file`) that can hold snapshots only, since a
   filesystem cannot presign an upload. Any other store is a `storage.Storage`
   (and `storage.Presigner`) you implement.
-- **The directory cache cleans up only where it writes.** `file.NewCache`
-  deletes expired files in the directory a new entry lands in. It never
-  sweeps the tree, so a catalog that is no longer written keeps its last
-  cached snapshot on disk.
+- **The directory cache has no size limit and no timer.** `file.NewCache`
+  deletes expired files in the directory a new entry lands in, and its
+  `Sweep` clears the whole tree, but only when the program calls it. Until
+  then a catalog that is no longer written keeps its last cached snapshot on
+  disk. Disk use is bounded by the expiry time and by how often you sweep,
+  not by a byte count.
 - **Object paths carry no hash shard.** All objects of a catalog share its
   name as their key prefix. Object stores partition by key prefix, and OSS's
   own guidance for sustained very high request rates is a randomised prefix;
