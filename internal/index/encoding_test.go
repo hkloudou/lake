@@ -84,3 +84,11 @@ func TestSnapValue(t *testing.T) {
 		}
 	}
 }
+
+// TestMergeTypeNumbersAreFixed: the numbers are stored in every delta's index
+// entry, so changing one would re-interpret every write already recorded.
+func TestMergeTypeNumbersAreFixed(t *testing.T) {
+	if MergeTypeUnknown != 0 || MergeTypeReplace != 1 || MergeTypeRFC7396 != 2 {
+		t.Fatalf("merge types = %d, %d, %d; want 0, 1, 2", MergeTypeUnknown, MergeTypeReplace, MergeTypeRFC7396)
+	}
+}

@@ -7,11 +7,14 @@ import (
 	"github.com/hkloudou/lake/v3/internal/utils"
 )
 
-// MergeType selects how a write merges into the existing document.
+// MergeType selects how a write merges into the existing document. The
+// numbers are stored — in every delta's index entry and in the handle a
+// client carries — so they are fixed: a new type takes the next number, and
+// none is ever renumbered or reused.
 type MergeType int
 
 const (
-	MergeTypeUnknown MergeType = 0
+	MergeTypeUnknown MergeType = 0 // placeholder: the zero value of a request that set no type; never stored
 	MergeTypeReplace MergeType = 1 // simple field set
 	MergeTypeRFC7396 MergeType = 2 // JSON Merge Patch
 )

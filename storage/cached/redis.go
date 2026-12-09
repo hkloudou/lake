@@ -2,7 +2,6 @@ package cached
 
 import (
 	"context"
-	"log"
 	"time"
 
 	"github.com/hkloudou/lake/v3/internal/xsync"
@@ -37,7 +36,7 @@ func (c *RedisCache) Take(ctx context.Context, namespace, key string, loader fun
 	data, err := c.flight.Do(ctx, cacheKey, func() ([]byte, error) {
 		data, err := loader()
 		if err == nil {
-			c.write(ctx, cacheKey, data)
+			_ = c.client.Set(ctx, cacheKey, data, c.ttl).Err() // best-effort
 		}
 		return data, err
 	})
@@ -49,13 +48,5 @@ func (c *RedisCache) Take(ctx context.Context, namespace, key string, loader fun
 
 // Set writes data through to the cache (write-through warming).
 func (c *RedisCache) Set(ctx context.Context, namespace, key string, data []byte) error {
-	c.write(ctx, c.cacheKey(namespace, key), data)
-	return nil
-}
-
-// write stores best-effort: a cache-write failure is logged, never surfaced.
-func (c *RedisCache) write(ctx context.Context, cacheKey string, data []byte) {
-	if err := c.client.Set(ctx, cacheKey, data, c.ttl).Err(); err != nil {
-		log.Printf("[lake cache] set %s: %v", cacheKey, err)
-	}
+	return c.client.Set(ctx, c.cacheKey(namespace, key), data, c.ttl).Err()
 }

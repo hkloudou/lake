@@ -121,10 +121,10 @@ func TestWrap_ReadThroughCachesMiss(t *testing.T) {
 // TestWrap_PresignPassthrough: the wrapper is a storage.Presigner iff the
 // wrapped backend is. NewWriteHandle relies on this type assertion.
 func TestWrap_PresignPassthrough(t *testing.T) {
-	if _, ok := Wrap("p|b", presignStore{newCountingStore()}, NewNoOpCache()).(storage.Presigner); !ok {
+	if _, ok := Wrap("p|b", presignStore{newCountingStore()}, newMapCache()).(storage.Presigner); !ok {
 		t.Fatal("wrapped presign-capable backend must expose storage.Presigner")
 	}
-	if _, ok := Wrap("p|b", newCountingStore(), NewNoOpCache()).(storage.Presigner); ok {
+	if _, ok := Wrap("p|b", newCountingStore(), newMapCache()).(storage.Presigner); ok {
 		t.Fatal("wrapped non-presign backend must NOT expose storage.Presigner")
 	}
 }

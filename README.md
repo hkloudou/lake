@@ -327,6 +327,7 @@ your resolver:
 | Package | Constructor | Presign |
 |---------|-------------|---------|
 | `storage/oss` | `oss.New(oss.Config{...}) → (*Client).Bucket(name)` | ✅ |
+| `storage/file` | `file.New(root) → (*Store).Bucket(name)` | ❌ (snapshots) |
 | `storage/mem` | `mem.New() → (*Store).Bucket(name)` | ❌ (tests) |
 
 ```go
@@ -356,6 +357,33 @@ selects it on its own, when the `FC_REGION` environment variable names the
 endpoint's region. The presigned upload URLs then carry the internal host as
 well: if uploads come from outside that region's network, spell the public
 host out (`oss-cn-hangzhou.aliyuncs.com`), which is used exactly as written.
+
+`storage/file` keeps objects in a directory tree — a local disk, a NAS mount,
+JuiceFS — at `root/bucket/path`. A filesystem cannot presign an upload, so it
+is a place for what Lake itself writes, the snapshots, and not a write target:
+deltas stay in the object store.
+
+```go
+files := lakefile.New("/mnt/lake") // lakefile "github.com/hkloudou/lake/v3/storage/file"
+resolve := func(_ storage.Kind, provider, bucket string) (storage.Storage, error) {
+    switch provider {
+    case "oss":
+        return oss.Bucket(bucket), nil // deltas: uploaded by clients through presigned URLs
+    case "file":
+        return files.Bucket(bucket), nil // snapshots: /mnt/lake/<bucket>/<catalog>/<stop>.snap
+    }
+    return nil, fmt.Errorf("unknown provider %q", provider)
+}
+client := lake.New(rdb, resolve, lake.WithSnapTarget("file", "snaps"))
+```
+
+Every process that reads a catalog must see the same tree. The root may be
+mounted at a different place on each machine: a recorded URI
+(`file://snaps/<catalog>/<stop>.snap`) names the bucket and the path only.
+The filesystem must be case-sensitive, as catalog names are. A snapshot is
+written to a temporary file, flushed, and renamed into place, so a reader
+never sees part of one. When the tree is local or caches locally, the
+snapshot cache described under **Configuration** has nothing left to add.
 
 `storage/cached` is a decorator, not a backend: `cached.Wrap(namespace, backend, cache)`
 adds read-through (Get) and write-through (Put) caching to any `Storage`, and
@@ -513,9 +541,13 @@ handle's URI (the handle is untrusted input).
 **MergeType constants**:
 
 ```go
+lake.MergeTypeUnknown  // = 0: placeholder for "not set"; a write with it is rejected
 lake.MergeTypeReplace  // = 1: simple field replacement
 lake.MergeTypeRFC7396  // = 2: RFC 7396 JSON Merge Patch (null removes)
 ```
+
+The numbers are stored with every write, so they never change; a new type
+takes the next number.
 
 ### Read
 
@@ -1046,8 +1078,10 @@ changes one of them is a design change, not a bug fix.
   The measured rate is about 13,000 commits per second on one connection to a
   local Redis (`BenchmarkNotify`). The 999,999-per-second seqid space bounds
   the numbering, not the throughput.
-- **One storage backend ships**: Aliyun OSS, plus memory for tests. Any other
-  store is a `storage.Storage` (and `storage.Presigner`) you implement.
+- **Two storage backends ship**, plus memory for tests: Aliyun OSS, and a
+  directory tree (`storage/file`) that can hold snapshots only, since a
+  filesystem cannot presign an upload. Any other store is a `storage.Storage`
+  (and `storage.Presigner`) you implement.
 - **Object paths carry no hash shard.** All objects of a catalog share its
   name as their key prefix. Object stores partition by key prefix, and OSS's
   own guidance for sustained very high request rates is a randomised prefix;

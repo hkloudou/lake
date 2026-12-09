@@ -1,0 +1,93 @@
+// Package file is a storage backend on a directory tree: a local disk, a NAS
+// mount, JuiceFS. One Store vends many buckets, each a directory under the
+// root.
+//
+// A filesystem cannot presign an upload, so this backend holds what Lake
+// itself writes — snapshots — and not client-uploaded deltas. Every process
+// that reads a catalog must see the same tree; the root may be mounted at a
+// different place on each machine, because a recorded URI names only the
+// bucket and the path below it.
+//
+// Catalog names are case-sensitive, so the filesystem must be too.
+package file
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/hkloudou/lake/v3/storage"
+)
+
+// Store is a directory tree of buckets.
+type Store struct{ root string }
+
+// New returns a Store rooted at the directory root. Nothing is created until
+// the first Put.
+func New(root string) *Store { return &Store{root: root} }
+
+// Bucket returns a bucket-scoped Storage whose objects live under
+// root/name; use it inside a storage.Resolver.
+func (s *Store) Bucket(name string) storage.Storage { return bucket{s.root, name} }
+
+type bucket struct{ root, name string }
+
+// file maps an object path to its file. Both parts must stay inside the root:
+// a name that is absolute or climbs out with ".." is refused.
+func (b bucket) file(path string) (string, error) {
+	if !filepath.IsLocal(b.name) || !filepath.IsLocal(filepath.FromSlash(path)) {
+		return "", fmt.Errorf("file: %q/%q is not a path inside the store", b.name, path)
+	}
+	return filepath.Join(b.root, b.name, filepath.FromSlash(path)), nil
+}
+
+func (b bucket) Get(_ context.Context, path string) ([]byte, error) {
+	name, err := b.file(path)
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(name)
+	if err != nil {
+		return nil, fmt.Errorf("file: get: %w", err)
+	}
+	return data, nil
+}
+
+// Put writes the object so that a reader sees the old file or the whole new
+// one, never part of it: the bytes go to a temporary file in the same
+// directory, are flushed to disk, and are then renamed into place.
+func (b bucket) Put(_ context.Context, path string, data []byte) (err error) {
+	name, err := b.file(path)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(name)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("file: put: %w", err)
+	}
+	tmp, err := os.CreateTemp(dir, ".put-*")
+	if err != nil {
+		return fmt.Errorf("file: put: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmp.Name())
+			err = fmt.Errorf("file: put: %w", err)
+		}
+	}()
+	if _, err = tmp.Write(data); err != nil {
+		return err
+	}
+	if err = tmp.Chmod(0o644); err != nil { // CreateTemp makes it owner-only
+		return err
+	}
+	if err = tmp.Sync(); err != nil {
+		return err
+	}
+	if err = tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), name)
+}
