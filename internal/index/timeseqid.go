@@ -2,6 +2,7 @@ package index
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -26,6 +27,15 @@ func (t TimeSeqID) Score() float64 {
 	return float64(t.Timestamp) + float64(t.SeqID)/1000000.0
 }
 
+// TimeSeqIDOfScore is the inverse of Score: the pair a score stands for.
+// Within MaxTimestamp two neighbouring seqids are more than one float64 step
+// apart, so the nearest seqid to the score's fraction is the one it was
+// made from.
+func TimeSeqIDOfScore(score float64) TimeSeqID {
+	ts := int64(score)
+	return TimeSeqID{Timestamp: ts, SeqID: int64(math.Round((score - float64(ts)) * 1000000))}
+}
+
 // String renders as "{timestamp}_{seqid}", the on-disk filename form.
 func (t TimeSeqID) String() string {
 	return fmt.Sprintf("%d_%d", t.Timestamp, t.SeqID)
@@ -37,7 +47,7 @@ func (t TimeSeqID) String() string {
 // would collapse to the SAME double — deltas could share a score with each
 // other (merge order degrades to member-lexicographic) or with the snap stop
 // (listScript's exclusive-min range would then hide them from every read).
-// The bound must stay mirrored in snapScoreLua (encoding.go) and the
+// The bound must stay mirrored in tsSeqLua (encoding.go) and the
 // notify allocator (notifyScript in script.go).
 const MaxTimestamp = 1<<33 - 1 // 8589934591
 

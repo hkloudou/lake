@@ -66,8 +66,7 @@ func (h *history) snap(catalog string, ago time.Duration, seq int64, doc string,
 	}
 	uri := objkey.BuildURI("mem", "snaps", path)
 	if record {
-		member, _ := json.Marshal([2]string{stop.String(), uri})
-		if err := h.c.rdb.ZAdd(ctx, h.c.idx.Prefix()+":s:"+catalog, redis.Z{Score: stop.Score(), Member: string(member)}).Err(); err != nil {
+		if err := h.c.rdb.ZAdd(ctx, h.c.idx.Prefix()+":s:"+catalog, redis.Z{Score: stop.Score(), Member: uri}).Err(); err != nil {
 			h.t.Fatal(err)
 		}
 	}
@@ -83,15 +82,9 @@ func exists(store *mem.Store, uri string) bool {
 // snapshots returns the URIs of the catalog's snapshot records, oldest first.
 func snapshots(t *testing.T, c *Client, catalog string) []string {
 	t.Helper()
-	members, err := c.rdb.ZRange(context.Background(), c.idx.Prefix()+":s:"+catalog, 0, -1).Result()
+	uris, err := c.rdb.ZRange(context.Background(), c.idx.Prefix()+":s:"+catalog, 0, -1).Result()
 	if err != nil {
 		t.Fatal(err)
-	}
-	var uris []string
-	for _, m := range members {
-		var arr [2]string
-		_ = json.Unmarshal([]byte(m), &arr)
-		uris = append(uris, arr[1])
 	}
 	return uris
 }
@@ -578,8 +571,7 @@ func TestCollect_ManyEntriesAndFailuresInBetween(t *testing.T) {
 		stop := TimeSeqID{Timestamp: start + int64(i), SeqID: 1}
 		path := objkey.SnapPath("users", stop.String())
 		_ = store.Bucket("snaps").Put(ctx, path, []byte(`{"a":1}`))
-		member, _ := json.Marshal([2]string{stop.String(), objkey.BuildURI("mem", "snaps", path)})
-		pipe.ZAdd(ctx, prefix+":s:users", redis.Z{Score: stop.Score(), Member: string(member)})
+		pipe.ZAdd(ctx, prefix+":s:users", redis.Z{Score: stop.Score(), Member: objkey.BuildURI("mem", "snaps", path)})
 		if i == 5 {
 			denied[path] = true
 		}

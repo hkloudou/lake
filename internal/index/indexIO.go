@@ -8,7 +8,7 @@ import "github.com/redis/go-redis/v9"
 // own).
 //
 //	lake3:d:{catalog}   ZSet    delta log; score = ts + seq/1e6, member = [mergeType, path, tsSeq, uri]
-//	lake3:s:{catalog}   ZSet    snapshots; score = that of the stop, member = [tsSeq, uri]; the highest is live
+//	lake3:s:{catalog}   ZSet    snapshots; score = that of the stop, member = the snapshot's uri; the highest is live
 //	lake3:seq:{catalog} String  last issued "ts_seq" (7-day TTL)
 //	lake3:n:{uri}       String  member committed for this write (dedup, 1-hour TTL)
 //	lake3:m:{indicator} Hash    sample memo (owned by the lake package)

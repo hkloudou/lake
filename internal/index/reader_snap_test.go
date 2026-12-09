@@ -65,11 +65,7 @@ func liveSnap(ctx context.Context, x *Index, catalog string) (*SnapInfo, error) 
 // reading records.
 func record(t *testing.T, x *Index, catalog string, stop TimeSeqID, uri string) {
 	t.Helper()
-	val, err := EncodeSnapValue(stop, uri)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := x.rdb.ZAdd(context.Background(), x.snapKey(catalog), redis.Z{Score: stop.Score(), Member: val}).Err(); err != nil {
+	if err := x.rdb.ZAdd(context.Background(), x.snapKey(catalog), redis.Z{Score: stop.Score(), Member: uri}).Err(); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -89,8 +85,9 @@ func snapURI(catalog string, stop TimeSeqID) string {
 }
 
 // TestSnapRoundTrip: AddSnap records a snapshot as a member of the catalog's
-// own zset, "<prefix>:s:<catalog>", holding the JSON array [stopTsSeq, uri]
-// and scored by the stop; a List reads it back as the live snapshot.
+// own zset, "<prefix>:s:<catalog>": the member is the URI and nothing else,
+// the score is the stop. A List reads it back as the live snapshot, with the
+// stop taken from the score.
 func TestSnapRoundTrip(t *testing.T) {
 	rdb, prefix := indexTestRedis(t)
 	x := New(rdb, prefix)
@@ -102,10 +99,9 @@ func TestSnapRoundTrip(t *testing.T) {
 		t.Fatalf("AddSnap: %v", err)
 	}
 
-	want, _ := EncodeSnapValue(stop, uri)
 	recs, err := rdb.ZRangeWithScores(ctx, prefix+":s:acme/users", 0, -1).Result()
-	if err != nil || len(recs) != 1 || recs[0].Member != want || recs[0].Score != stop.Score() {
-		t.Fatalf("records = %+v, %v; want the one member %q at score %v", recs, err, want, stop.Score())
+	if err != nil || len(recs) != 1 || recs[0].Member != uri || recs[0].Score != stop.Score() {
+		t.Fatalf("records = %+v, %v; want the one member %q at score %v", recs, err, uri, stop.Score())
 	}
 
 	got, err := liveSnap(ctx, x, "acme/users")
@@ -148,19 +144,53 @@ func TestSnapLiveIsTheHighestStop(t *testing.T) {
 		t.Fatalf("records = %v, %v; want the three snapshots, oldest first", members, err)
 	}
 	for i, stop := range []TimeSeqID{older, newer, newest} {
-		if want, _ := EncodeSnapValue(stop, snapURI("users", stop)); members[i] != want {
+		if want := snapURI("users", stop); members[i] != want {
 			t.Errorf("record %d = %s, want %s", i, members[i], want)
 		}
 	}
 
-	// A value the Go reader would reject is never recorded.
-	for _, bad := range []string{"users/1700000300_0.snap", ""} {
-		if err := luaAddSnap.Run(ctx, rdb, []string{x.snapKey("users"), x.deltaKey("users")}, bad).Err(); err == nil {
-			t.Errorf("an undecodable snap value %q was accepted", bad)
+	// A stop that is not a tsSeq is refused.
+	for _, bad := range []string{"1700000300_0", "1700000300", ""} {
+		if err := luaAddSnap.Run(ctx, rdb, []string{x.snapKey("users"), x.deltaKey("users")}, "oss://b/users/x.snap", bad).Err(); err == nil {
+			t.Errorf("a snapshot with the stop %q was accepted", bad)
 		}
 	}
 	if n := rdb.ZCard(ctx, x.snapKey("users")).Val(); n != 3 {
-		t.Fatalf("%d records after the refused values, want 3", n)
+		t.Fatalf("%d records after the refused stops, want 3", n)
+	}
+}
+
+// TestARecordThatIsNotAURIFailsTheRead: a snapshot record is a URI. One that
+// is not — the [tsSeq, uri] array an earlier version stored, say — makes
+// the read of its catalog fail with an error that names it. It is not taken
+// for "no snapshot", which would replay a log that may have been trimmed,
+// and nothing replaces it: a snapshot is saved only after a read succeeded.
+// Removing the record is the repair.
+func TestARecordThatIsNotAURIFailsTheRead(t *testing.T) {
+	rdb, prefix := indexTestRedis(t)
+	x := New(rdb, prefix)
+	ctx := context.Background()
+
+	stop := write(t, x, "users", 1)
+	old := `["` + stop.String() + `","` + snapURI("users", stop) + `"]`
+	if err := rdb.ZAdd(ctx, x.snapKey("users"), redis.Z{Score: stop.Score(), Member: old}).Err(); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if l := x.List(ctx, "users"); l.Err == nil || !strings.Contains(l.Err.Error(), "invalid snap record") {
+			t.Fatalf("List = %+v; want the record reported as invalid", l)
+		}
+	}
+	if _, err := x.DeadSnaps(ctx, "users", 1, 24*time.Hour, 0, 10); err == nil {
+		t.Fatal("a Collect over the invalid record reported no error")
+	}
+	if members := rdb.ZRange(ctx, x.snapKey("users"), 0, -1).Val(); len(members) != 1 || members[0] != old {
+		t.Fatalf("records = %v; the invalid one must be left as it is", members)
+	}
+
+	rdb.ZRem(ctx, x.snapKey("users"), old)
+	if l := x.List(ctx, "users"); l.Err != nil || l.Snap != nil || len(l.Deltas) != 1 {
+		t.Fatalf("List after removing the record = %+v; want the log from its start", l)
 	}
 }
 

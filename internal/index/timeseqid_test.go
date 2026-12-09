@@ -212,3 +212,21 @@ func TestTimeSeqIDParsing(t *testing.T) {
 		}
 	})
 }
+
+// TestTimeSeqIDOfScore: a snapshot record keeps its stop only as a score, so
+// the way back from a score must give the exact pair for every seq — also in
+// the last second the encoding allows, where two neighbouring scores are
+// barely more than one float64 step apart.
+func TestTimeSeqIDOfScore(t *testing.T) {
+	for _, ts := range []int64{1, 1700000000, 1<<32 - 1, 1 << 32, MaxTimestamp - 1, MaxTimestamp} {
+		for seq := int64(1); seq <= 999999; seq++ {
+			id := TimeSeqID{Timestamp: ts, SeqID: seq}
+			if got := TimeSeqIDOfScore(id.Score()); got != id {
+				t.Fatalf("TimeSeqIDOfScore(%v.Score()) = %v", id, got)
+			}
+		}
+	}
+	if got := TimeSeqIDOfScore(0); got != (TimeSeqID{}) {
+		t.Errorf("TimeSeqIDOfScore(0) = %v, want the zero tsSeq", got)
+	}
+}

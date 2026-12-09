@@ -916,9 +916,10 @@ lake3:d:{catalog}    ZSet  # delta — per-catalog change log
 
 lake3:s:{catalog}    ZSet  # snap — every snapshot saved for the catalog
   score  = that of the stop tsSeq       (the same number as the delta it stops at)
-  member = [tsSeq, uri]                 (JSON array)
+  member = uri                          (the snapshot object, nothing else)
   The member with the highest score is the live snapshot, the one reads use.
   The others are superseded and stay until Collect deletes their objects.
+  A member that is not a provider://bucket/path fails the read of its catalog.
 
 lake3:m:{indicator}  Hash  # sample (memo) — per-indicator, field = the sample key as JSON
   value  = {"v": version, "d": data}
@@ -1407,8 +1408,9 @@ v3 is **not** wire-compatible with v2. The headline changes:
   `internal/config` layer are gone; storage is injected via a `Resolver`.
 - **Storage is per-write + self-describing**: `WriteRequest` gains
   `Provider` + `Bucket`; the delta records `provider://bucket/path`. The delta
-  member is now a JSON array `[mergeType, path, tsSeq, uri]` and the snap value
-  `[tsSeq, uri]` — old members/snaps don't decode; flush and repopulate.
+  member is now a JSON array `[mergeType, path, tsSeq, uri]` and a snapshot
+  record is the snapshot's `uri`, scored by its stop — old members/snaps
+  don't decode; flush and repopulate.
 - **RFC 6902 removed**: only `MergeTypeReplace` (1) and `MergeTypeRFC7396` (2)
   remain.
 - **`ClearHistory` removed** — `Collectable` lists what a catalog no longer

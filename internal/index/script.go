@@ -5,8 +5,7 @@ import "github.com/redis/go-redis/v9"
 // The index steps that must see and change several keys at once are Lua
 // scripts, dispatched by go-redis's Script.Run (EVALSHA with EVAL fallback
 // on a cold script cache).
-// The two that read a tsSeq out of a value share snapScoreLua, the Lua mirror
-// of DecodeSnapValue (encoding.go).
+// The two that work with a tsSeq share tsSeqLua (encoding.go).
 
 // notifyScript allocates a TimeSeqID and appends the delta member in one step.
 //
@@ -27,7 +26,7 @@ import "github.com/redis/go-redis/v9"
 // KEYS[1] = delta zset, KEYS[2] = snap zset, KEYS[3] = allocator key,
 // KEYS[4] = dedup key; ARGV[1] = fieldPath, ARGV[2] = mergeType, ARGV[3] = uri,
 // ARGV[4] = dedup TTL seconds. Returns {ts, seq}.
-const notifyScript = snapScoreLua + `
+const notifyScript = tsSeqLua + `
 local zsetKey, snapsKey, allocKey, dedupKey = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
 local fieldPath, mergeType, uri, dedupTTL = ARGV[1], ARGV[2], ARGV[3], ARGV[4]
 
@@ -49,18 +48,10 @@ local last = redis.call("GET", allocKey)
 if last then
   bump(parse_tsseq(last))
 end
-local snap = redis.call("ZREVRANGE", snapsKey, 0, 0)
-if snap[1] then
-  local ok, arr = pcall(cjson.decode, snap[1])
-  if ok and type(arr) == "table" and type(arr[1]) == "string" then
-    bump(parse_tsseq(arr[1]))
-  end
-end
-local top = redis.call("ZREVRANGE", zsetKey, 0, 0)
-if top[1] then
-  local ok, arr = pcall(cjson.decode, top[1])
-  if ok and type(arr) == "table" and type(arr[3]) == "string" then
-    bump(parse_tsseq(arr[3]))
+for _, key in ipairs({snapsKey, zsetKey}) do
+  local top = redis.call("ZREVRANGE", key, 0, 0, "WITHSCORES")
+  if top[2] then
+    bump(tsseq_of_score(top[2]))
   end
 end
 
@@ -87,16 +78,16 @@ return {ts, seq}
 // read's old snapshot with an already trimmed log. The live snapshot is the
 // member of the snap zset with the highest score.
 // KEYS[1] = snap zset, KEYS[2] = delta zset.
-// Returns {snapValue|false, [member, score, ...]}; the snap's score goes from
-// one reply into the next range as the string Redis gave, so no Lua number
-// formatting touches it.
+// Returns {snapURI|false, snapScore|false, [member, score, ...]}; the snap's
+// score goes from one reply into the next range as the string Redis gave, so
+// no Lua number formatting touches it.
 const listScript = `
 local top = redis.call("ZREVRANGE", KEYS[1], 0, 0, "WITHSCORES")
 local min = "-inf"
 if top[1] then
   min = "(" .. top[2]
 end
-return {top[1] or false, redis.call("ZRANGEBYSCORE", KEYS[2], min, "+inf", "WITHSCORES")}
+return {top[1] or false, top[2] or false, redis.call("ZRANGEBYSCORE", KEYS[2], min, "+inf", "WITHSCORES")}
 `
 
 // deadScript reads the live snapshot and one page of what the catalog no
@@ -115,27 +106,28 @@ return {top[1] or false, redis.call("ZRANGEBYSCORE", KEYS[2], min, "+inf", "WITH
 // KEYS[1] = snap zset, KEYS[2] = the zset to page; ARGV[1] = keep,
 // ARGV[2] = window seconds, ARGV[3] = lower score bound ("-inf", or "(score"
 // to resume after a page), ARGV[4] = page size.
-// Returns {liveSnapValue|false, cut, [member, score, ...]}.
+// Returns {liveSnapURI|false, liveSnapScore|false, cut, [member, score, ...]}.
 const deadScript = `
 local keep = tonumber(ARGV[1])
 local newest = redis.call("ZREVRANGE", KEYS[1], 0, keep - 1, "WITHSCORES")
 if not newest[1] then
-  return {false, 0, {}}
+  return {false, false, 0, {}}
 end
-if #newest < 2 * keep then
-  return {newest[1], 0, {}}
+local cut = 0
+if #newest == 2 * keep then
+  cut = math.max(0, math.min(math.floor(tonumber(newest[#newest])),
+    tonumber(redis.call("TIME")[1]) - tonumber(ARGV[2])))
 end
-local cut = math.min(math.floor(tonumber(newest[#newest])),
-  tonumber(redis.call("TIME")[1]) - tonumber(ARGV[2]))
-if cut <= 0 then
-  return {newest[1], 0, {}}
+if cut == 0 then
+  return {newest[1], newest[2], 0, {}}
 end
-return {newest[1], cut, redis.call("ZRANGEBYSCORE", KEYS[2], ARGV[3], "(" .. string.format("%d", cut),
+return {newest[1], newest[2], cut, redis.call("ZRANGEBYSCORE", KEYS[2], ARGV[3], "(" .. string.format("%d", cut),
   "WITHSCORES", "LIMIT", 0, tonumber(ARGV[4]))}
 `
 
-// addSnapScript records a snapshot in the catalog's snap zset, scored by its
-// stop, if the delta it stops at is still in the catalog's log.
+// addSnapScript records a snapshot in the catalog's snap zset — its URI as
+// the member, its stop as the score — if the delta it stops at is still in
+// the catalog's log.
 //
 // A snapshot is saved some time after the read that computed it. If the
 // catalog was deleted meanwhile, or the write the snapshot stops at was
@@ -148,13 +140,14 @@ return {newest[1], cut, redis.call("ZRANGEBYSCORE", KEYS[2], ARGV[3], "(" .. str
 // late with an older stop is recorded and never read. The score is computed
 // here, by the expression notifyScript scores a delta with, so a snapshot
 // and the delta it stops at score bit-identically.
-// KEYS[1] = snap zset, KEYS[2] = delta zset; ARGV[1] = value.
-// Returns 1 if recorded.
-const addSnapScript = snapScoreLua + `
-local score = snap_score(ARGV[1])
-if not score then
-  return redis.error_reply("undecodable snap value")
+// KEYS[1] = snap zset, KEYS[2] = delta zset; ARGV[1] = uri, ARGV[2] = the
+// stop as "ts_seq". Returns 1 if recorded.
+const addSnapScript = tsSeqLua + `
+local ts, seq = parse_tsseq(ARGV[2])
+if not ts then
+  return redis.error_reply("invalid snapshot stop " .. ARGV[2])
 end
+local score = ts + seq / 1000000.0
 if redis.call("ZCOUNT", KEYS[2], score, score) == 0 then
   return 0
 end

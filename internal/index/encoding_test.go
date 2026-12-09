@@ -62,25 +62,21 @@ func TestDecodeMember(t *testing.T) {
 	}
 }
 
-func TestSnapValue(t *testing.T) {
-	stop := TimeSeqID{1700000100, 500}
-	uri := "oss://my-bucket/users/1700000100_500.snap"
-
-	val, err := EncodeSnapValue(stop, uri)
-	if err != nil {
-		t.Fatalf("EncodeSnapValue: %v", err)
+// A snapshot record is a URI, and its stop is the score.
+func TestDecodeSnap(t *testing.T) {
+	stop := TimeSeqID{Timestamp: 1700000100, SeqID: 500}
+	uri := "oss://my-bucket/acme/users/1700000100_500.snap"
+	got, err := decodeSnap(uri, stop.Score())
+	if err != nil || got.StopTsSeq != stop || got.URI != uri {
+		t.Fatalf("decodeSnap = %+v, %v; want stop %v and the uri as it is", got, err, stop)
 	}
-	gotStop, gotURI, err := DecodeSnapValue(val)
-	if err != nil {
-		t.Fatalf("DecodeSnapValue(%q): %v", val, err)
-	}
-	if gotStop != stop || gotURI != uri {
-		t.Errorf("round-trip: got (%v, %q), want (%v, %q)", gotStop, gotURI, stop, uri)
-	}
-
-	for _, c := range []string{"", "notjson", `["bad"]`, `["1700000100_","u"]`, `["1700000100_500",""]`} {
-		if _, _, err := DecodeSnapValue(c); err == nil {
-			t.Errorf("DecodeSnapValue(%q) expected error, got nil", c)
+	for _, bad := range []string{
+		"", "not-a-uri", "oss://", "oss://bucket", "oss://bucket/", "://bucket/x.snap",
+		`["1700000100_500","oss://my-bucket/acme/users/1700000100_500.snap"]`, // what an earlier version stored
+		"o ss://bucket/x.snap", "oss://bu cket/x.snap",
+	} {
+		if got, err := decodeSnap(bad, stop.Score()); err == nil {
+			t.Errorf("decodeSnap(%q) = %+v, want an error", bad, got)
 		}
 	}
 }

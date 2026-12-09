@@ -73,7 +73,26 @@ func (x *Index) BatchList(ctx context.Context, catalogs []string) map[string]Lis
 	return out
 }
 
-// parseListing decodes a listScript reply. An undecodable snap value is an
+// replySnap decodes the live snapshot of a script reply: its member and its
+// score, both nil (Lua false) when the catalog has none.
+func replySnap(member, score any) (*SnapInfo, error) {
+	uri, ok := member.(string)
+	if !ok {
+		return nil, nil
+	}
+	scoreStr, _ := score.(string)
+	at, err := strconv.ParseFloat(scoreStr, 64)
+	if err != nil {
+		return nil, fmt.Errorf("invalid snap score %q", scoreStr)
+	}
+	snap, err := decodeSnap(uri, at)
+	if err != nil {
+		return nil, err
+	}
+	return &snap, nil
+}
+
+// parseListing decodes a listScript reply. An undecodable snap record is an
 // error, not a silent nil: the read path must not replay the whole log as if
 // no snapshot existed (the log may have been trimmed up to that snapshot).
 func parseListing(cmd *redis.Cmd) Listing {
@@ -81,18 +100,14 @@ func parseListing(cmd *redis.Cmd) Listing {
 	if err != nil {
 		return Listing{Err: fmt.Errorf("list: %w", err)}
 	}
-	if len(arr) != 2 {
+	if len(arr) != 3 {
 		return Listing{Err: fmt.Errorf("list: unexpected reply %v", arr)}
 	}
 	var l Listing
-	if raw, ok := arr[0].(string); ok { // Lua false → nil → no snap
-		stop, uri, err := DecodeSnapValue(raw)
-		if err != nil {
-			return Listing{Err: fmt.Errorf("decode snap: %w", err)}
-		}
-		l.Snap = &SnapInfo{StopTsSeq: stop, URI: uri}
+	if l.Snap, err = replySnap(arr[0], arr[1]); err != nil {
+		return Listing{Err: fmt.Errorf("list: %w", err)}
 	}
-	if err := eachScored(arr[1], func(member string, score float64) error {
+	if err := eachScored(arr[2], func(member string, score float64) error {
 		d, err := DecodeDeltaMember(member, score)
 		if err != nil {
 			return fmt.Errorf("decode delta: %w", err)
@@ -140,8 +155,9 @@ func (x *Index) DeadDeltas(ctx context.Context, catalog string, keep int, window
 
 // DeadSnaps is DeadDeltas for the catalog's snapshot records.
 func (x *Index) DeadSnaps(ctx context.Context, catalog string, keep int, window time.Duration, after float64, limit int) (Dead, error) {
-	return x.dead(ctx, catalog, x.snapKey(catalog), keep, window, after, limit, func(member string, _ float64) (TimeSeqID, string, error) {
-		return DecodeSnapValue(member)
+	return x.dead(ctx, catalog, x.snapKey(catalog), keep, window, after, limit, func(member string, score float64) (TimeSeqID, string, error) {
+		snap, err := decodeSnap(member, score)
+		return snap.StopTsSeq, snap.URI, err
 	})
 }
 
@@ -155,20 +171,18 @@ func (x *Index) dead(ctx context.Context, catalog, pageKey string, keep int, win
 	if err != nil {
 		return Dead{}, fmt.Errorf("dead: %w", err)
 	}
-	if len(arr) != 3 {
+	if len(arr) != 4 {
 		return Dead{}, fmt.Errorf("dead: unexpected reply %v", arr)
 	}
-	raw, ok := arr[0].(string)
-	if !ok { // Lua false → nil → no snap
-		return Dead{}, nil
-	}
-	stop, uri, err := DecodeSnapValue(raw)
-	if err != nil {
+	var d Dead
+	if d.Snap, err = replySnap(arr[0], arr[1]); err != nil {
 		return Dead{}, fmt.Errorf("dead: %w", err)
 	}
-	d := Dead{Snap: &SnapInfo{StopTsSeq: stop, URI: uri}}
-	d.Cut, _ = arr[1].(int64)
-	err = eachScored(arr[2], func(member string, score float64) error {
+	if d.Snap == nil {
+		return Dead{}, nil
+	}
+	d.Cut, _ = arr[2].(int64)
+	err = eachScored(arr[3], func(member string, score float64) error {
 		tsSeq, uri, err := decode(member, score)
 		d.Entries = append(d.Entries, DeadEntry{Member: member, Score: score, TsSeq: tsSeq, URI: uri})
 		return err
@@ -244,9 +258,9 @@ func (x *Index) IterateSnaps(ctx context.Context, fn func(catalog string, snap S
 			return err
 		}
 		pipe := x.rdb.Pipeline()
-		tops := make([]*redis.StringSliceCmd, len(keys))
+		tops := make([]*redis.ZSliceCmd, len(keys))
 		for i, key := range keys {
-			tops[i] = pipe.ZRevRange(ctx, key, 0, 0)
+			tops[i] = pipe.ZRevRangeWithScores(ctx, key, 0, 0)
 		}
 		if _, err := pipe.Exec(ctx); err != nil {
 			return err
@@ -256,11 +270,12 @@ func (x *Index) IterateSnaps(ctx context.Context, fn func(catalog string, snap S
 			if len(top) == 0 {
 				continue // deleted since the scan saw it
 			}
-			stop, uri, err := DecodeSnapValue(top[0])
+			uri, _ := top[0].Member.(string)
+			snap, err := decodeSnap(uri, top[0].Score)
 			if err != nil {
 				continue
 			}
-			if !fn(strings.TrimPrefix(key, prefix), SnapInfo{StopTsSeq: stop, URI: uri}) {
+			if !fn(strings.TrimPrefix(key, prefix), snap) {
 				return nil
 			}
 		}

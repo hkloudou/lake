@@ -33,17 +33,13 @@ func (x *Index) Notify(ctx context.Context, catalog, fieldPath string, mergeType
 	return TimeSeqID{Timestamp: ts, SeqID: seq}, nil
 }
 
-// AddSnap records a snapshot of the catalog as [tsSeq, uri], scored by its
-// stop — only while the delta it stops at is still in the catalog's log (see
+// AddSnap records a snapshot of the catalog: its uri, scored by its stop —
+// only while the delta it stops at is still in the catalog's log (see
 // addSnapScript). The record with the highest score is the live snapshot, so
 // one with an older stop is recorded and never read. A refusal is a silent
 // no-op, and the snapshot object just written is then named nowhere.
 func (x *Index) AddSnap(ctx context.Context, catalog string, stop TimeSeqID, uri string) error {
-	val, err := EncodeSnapValue(stop, uri)
-	if err != nil {
-		return err
-	}
-	return luaAddSnap.Run(ctx, x.rdb, []string{x.snapKey(catalog), x.deltaKey(catalog)}, val).Err()
+	return luaAddSnap.Run(ctx, x.rdb, []string{x.snapKey(catalog), x.deltaKey(catalog)}, uri, stop.String()).Err()
 }
 
 // RemoveDelta deletes the delta entry with the given tsSeq: the one entry at

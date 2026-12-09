@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/hkloudou/lake/v3/internal/objkey"
 	"github.com/hkloudou/lake/v3/internal/utils"
 )
 
@@ -54,35 +55,30 @@ func DecodeDeltaMember(member string, score float64) (*DeltaInfo, error) {
 	return &DeltaInfo{Member: member, Score: score, Path: path, TsSeq: tsSeq, MergeType: MergeType(mt), URI: uri}, nil
 }
 
-// Snap value layout: the JSON array [tsSeq, uri], a member of the catalog's
-// snap zset "lake3:s:{catalog}".
-func EncodeSnapValue(stop TimeSeqID, uri string) (string, error) {
-	b, err := json.Marshal([2]string{stop.String(), uri})
-	return string(b), err
-}
-
-func DecodeSnapValue(value string) (TimeSeqID, string, error) {
-	var arr [2]string
-	if err := json.Unmarshal([]byte(value), &arr); err != nil {
-		return TimeSeqID{}, "", fmt.Errorf("invalid snap value %q: %w", value, err)
+// decodeSnap reads one snapshot record: a member of the catalog's snap zset
+// "lake3:s:{catalog}". The member is the URI of the snapshot object and
+// nothing else; the stop is the score. A member that is not a
+// provider://bucket/path is an error, and so the read of a catalog whose
+// live record is one fails: it is never taken for "no snapshot".
+func decodeSnap(member string, score float64) (SnapInfo, error) {
+	provider, bucket, _, err := objkey.ParseURI(member)
+	if err == nil {
+		err = utils.ValidateStorageProvider(provider)
 	}
-	stop, err := ParseTimeSeqID(arr[0])
+	if err == nil {
+		err = utils.ValidateStorageBucket(bucket)
+	}
 	if err != nil {
-		return TimeSeqID{}, "", fmt.Errorf("invalid snap value %q: %w", value, err)
+		return SnapInfo{}, fmt.Errorf("invalid snap record %q: %w", member, err)
 	}
-	if arr[1] == "" {
-		return TimeSeqID{}, "", fmt.Errorf("invalid snap value %q (empty uri)", value)
-	}
-	return stop, arr[1], nil
+	return SnapInfo{StopTsSeq: TimeSeqIDOfScore(score), URI: member}, nil
 }
 
-// snapScoreLua is the Lua mirror of DecodeSnapValue + ParseTimeSeqID, shared
-// by every index script. It must accept exactly what the Go decoders accept:
-// a 2-string [tsSeq, uri] with non-empty uri, ts without leading zero within
-// MaxTimestamp, seq 1..999999. Accepting more would let a script trust a
-// value the Go reader rejects (wedging the catalog); accepting less would
-// discard a valid snap. parse_tsseq is the tsSeq half, also used by notify.
-const snapScoreLua = `
+// tsSeqLua is what the index scripts share to go between a tsSeq, as text
+// or as a score, and its two numbers. parse_tsseq must accept exactly what
+// ParseTimeSeqID accepts: ts without a leading zero within MaxTimestamp, seq
+// 1..999999. tsseq_of_score is the Lua mirror of TimeSeqIDOfScore.
+const tsSeqLua = `
 local function parse_tsseq(s)
   local a, b = string.match(s, "^([1-9]%d*)_([1-9]%d?%d?%d?%d?%d?)$")
   if a and tonumber(a) <= 8589934591 then
@@ -90,16 +86,9 @@ local function parse_tsseq(s)
   end
   return nil
 end
-local function snap_score(raw)
-  local ok, arr = pcall(cjson.decode, raw)
-  if not (ok and type(arr) == "table" and type(arr[1]) == "string"
-        and type(arr[2]) == "string" and arr[2] ~= "") then
-    return nil
-  end
-  local ts, seq = parse_tsseq(arr[1])
-  if not ts then
-    return nil
-  end
-  return ts + seq / 1000000.0
+local function tsseq_of_score(s)
+  local score = tonumber(s)
+  local ts = math.floor(score)
+  return ts, math.floor((score - ts) * 1000000 + 0.5)
 end
 `
