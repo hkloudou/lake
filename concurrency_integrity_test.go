@@ -153,7 +153,7 @@ func TestConcurrentReadsSeeWholeWritesAndNeverGoBack_Redis(t *testing.T) {
 			}
 		}
 	}
-	snap, _ := clients[0].idx.GetLatestSnap(ctx, catalog)
+	snap, _ := liveSnap(ctx, clients[0], catalog)
 	if snap == nil {
 		t.Error("no snapshot was published: the snapshot path was not exercised")
 	}

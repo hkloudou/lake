@@ -43,83 +43,12 @@ func TestRemoveDelta(t *testing.T) {
 		t.Fatalf("second RemoveDelta: removed=%v err=%v, want false/nil", removed, err)
 	}
 
-	// Neighbours survive, in order — and the removal generation moved from
-	// "0" to "1" (one successful removal; the failed attempts must not bump).
+	// Neighbours survive, in order.
 	rr := x.List(ctx, catalog)
 	if rr.Err != nil {
 		t.Fatalf("List: %v", rr.Err)
 	}
 	if len(rr.Deltas) != 2 || rr.Deltas[0].TsSeq != stops[0] || rr.Deltas[1].TsSeq != stops[2] {
 		t.Fatalf("survivors = %+v, want [%v %v]", rr.Deltas, stops[0], stops[2])
-	}
-	if rr.RemoveGen != "1" {
-		t.Fatalf("RemoveGen = %q, want \"1\" (exactly one successful removal)", rr.RemoveGen)
-	}
-
-	// Bump-before-delete: if the generation cannot advance (hand-corrupted
-	// non-integer value), the removal must fail with the delta INTACT — the
-	// reverse order would leave it gone under an unmoved generation, and an
-	// in-flight old-generation snapshot could resurrect it.
-	if err := rdb.Set(ctx, x.genKey(catalog), "corrupt", 0).Err(); err != nil {
-		t.Fatalf("set corrupt rg: %v", err)
-	}
-	if _, err := x.RemoveDelta(ctx, catalog, stops[0]); err == nil {
-		t.Fatal("RemoveDelta with corrupt rg must error")
-	}
-	if card := rdb.ZCard(ctx, x.deltaKey(catalog)).Val(); card != 2 {
-		t.Fatalf("delta removed despite failed generation bump: %d entries, want 2", card)
-	}
-	// Healing the value lets the removal proceed.
-	if err := rdb.Set(ctx, x.genKey(catalog), "1", 0).Err(); err != nil {
-		t.Fatalf("heal rg: %v", err)
-	}
-	if removed, err := x.RemoveDelta(ctx, catalog, stops[0]); err != nil || !removed {
-		t.Fatalf("RemoveDelta after heal: removed=%v err=%v", removed, err)
-	}
-}
-
-// TestAddSnapRemoveGenBarrier pins the snapshot-resurrection guard: a
-// snapshot computed from a read that predates a RemoveDelta carries the old
-// generation and must be dropped; a snapshot from a post-removal read (new
-// generation) lands normally.
-func TestAddSnapRemoveGenBarrier(t *testing.T) {
-	rdb, prefix := indexTestRedis(t)
-	x := New(rdb, prefix)
-
-	ctx := context.Background()
-	const catalog = "users"
-	ts, err := x.Notify(ctx, catalog, "/", MergeTypeReplace, "oss://b/x.dat")
-	if err != nil {
-		t.Fatalf("Notify: %v", err)
-	}
-
-	// A reader lists the catalog (gen "0"), then the delta is removed.
-	rr := x.List(ctx, catalog)
-	if rr.Err != nil || rr.RemoveGen != "0" {
-		t.Fatalf("pre-removal list: gen=%q err=%v, want \"0\"/nil", rr.RemoveGen, rr.Err)
-	}
-	if removed, err := x.RemoveDelta(ctx, catalog, ts); err != nil || !removed {
-		t.Fatalf("RemoveDelta: removed=%v err=%v", removed, err)
-	}
-
-	// The reader's snapshot (baking in the removed delta) must be refused.
-	if err := x.AddSnap(ctx, catalog, ts, "oss://b/stale.snap", rr.RemoveGen); err != nil {
-		t.Fatalf("AddSnap stale gen: %v", err)
-	}
-	if got, _ := x.GetLatestSnap(ctx, catalog); got != nil {
-		t.Fatalf("stale-generation snapshot landed: %+v — removed delta resurrected", got)
-	}
-
-	// A snapshot from a post-removal read (current gen) lands normally.
-	rr = x.List(ctx, catalog)
-	if rr.Err != nil || rr.RemoveGen != "1" {
-		t.Fatalf("post-removal list: gen=%q err=%v, want \"1\"/nil", rr.RemoveGen, rr.Err)
-	}
-	if err := x.AddSnap(ctx, catalog, ts, "oss://b/fresh.snap", rr.RemoveGen); err != nil {
-		t.Fatalf("AddSnap fresh gen: %v", err)
-	}
-	got, err := x.GetLatestSnap(ctx, catalog)
-	if err != nil || got == nil || got.URI != "oss://b/fresh.snap" {
-		t.Fatalf("fresh-generation snapshot missing: got=%+v err=%v", got, err)
 	}
 }

@@ -100,7 +100,6 @@ func TestIsDeltaPath(t *testing.T) {
 func TestObjectPathsAreNeverCatalogNames(t *testing.T) {
 	for _, path := range []string{
 		SnapPath("users", "1700000000_42"),
-		SnapPath("users", "1700000000_42-g3"),
 		DeltaPath("users", "0123456789abcdef0123456789abcdef"),
 	} {
 		if utils.ValidateCatalog(path) == nil {
@@ -110,20 +109,16 @@ func TestObjectPathsAreNeverCatalogNames(t *testing.T) {
 }
 
 // SnapOrder is how a snapshot cache tells which of a catalog's snapshots are
-// the newest. It must read every name a save can produce, order stops by
-// number and not by spelling, and put a later removal generation above an
-// earlier one whatever the stops are.
+// the newest. It must read the name a save produces and order stops by
+// number, not by spelling.
 func TestSnapOrder(t *testing.T) {
 	oldestToNewest := []string{
 		"9_1.snap",
 		"1700000000_5.snap",
 		"1700000000_12.snap", // 12 > 5, though "12" sorts before "5" as text
 		"1700000001_1.snap",
-		"1700000000_3-g1.snap", // a later generation outranks any stop of an earlier one
-		"1700000001_1-g1.snap",
-		"1700000000_1-g10.snap", // generation 10 > 2 by number
 	}
-	var prev [3]uint64
+	var prev [2]uint64
 	for i, name := range oldestToNewest {
 		order, ok := SnapOrder(name)
 		if !ok {
@@ -135,12 +130,12 @@ func TestSnapOrder(t *testing.T) {
 		prev = order
 	}
 	// What SnapPath renders is what SnapOrder reads.
-	if _, ok := SnapOrder(path.Base(SnapPath("acme/c42", "1700000000_42-g3"))); !ok {
-		t.Error("the file name SnapPath renders is not recognised")
+	if order, ok := SnapOrder(path.Base(SnapPath("acme/c42", "1700000000_42"))); !ok || order != [2]uint64{1700000000, 42} {
+		t.Errorf("the file name SnapPath renders reads as %v, %v", order, ok)
 	}
 	for _, other := range []string{
 		"0123456789abcdef0123456789abcdef.dat", "1700000000_5", "1700000000.snap", "_5.snap",
-		"1700000000_.snap", "x_5.snap", "1700000000_5-g.snap", "1700000000_5-gx.snap",
+		"1700000000_.snap", "x_5.snap", "1700000000_5-g1.snap", "1700000000_5x.snap",
 		"01_5.snap", "+1_5.snap", "1_-5.snap", ".put.123", "",
 	} {
 		if _, ok := SnapOrder(other); ok {

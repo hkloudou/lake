@@ -40,7 +40,7 @@ func TestSnapshotOnFileBackend_Redis(t *testing.T) {
 	}
 
 	var snap *SnapInfo
-	if !waitFor(func() bool { snap, _ = c.idx.GetLatestSnap(ctx, catalog); return snap != nil }) {
+	if !waitFor(func() bool { snap, _ = liveSnap(ctx, c, catalog); return snap != nil }) {
 		t.Fatal("snapshot was not indexed within timeout")
 	}
 	stop := c.List(ctx, catalog).LatestSnap.StopTsSeq.String()

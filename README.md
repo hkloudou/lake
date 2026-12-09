@@ -643,15 +643,12 @@ takes the next number.
 | `ReadBytes / ReadString / ReadMap(ctx, *ListResult)` | Merged document as bytes / string / map |
 | `Read[T any](ctx, *ListResult) (*T, error)` | Generic typed read |
 
-A `ListResult` exposes `LatestSnap`, `Entries` and `Err`, plus three
-accessors: `Exist()` (any persisted state), `LastUpdated()` (the score of the
-newest delta, else the snap stop, else 0 — its whole part is that change's
-Unix time in seconds) and `RemoveGen()` (the removal generation observed with
-the list, `"0"` until the first `RemoveDelta` or `DeleteCatalog`). The last
-two together identify the state a list observed — a removal can leave
-`LastUpdated()` unchanged — and they are what a `Sampler` records for every
-catalog it reads: a cached value is recomputed as soon as either one moved
-for any of its catalogs.
+A `ListResult` exposes `LatestSnap`, `Entries` and `Err`, plus two
+accessors: `Exist()` (any persisted state) and `LastUpdated()` (the score of
+the newest delta, else the snap stop, else 0 — its whole part is that
+change's Unix time in seconds). The tsSeq behind `LastUpdated()` identifies
+the state a list observed, and it is what a `Sampler` records for every
+catalog a cached value was computed from.
 
 ```go
 list := client.List(ctx, "users")
@@ -682,9 +679,9 @@ A `Read*` call takes the `ListResult` through four steps:
 4. **Snapshot.** With `WithSnapTarget` set and at least `WithSnapMinDeltas`
    entries past the current snap, the merged document is handed to a detached
    goroutine (at most one per catalog in flight, bounded to 5 minutes) that
-   uploads it and records it in the index behind the removal-generation
-   guard. The recorded snapshot with the latest stop is the one reads use.
-   Reads never wait for the save.
+   uploads it and records it in the index, provided the write it stops at
+   is still in the catalog's log. The recorded snapshot with the latest stop
+   is the one reads use. Reads never wait for the save.
 
 ### Sample (computed, cached)
 
@@ -807,22 +804,34 @@ err := client.IterateSnaps(ctx, func(catalog string, snap lake.SnapInfo) bool {
 | Function | Description |
 |----------|-------------|
 | `(*Client) RemoveDelta(ctx, catalog, tsSeq) (bool, error)` | Remove one poison delta from the index (the body object stays). The **only** correct way to unblock a catalog wedged by an unappliable body |
-| `(*Client) DeleteCatalog(ctx, catalog) (bool, error)` | Drop a catalog from the index — delta log, snapshot records, allocator; objects and cached samples stay. Returns whether it existed |
+| `(*Client) DeleteCatalog(ctx, catalog) (bool, error)` | Drop a catalog from the index — its delta log and snapshot records; objects and cached samples stay. Returns whether it existed |
 | `(*Client) Collectable(ctx, catalog, window) (*Collectable, error)` | List what the catalog no longer needs — the deltas and snapshots from before the live snapshot's stop less `window` — and delete nothing. See *Lake deletes only when you call Collect* |
 | `(*Client) Collect(ctx, catalog, window) (Collected, error)` | Delete what `Collectable` lists: each object first, its index entry after and only if the delete succeeded (an object that is already gone counts). The only call that deletes from object storage |
 
 `RemoveDelta` takes the `tsSeq` string verbatim from the merge error
 (`merge failed (path=… tsSeq=1700000000_42 …)`). It is destructive — the
-removed write disappears from every future read — and it is coherent with
-derived state: the removal bumps the catalog's **removal generation**, so an
-in-flight read that listed the removed delta cannot persist a snapshot, and a
-sample computed from pre-removal state is never served again. That barrier is
-exactly what a hand-issued `ZREM` would skip.
+removed write disappears from every future read.
 
-`DeleteCatalog` applies the same barrier to a whole catalog: the index step is
-one atomic script that bumps the removal generation before dropping the log,
-so an in-flight read cannot resurrect the catalog through a late snapshot save,
-and the catalog may be written again immediately from an empty document.
+It is made for the delta that fails every read, and there it is exact: while
+a delta fails every read, no snapshot and no cached sample can hold it. It
+is not a way to take back a write that reads fine:
+
+- a snapshot that has absorbed the write keeps it;
+- when the write is not the catalog's newest, a read in flight that listed
+  it can still save a snapshot with it, and a sample computed with it is
+  served until the catalog's next write. Nothing marks the catalog as
+  changed: a catalog's state is identified by its newest tsSeq alone.
+
+Removing the newest write is exact: a snapshot is recorded only if the write
+it stops at is still in the log, and the samples see a different newest
+tsSeq.
+
+`DeleteCatalog` drops the delta log and the snapshot records in one step.
+A read in flight cannot bring the catalog back through a late snapshot save,
+for the same reason: the write its snapshot stops at is gone. The catalog may
+be written again immediately from an empty document. Its tsSeq allocator is
+left in place, so the new writes get tsSeqs later than any from before the
+delete, and nothing computed from the deleted state is taken for the new.
 
 ## 📖 Core Concepts
 
@@ -878,7 +887,6 @@ object path is the catalog name followed by one file name:
 ```
 {catalog}/{uuid}.dat               # delta
 {catalog}/{stopTsSeq}.snap         # snapshot
-{catalog}/{stopTsSeq}-g{gen}.snap  # snapshot saved after a removal (generation gen)
 ```
 
 Nothing is hashed or encoded, so a bucket can be browsed by catalog. Reads
@@ -911,17 +919,16 @@ lake3:s:{catalog}    ZSet  # snap — every snapshot saved for the catalog
   The member with the highest score is the live snapshot, the one reads use.
   The others are superseded and stay until Collect deletes their objects.
 
-lake3:rg:{catalog}   String  # removal generation — an integer, absent (read
-  as "0") until the first RemoveDelta / DeleteCatalog
-
 lake3:m:{indicator}  Hash  # sample (memo) — per-indicator, field = the sample key as JSON
   value  = {"v": version, "d": data}
-  version = "{catalog}@{newest tsSeq}#{removal generation}" of every input, comma-joined
+  version = "{catalog}@{newest tsSeq}" of every input, comma-joined
 
 lake3:seq:{catalog}  String  # tsSeq allocator — last issued "ts_seq" (7-day TTL)
   Notify floors each allocation by this pair, the snap stop, and the newest
   delta, so a backwards Redis clock step (failover, NTP) can never mint a
   duplicate tsSeq or a write that sorts below the snapshot bound.
+  DeleteCatalog leaves this key in place: a catalog written again continues
+  from it, so no tsSeq of a catalog is ever issued twice.
 
 lake3:n:{uri}        String  # notify dedup — the member committed for this write (1-hour TTL)
   A repeat WriteNotify for the same handle returns this entry instead of
@@ -1070,7 +1077,7 @@ never fails a user-visible operation.
 Put the Sampler next to the log and the shape is familiar: the **raw log** lives
 in object storage, the **views** (sample values) live in Redis, and a view is
 invalidated by the log's own version — for every catalog it read, the newest
-tsSeq and the removal generation, recorded with each cached sample. So on the
+tsSeq, recorded with each cached sample. So on the
 paths a service actually runs, nothing touches object storage:
 
 | Path | What it costs |
@@ -1116,10 +1123,7 @@ sticky: every read of that catalog errors until the bad delta is removed. There
 is intentionally no read-time skip/quarantine. The merge error names the
 offending delta (`path`, `tsSeq`, `uri`, `catalog`); recovery is
 `client.RemoveDelta(ctx, catalog, tsSeq)` — see **Operations** in the API
-reference above. (Do NOT
-hand-`ZREM` the member: that bypasses the removal-generation barrier, so an
-in-flight read could persist a snapshot that resurrects the removed write.)
-Keeping bodies valid before upload is the contract.
+reference above. Keeping bodies valid before upload is the contract.
 
 ### Snapshot save failure is not user-visible
 

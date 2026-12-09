@@ -13,11 +13,15 @@ import (
 // Only the index entry goes; the body object stays. Returns whether an entry
 // was removed.
 //
-// The removal bumps the catalog's removal generation atomically, so a read
-// in flight that listed the removed delta can neither persist a snapshot nor
-// have its cached sample served afterwards (both carry the generation they
-// were computed under). Snapshots that already absorbed the delta keep it:
-// this unblocks the log, it does not rewrite history.
+// That is what it is for, and there it is exact: while a delta fails every
+// read, no snapshot and no cached sample can hold it.
+//
+// It is not a way to take back a write that reads fine. A snapshot that has
+// absorbed the write keeps it. And when the write is not the catalog's
+// newest, a read in flight that listed it can still save a snapshot with it,
+// and a cached sample computed with it is served until the catalog's next
+// write: nothing marks the catalog as changed. Removing the newest write is
+// exact: the snapshot of such a read is refused and the samples recompute.
 //
 // DESTRUCTIVE: the removed write disappears from every future read.
 func (c *Client) RemoveDelta(ctx context.Context, catalog, tsSeq string) (bool, error) {

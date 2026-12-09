@@ -256,9 +256,9 @@ func sampleField[K SampleKey](key K) (string, error) {
 }
 
 // inputsVersion names every input and the state it was listed in. A memo
-// entry is served only while this string is unchanged, so a write to — or a
-// removal from — any input recomputes, and so does a names function that
-// starts reading something else.
+// entry is served only while this string is unchanged, so a write to any
+// input recomputes, and so does a names function that starts reading
+// something else.
 func inputsVersion(in []*ListResult) string {
 	parts := make([]string, len(in))
 	for i, l := range in {

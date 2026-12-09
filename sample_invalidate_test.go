@@ -4,20 +4,19 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
-
-	"github.com/hkloudou/lake/v3/internal/objkey"
 )
 
-// The removal generation is the one barrier between RemoveDelta and derived
-// state: every snapshot save and every memo entry carries the generation of
-// the listing it was computed from, and is refused (AddSnap) or ignored
-// (a version mismatch) once the catalog's generation has moved. These tests pin that
-// contract end to end against Redis.
+// What RemoveDelta does to derived state — snapshots and cached samples —
+// pinned end to end against Redis. It is exact when the removed write is the
+// catalog's newest, which is also what a poison delta amounts to: nothing
+// could be computed past it. It is not exact for an older write that reads
+// fine, and these tests say so.
 
-// TestSampleRecomputesAfterRemoval_Redis: a sample computed before a
-// RemoveDelta is not served after it — the removal moved the generation, so
-// the entry's version no longer matches.
-func TestSampleRecomputesAfterRemoval_Redis(t *testing.T) {
+// TestSampleAfterRemoval_Redis: a cached sample is served while the newest
+// tsSeq of its inputs is unchanged. Removing the newest write changes it,
+// and the sample recomputes. Removing an older write does not: the sample
+// computed with that write is served until the catalog's next write.
+func TestSampleAfterRemoval_Redis(t *testing.T) {
 	c, store, ctx := newMemClient(t)
 	writeDelta(t, c, store, "users", "/", MergeTypeReplace, `{"a":1}`)
 	writeDelta(t, c, store, "users", "/", MergeTypeReplace, `{"b":2}`)
@@ -25,29 +24,32 @@ func TestSampleRecomputesAfterRemoval_Redis(t *testing.T) {
 	var runs atomic.Int64
 	sampler := NewSampler("views", oneCatalog,
 		func(context.Context, string, []*ListResult) (int, error) { return int(runs.Add(1)), nil })
-	if v, err := sampler.Sample(ctx, c, "users"); err != nil || v != 1 {
-		t.Fatalf("first Sample: v=%d err=%v, want 1/nil", v, err)
+	sample := func(want int, when string) {
+		t.Helper()
+		if v, err := sampler.Sample(ctx, c, "users"); err != nil || v != want {
+			t.Fatalf("Sample %s: v=%d err=%v, want %d", when, v, err, want)
+		}
 	}
+	remove := func(i int) {
+		t.Helper()
+		list := c.List(ctx, "users")
+		if removed, err := c.RemoveDelta(ctx, "users", list.Entries[i].TsSeq.String()); err != nil || !removed {
+			t.Fatalf("RemoveDelta: removed=%v err=%v", removed, err)
+		}
+	}
+	sample(1, "first")
 
-	// Removing the OLDER delta leaves the newest tsSeq unchanged; only the
-	// generation tells the two states apart.
-	pre := c.List(ctx, "users")
-	if pre.Err != nil || len(pre.Entries) != 2 {
-		t.Fatalf("List: err=%v entries=%d", pre.Err, len(pre.Entries))
-	}
-	if removed, err := c.RemoveDelta(ctx, "users", pre.Entries[0].TsSeq.String()); err != nil || !removed {
-		t.Fatalf("RemoveDelta: removed=%v err=%v", removed, err)
-	}
-	if pre.RemoveGen() != "0" || c.List(ctx, "users").RemoveGen() != "1" {
-		t.Fatalf("RemoveGen() must move from \"0\" to \"1\" across the removal")
-	}
+	remove(1) // the newest
+	sample(2, "after the newest write was removed (recompute)")
+	sample(2, "again (cached)")
 
-	if v, err := sampler.Sample(ctx, c, "users"); err != nil || v != 2 {
-		t.Fatalf("Sample after removal: v=%d err=%v, want 2/nil (recompute)", v, err)
-	}
-	if v, err := sampler.Sample(ctx, c, "users"); err != nil || v != 2 {
-		t.Fatalf("second Sample after removal: v=%d err=%v, want cached 2/nil", v, err)
-	}
+	writeDelta(t, c, store, "users", "/", MergeTypeReplace, `{"c":3}`)
+	sample(3, "after a write (recompute)")
+
+	remove(0) // an older one: the newest tsSeq stays
+	sample(3, "after an older write was removed (still the cached value)")
+	writeDelta(t, c, store, "users", "/", MergeTypeReplace, `{"d":4}`)
+	sample(4, "after the next write (recompute)")
 }
 
 // TestSampleForeignEntryRejected_Redis: whatever sits in the memo field — an
@@ -58,7 +60,7 @@ func TestSampleForeignEntryRejected_Redis(t *testing.T) {
 	writeDelta(t, c, store, "users", "/", MergeTypeReplace, `{"n":1}`)
 
 	for name, planted := range map[string]string{
-		"other version": `{"v":"users@1_1#0","d":111}`,
+		"other version": `{"v":"users@1_1","d":111}`,
 		"no version":    `{"d":111}`,
 		"not an entry":  `[12.5,1700,"0",111]`,
 		"not json":      `garbage`,
@@ -76,8 +78,9 @@ func TestSampleForeignEntryRejected_Redis(t *testing.T) {
 }
 
 // TestRemoveDeltaBlocksStaleSnapshot_Redis: a snapshot computed from a read
-// that listed the since-removed delta must not land; one from a
-// post-removal read lands normally.
+// that listed the since-removed newest delta must not land — it stops at a
+// write that is no longer in the log. One from a post-removal read lands
+// normally.
 func TestRemoveDeltaBlocksStaleSnapshot_Redis(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 	writeDelta(t, c, store, "users", "/", MergeTypeReplace, `{"secret":true}`)
@@ -87,60 +90,49 @@ func TestRemoveDeltaBlocksStaleSnapshot_Redis(t *testing.T) {
 	if removed, err := c.RemoveDelta(ctx, "users", stop.String()); err != nil || !removed {
 		t.Fatalf("RemoveDelta: removed=%v err=%v", removed, err)
 	}
-	if _, err := c.saveSnapshot(ctx, "users", stop, list.removeGen, []byte(`{"secret":true}`)); err != nil {
+	if _, err := c.saveSnapshot(ctx, "users", stop, []byte(`{"secret":true}`)); err != nil {
 		t.Fatalf("stale saveSnapshot: %v", err)
 	}
-	if snap, _ := c.idx.GetLatestSnap(ctx, "users"); snap != nil {
+	if snap, _ := liveSnap(ctx, c, "users"); snap != nil {
 		t.Fatalf("stale snapshot resurrected the removed delta: %+v", snap)
 	}
 
 	writeDelta(t, c, store, "users", "/", MergeTypeReplace, `{"clean":true}`)
 	list = c.List(ctx, "users")
-	if _, err := c.saveSnapshot(ctx, "users", list.Entries[0].TsSeq, list.removeGen, []byte(`{"clean":true}`)); err != nil {
+	if list.Entries[0].TsSeq.Score() <= stop.Score() {
+		t.Fatalf("the write after the removal got %v, not later than the removed %v", list.Entries[0].TsSeq, stop)
+	}
+	if _, err := c.saveSnapshot(ctx, "users", list.Entries[0].TsSeq, []byte(`{"clean":true}`)); err != nil {
 		t.Fatalf("fresh saveSnapshot: %v", err)
 	}
-	snap, err := c.idx.GetLatestSnap(ctx, "users")
+	snap, err := liveSnap(ctx, c, "users")
 	if err != nil || snap == nil || snap.StopTsSeq != list.Entries[0].TsSeq {
 		t.Fatalf("fresh snapshot missing or at wrong stop: snap=%+v err=%v", snap, err)
 	}
 }
 
-// TestRemoveDeltaSnapshotPathIsolation_Redis: removing a non-latest delta
-// leaves the stop unchanged, so stale and fresh generations save snapshots
-// for the SAME stop. The stale Put must not overwrite the object the
-// published pointer references, even when it finishes last.
-func TestRemoveDeltaSnapshotPathIsolation_Redis(t *testing.T) {
+// TestRemoveDeltaOfAnOlderWriteDoesNotStopAReadInFlight_Redis is the limit
+// of RemoveDelta, stated as a test. Removing a write that is not the newest
+// leaves the stop of a read in flight in the log, so the snapshot that read
+// saves is recorded, with the removed write in it. A delta that fails every
+// read cannot be in this position: no read gets as far as a snapshot.
+func TestRemoveDeltaOfAnOlderWriteDoesNotStopAReadInFlight_Redis(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
-	writeDelta(t, c, store, "users", "/", MergeTypeReplace, `{"a":1}`)
-	writeDelta(t, c, store, "users", "/", MergeTypeReplace, `{"b":2}`)
+	writeDelta(t, c, store, "users", "/", MergeTypeRFC7396, `{"a":1}`)
+	writeDelta(t, c, store, "users", "/", MergeTypeRFC7396, `{"b":2}`)
 
-	preList := c.List(ctx, "users")
-	if removed, err := c.RemoveDelta(ctx, "users", preList.Entries[0].TsSeq.String()); err != nil || !removed {
+	inFlight := c.List(ctx, "users") // listed both writes
+	if removed, err := c.RemoveDelta(ctx, "users", inFlight.Entries[0].TsSeq.String()); err != nil || !removed {
 		t.Fatalf("RemoveDelta: removed=%v err=%v", removed, err)
 	}
-	postList := c.List(ctx, "users")
-	stop := postList.Entries[0].TsSeq
-	if preList.Entries[1].TsSeq != stop {
-		t.Fatal("test setup: stops must be identical across the removal")
+	if after := c.List(ctx, "users"); after.Err != nil || len(after.Entries) != 1 || after.Entries[0].TsSeq != inFlight.Entries[1].TsSeq {
+		t.Fatalf("the log after the removal = %+v; want the second write only", after.Entries)
 	}
 
-	freshURI, err := c.saveSnapshot(ctx, "users", stop, postList.removeGen, []byte(`{"fresh":true}`))
-	if err != nil {
-		t.Fatalf("fresh saveSnapshot: %v", err)
+	if _, err := c.saveSnapshot(ctx, "users", inFlight.Entries[1].TsSeq, []byte(`{"a":1,"b":2}`)); err != nil {
+		t.Fatalf("saveSnapshot of the read in flight: %v", err)
 	}
-	staleURI, err := c.saveSnapshot(ctx, "users", stop, preList.removeGen, []byte(`{"stale":true}`))
-	if err != nil {
-		t.Fatalf("stale saveSnapshot: %v", err)
-	}
-	if staleURI == freshURI {
-		t.Fatalf("generations share an object path: %s", freshURI)
-	}
-	snap, err := c.idx.GetLatestSnap(ctx, "users")
-	if err != nil || snap == nil || snap.URI != freshURI {
-		t.Fatalf("pointer = %+v (err=%v), want the fresh generation's %s", snap, err, freshURI)
-	}
-	_, _, path, _ := objkey.ParseURI(snap.URI)
-	if data, _ := store.Bucket("snaps").Get(ctx, path); string(data) != `{"fresh":true}` {
-		t.Fatalf("pointer object overwritten by the stale generation: %s", data)
+	if got, err := ReadString(ctx, c.List(ctx, "users")); err != nil || got != `{"a":1,"b":2}` {
+		t.Fatalf("read after that snapshot = %s, %v; the removed write is expected back", got, err)
 	}
 }

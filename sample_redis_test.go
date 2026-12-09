@@ -104,7 +104,7 @@ func TestSampleSurvivesSnapshot_Redis(t *testing.T) {
 	if v, err := s.Sample(ctx, c, "users"); err != nil || v != 7 {
 		t.Fatalf("first Sample: v=%d err=%v", v, err)
 	}
-	if !waitFor(func() bool { snap, _ := c.idx.GetLatestSnap(ctx, "users"); return snap != nil }) {
+	if !waitFor(func() bool { snap, _ := liveSnap(ctx, c, "users"); return snap != nil }) {
 		t.Fatal("snapshot not persisted")
 	}
 	if l := c.List(ctx, "users"); l.Err != nil || len(l.Entries) != 0 || l.LatestSnap == nil {

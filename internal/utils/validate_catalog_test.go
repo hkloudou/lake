@@ -82,7 +82,6 @@ func TestValidateCatalog_Rejected(t *testing.T) {
 		// So no segment can be a file name with an extension, Lake's own
 		// files included.
 		{"snapshot_file_name", "users/1700000000_5.snap"},
-		{"snapshot_file_name_of_a_generation", "users/1700000000_5-g2.snap"},
 		{"delta_file_name", "users/0123456789abcdef0123456789abcdef.dat"},
 		{"extension_in_a_middle_segment", "a.snap/b"},
 		{"data", "users/x.data"},

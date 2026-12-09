@@ -127,28 +127,6 @@ func TestCache_KeepsAWindowBeforeTheNewestSnapshot(t *testing.T) {
 	}
 }
 
-// TestCache_TheLatestGenerationSetsTheWindow: the newest snapshot is the one
-// a reader would be pointed at last, and that is decided by the removal
-// generation before the stop. A snapshot that was saved but never adopted,
-// from an earlier generation and with a later stop, must not make the cache
-// refuse the catalog's real current snapshot.
-func TestCache_TheLatestGenerationSetsTheWindow(t *testing.T) {
-	root, ctx := t.TempDir(), context.Background()
-	c := NewCache(root, 2*time.Second)
-	for _, key := range []string{
-		"users/1700009999_1.snap",    // generation 0, far later stop: never adopted
-		"users/1700000000_1-g1.snap", // generation 1: the current snapshot
-	} {
-		if err := c.Set(ctx, "ns", key, []byte("x")); err != nil {
-			t.Fatal(err)
-		}
-	}
-	want := []string{"1700000000_1-g1.snap", "1700009999_1.snap"}
-	if got := files(t, filepath.Join(root, "ns", "users")); !slices.Equal(got, want) {
-		t.Fatalf("directory = %v, want %v: the generation-1 snapshot must be stored", got, want)
-	}
-}
-
 // TestCache_ASnapshotFromBeforeTheWindowIsNotStored: a reader that still
 // holds a pointer from long ago gets its snapshot from the bucket, and the
 // cache does not take it in. One from inside the window is stored like any

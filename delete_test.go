@@ -6,9 +6,10 @@ import (
 )
 
 // TestDeleteCatalog_Redis pins the delete contract: index state is gone, a
-// cached sample from before the delete is not served (it is rejected by its
-// generation and recomputed), a snapshot computed before the delete cannot
-// land after it, and the catalog is immediately writable again from empty.
+// cached sample from before the delete is not served (its version no longer
+// matches, and it is recomputed), a snapshot computed before the delete
+// cannot land after it, and the catalog is immediately writable again from
+// empty.
 func TestDeleteCatalog_Redis(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 	write := func(body string) { writeDelta(t, c, store, "users", "/", MergeTypeReplace, body) }
@@ -34,7 +35,7 @@ func TestDeleteCatalog_Redis(t *testing.T) {
 	if v, err := sampler.Sample(ctx, c, "users"); err != nil || v != 1 {
 		t.Fatalf("sample = %d/%v, want 1", v, err)
 	}
-	if !waitFor(func() bool { s, _ := c.idx.GetLatestSnap(ctx, "users"); return s != nil }) {
+	if !waitFor(func() bool { s, _ := liveSnap(ctx, c, "users"); return s != nil }) {
 		t.Fatal("snapshot not persisted")
 	}
 
@@ -46,7 +47,7 @@ func TestDeleteCatalog_Redis(t *testing.T) {
 	if existed, err := c.DeleteCatalog(ctx, "users"); err != nil || !existed {
 		t.Fatalf("DeleteCatalog: existed=%v err=%v, want true/nil", existed, err)
 	}
-	if _, err := c.saveSnapshot(ctx, "users", stale2.Entries[len(stale2.Entries)-1].TsSeq, stale2.removeGen, []byte(`{"a":2}`)); err != nil {
+	if _, err := c.saveSnapshot(ctx, "users", stale2.Entries[len(stale2.Entries)-1].TsSeq, []byte(`{"a":2}`)); err != nil {
 		t.Fatalf("stale saveSnapshot: %v", err)
 	}
 	_ = stale
@@ -62,9 +63,17 @@ func TestDeleteCatalog_Redis(t *testing.T) {
 		t.Fatalf("sample after delete = %d/%v (runs=%d), want 0 recomputed", v, err, runs)
 	}
 
-	// Writable again from empty.
+	// Writable again from empty, and the stale snapshot still cannot land:
+	// the new write has a tsSeq of its own, later than any from before.
 	write(`{"b":3}`)
-	if got, err := ReadString(ctx, c.List(ctx, "users")); err != nil || got != `{"b":3}` {
+	if _, err := c.saveSnapshot(ctx, "users", stale2.Entries[len(stale2.Entries)-1].TsSeq, []byte(`{"a":2}`)); err != nil {
+		t.Fatalf("stale saveSnapshot: %v", err)
+	}
+	again := c.List(ctx, "users")
+	if again.Err != nil || again.LatestSnap != nil || len(again.Entries) != 1 || again.Entries[0].TsSeq.Score() <= stale2.LastUpdated() {
+		t.Fatalf("after re-write: %+v; want one write later than %v and no snapshot", again, stale2.LastUpdated())
+	}
+	if got, err := ReadString(ctx, again); err != nil || got != `{"b":3}` {
 		t.Fatalf("read after re-write = %q/%v", got, err)
 	}
 }

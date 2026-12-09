@@ -81,9 +81,9 @@ func TestSampleField(t *testing.T) {
 	}
 }
 
-// TestInputsVersion pins the validity token: every input's name, newest
-// tsSeq and removal generation. A snapshot absorbing the deltas must not
-// change it; a write, a removal or a different set of names must.
+// TestInputsVersion pins the validity token: every input's name and newest
+// tsSeq. A snapshot absorbing the deltas must not change it; a write, the
+// removal of the newest write or a different set of names must.
 func TestInputsVersion(t *testing.T) {
 	ts := index.TimeSeqID{Timestamp: 1700000000, SeqID: 5}
 	own := func(l ListResult) *ListResult { l.catalog = "A/c42/orders"; return &l }
@@ -91,7 +91,7 @@ func TestInputsVersion(t *testing.T) {
 	shared := &ListResult{catalog: "_common/c42/profile"}
 
 	got := inputsVersion([]*ListResult{withDeltas, shared})
-	if want := "A/c42/orders@1700000000_5#0,_common/c42/profile@0_0#0"; got != want {
+	if want := "A/c42/orders@1700000000_5,_common/c42/profile@0_0"; got != want {
 		t.Fatalf("version = %q, want %q", got, want)
 	}
 	absorbed := own(ListResult{LatestSnap: &index.SnapInfo{StopTsSeq: ts}})
@@ -103,9 +103,9 @@ func TestInputsVersion(t *testing.T) {
 	if inputsVersion([]*ListResult{withDeltas, written}) == got {
 		t.Error("a write to the second input must change the version")
 	}
-	removed := own(ListResult{Entries: withDeltas.Entries, removeGen: "1"})
+	removed := own(ListResult{Entries: withDeltas.Entries[:1]})
 	if inputsVersion([]*ListResult{removed, shared}) == got {
-		t.Error("a removal generation bump must change the version")
+		t.Error("removing the newest write must change the version")
 	}
 	if inputsVersion([]*ListResult{withDeltas, {catalog: "_common/c42/billing"}}) == got {
 		t.Error("reading a different catalog must change the version")

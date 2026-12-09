@@ -9,7 +9,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
 	"time"
 
 	"github.com/hkloudou/lake/v3/internal/objkey"
@@ -190,8 +189,7 @@ func unframe(raw []byte, entry string) (data []byte, ok bool) {
 
 // trim deletes the snapshots of dir from before the window, counted back
 // from the newest snapshot once incoming is there, and reports whether
-// incoming is within it. The newest is the one a reader would be pointed at
-// last: the latest removal generation first, then the latest stop. Only
+// incoming is within it. The newest is the one with the latest stop. Only
 // files named like snapshots take part: anything else in the directory, the
 // directories of the catalogs below included, is left alone.
 func (c *Cache) trim(dir, incoming string) (store bool) {
@@ -203,19 +201,17 @@ func (c *Cache) trim(dir, incoming string) (store bool) {
 	if err != nil {
 		return true // no directory yet: nothing to trim
 	}
-	stops := map[string]uint64{incoming: newest[1]}
+	stops := map[string]uint64{incoming: newest[0]}
 	for _, e := range entries {
 		if o, ok := objkey.SnapOrder(e.Name()); ok && e.Type().IsRegular() && e.Name() != incoming {
-			stops[e.Name()] = o[1]
-			if slices.Compare(o[:], newest[:]) > 0 {
-				newest = o
-			}
+			stops[e.Name()] = o[0]
+			newest[0] = max(newest[0], o[0])
 		}
 	}
-	if newest[1] < c.window {
+	if newest[0] < c.window {
 		return true // the window reaches back past the beginning of time
 	}
-	oldest := newest[1] - c.window
+	oldest := newest[0] - c.window
 	for name, stop := range stops {
 		if stop < oldest && name != incoming {
 			_ = os.Remove(filepath.Join(dir, name))

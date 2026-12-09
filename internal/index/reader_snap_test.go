@@ -53,18 +53,52 @@ func indexTestRedis(t *testing.T) (*redis.Client, string) {
 	return rdb, prefix
 }
 
+// liveSnap is the catalog's live snapshot as a read sees it: what List
+// returns with the deltas.
+func liveSnap(ctx context.Context, x *Index, catalog string) (*SnapInfo, error) {
+	l := x.List(ctx, catalog)
+	return l.Snap, l.Err
+}
+
+// record puts a snapshot record straight into the catalog's zset, as AddSnap
+// writes it and without AddSnap's condition, for tests that are about
+// reading records.
+func record(t *testing.T, x *Index, catalog string, stop TimeSeqID, uri string) {
+	t.Helper()
+	val, err := EncodeSnapValue(stop, uri)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := x.rdb.ZAdd(context.Background(), x.snapKey(catalog), redis.Z{Score: stop.Score(), Member: val}).Err(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// write commits one delta and returns its tsSeq.
+func write(t *testing.T, x *Index, catalog string, n int) TimeSeqID {
+	t.Helper()
+	id, err := x.Notify(context.Background(), catalog, "/", MergeTypeReplace, fmt.Sprintf("oss://b/%s/%032x.dat", catalog, n))
+	if err != nil {
+		t.Fatalf("Notify: %v", err)
+	}
+	return id
+}
+
+func snapURI(catalog string, stop TimeSeqID) string {
+	return "oss://b/" + catalog + "/" + stop.String() + ".snap"
+}
+
 // TestSnapRoundTrip: AddSnap records a snapshot as a member of the catalog's
 // own zset, "<prefix>:s:<catalog>", holding the JSON array [stopTsSeq, uri]
-// and scored by the stop; GetLatestSnap reads it back.
+// and scored by the stop; a List reads it back as the live snapshot.
 func TestSnapRoundTrip(t *testing.T) {
 	rdb, prefix := indexTestRedis(t)
 	x := New(rdb, prefix)
 
 	ctx := context.Background()
-	stop := TimeSeqID{Timestamp: 1700000100, SeqID: 500}
-	uri := "oss://my-bucket/acme/users/1700000100_500.snap"
-
-	if err := x.AddSnap(ctx, "acme/users", stop, uri, ""); err != nil {
+	stop := write(t, x, "acme/users", 1)
+	uri := snapURI("acme/users", stop)
+	if err := x.AddSnap(ctx, "acme/users", stop, uri); err != nil {
 		t.Fatalf("AddSnap: %v", err)
 	}
 
@@ -74,9 +108,9 @@ func TestSnapRoundTrip(t *testing.T) {
 		t.Fatalf("records = %+v, %v; want the one member %q at score %v", recs, err, want, stop.Score())
 	}
 
-	got, err := x.GetLatestSnap(ctx, "acme/users")
+	got, err := liveSnap(ctx, x, "acme/users")
 	if err != nil || got == nil {
-		t.Fatalf("GetLatestSnap = %+v, %v", got, err)
+		t.Fatalf("the live snapshot = %+v, %v", got, err)
 	}
 	if got.StopTsSeq != stop || got.URI != uri || got.Score() != stop.Score() {
 		t.Fatalf("got %+v, want stop=%v uri=%q", got, stop, uri)
@@ -94,21 +128,7 @@ func TestSnapLiveIsTheHighestStop(t *testing.T) {
 	x := New(rdb, prefix)
 
 	ctx := context.Background()
-	older := TimeSeqID{Timestamp: 1700000100, SeqID: 500}
-	newer := TimeSeqID{Timestamp: 1700000200, SeqID: 1}
-	newest := TimeSeqID{Timestamp: 1700000200, SeqID: 2}
-	uri := func(stop TimeSeqID) string { return "oss://b/users/" + stop.String() + ".snap" }
-	live := func() TimeSeqID {
-		t.Helper()
-		got, err := x.GetLatestSnap(ctx, "users")
-		if err != nil || got == nil {
-			t.Fatalf("GetLatestSnap = %+v, %v", got, err)
-		}
-		if l := x.List(ctx, "users"); l.Err != nil || l.Snap == nil || *l.Snap != *got {
-			t.Fatalf("List sees the snapshot %+v (%v), GetLatestSnap %+v", l.Snap, l.Err, got)
-		}
-		return got.StopTsSeq
-	}
+	older, newer, newest := write(t, x, "users", 1), write(t, x, "users", 2), write(t, x, "users", 3)
 
 	for _, step := range []struct{ add, wantLive TimeSeqID }{
 		{newer, newer},
@@ -116,11 +136,11 @@ func TestSnapLiveIsTheHighestStop(t *testing.T) {
 		{newer, newer}, // the same snapshot again
 		{newest, newest},
 	} {
-		if err := x.AddSnap(ctx, "users", step.add, uri(step.add), ""); err != nil {
+		if err := x.AddSnap(ctx, "users", step.add, snapURI("users", step.add)); err != nil {
 			t.Fatalf("AddSnap %v: %v", step.add, err)
 		}
-		if got := live(); got != step.wantLive {
-			t.Fatalf("after adding %v the live stop is %v, want %v", step.add, got, step.wantLive)
+		if got, err := liveSnap(ctx, x, "users"); err != nil || got == nil || got.StopTsSeq != step.wantLive {
+			t.Fatalf("after adding %v the live snapshot is %+v (%v), want the one at %v", step.add, got, err, step.wantLive)
 		}
 	}
 	members, err := rdb.ZRange(ctx, x.snapKey("users"), 0, -1).Result()
@@ -128,14 +148,14 @@ func TestSnapLiveIsTheHighestStop(t *testing.T) {
 		t.Fatalf("records = %v, %v; want the three snapshots, oldest first", members, err)
 	}
 	for i, stop := range []TimeSeqID{older, newer, newest} {
-		if want, _ := EncodeSnapValue(stop, uri(stop)); members[i] != want {
+		if want, _ := EncodeSnapValue(stop, snapURI("users", stop)); members[i] != want {
 			t.Errorf("record %d = %s, want %s", i, members[i], want)
 		}
 	}
 
 	// A value the Go reader would reject is never recorded.
 	for _, bad := range []string{"users/1700000300_0.snap", ""} {
-		if err := luaAddSnap.Run(ctx, rdb, []string{x.snapKey("users"), x.genKey("users")}, bad, "0").Err(); err == nil {
+		if err := luaAddSnap.Run(ctx, rdb, []string{x.snapKey("users"), x.deltaKey("users")}, bad).Err(); err == nil {
 			t.Errorf("an undecodable snap value %q was accepted", bad)
 		}
 	}
@@ -144,12 +164,77 @@ func TestSnapLiveIsTheHighestStop(t *testing.T) {
 	}
 }
 
+// TestAddSnapNeedsTheDeltaItStopsAt: a snapshot is saved some time after the
+// read that computed it, and is recorded only if the write it stops at is
+// still in the catalog's log. That one condition keeps three things from
+// coming back through a late save: a write that was removed, a catalog that
+// was deleted, and the old content of a catalog that was deleted and written
+// again.
+func TestAddSnapNeedsTheDeltaItStopsAt(t *testing.T) {
+	rdb, prefix := indexTestRedis(t)
+	x := New(rdb, prefix)
+	ctx := context.Background()
+	recorded := func() int64 { return rdb.ZCard(ctx, x.snapKey("users")).Val() }
+	add := func(stop TimeSeqID) {
+		t.Helper()
+		if err := x.AddSnap(ctx, "users", stop, snapURI("users", stop)); err != nil {
+			t.Fatalf("AddSnap %v: %v", stop, err)
+		}
+	}
+
+	first, second := write(t, x, "users", 1), write(t, x, "users", 2)
+
+	// A stop no write of the catalog has.
+	add(TimeSeqID{Timestamp: second.Timestamp + 3600, SeqID: 1})
+	if recorded() != 0 {
+		t.Fatal("a snapshot that stops at no write of the catalog was recorded")
+	}
+
+	// A read lists both writes; the newest is removed before its save lands.
+	if removed, err := x.RemoveDelta(ctx, "users", second); err != nil || !removed {
+		t.Fatalf("RemoveDelta = %v, %v", removed, err)
+	}
+	add(second)
+	if snap, _ := liveSnap(ctx, x, "users"); snap != nil {
+		t.Fatalf("a snapshot holding the removed write was recorded: %+v", snap)
+	}
+	// A read after the removal stops at the first write.
+	add(first)
+	if snap, err := liveSnap(ctx, x, "users"); err != nil || snap == nil || snap.StopTsSeq != first {
+		t.Fatalf("the live snapshot = %+v, %v; want the one at %v", snap, err, first)
+	}
+
+	// The catalog is deleted; the save of a read from before lands after.
+	if deleted, err := x.DeleteCatalog(ctx, "users"); err != nil || !deleted {
+		t.Fatalf("DeleteCatalog = %v, %v", deleted, err)
+	}
+	add(first)
+	if recorded() != 0 {
+		t.Fatal("a snapshot of the deleted catalog was recorded")
+	}
+
+	// Written again, the catalog has no write at any stop it had before.
+	again := write(t, x, "users", 3)
+	if again.Score() <= second.Score() {
+		t.Fatalf("the catalog written again got %v, not later than %v from before the delete", again, second)
+	}
+	add(first)
+	add(second)
+	if recorded() != 0 {
+		t.Fatal("a snapshot from before the delete was recorded in the catalog written again")
+	}
+	add(again)
+	if snap, err := liveSnap(ctx, x, "users"); err != nil || snap == nil || snap.StopTsSeq != again {
+		t.Fatalf("the live snapshot = %+v, %v; want the one at %v", snap, err, again)
+	}
+}
+
 // TestSnapScoresLikeTheDeltaItStopsAt: a snapshot stops at a delta, and the
 // read lists the deltas strictly after the snapshot's score. The two scores
 // are computed by the same Lua expression and must be the same number to the
 // last bit: a snapshot scored a hair lower would have the read apply its
-// last delta twice. Checked at the largest seq of a second, where a score
-// has the most digits.
+// last delta twice, and AddSnap would not find the delta it stops at.
+// Checked at the largest seq of a second, where a score has the most digits.
 func TestSnapScoresLikeTheDeltaItStopsAt(t *testing.T) {
 	rdb, prefix := indexTestRedis(t)
 	x := New(rdb, prefix)
@@ -159,11 +244,11 @@ func TestSnapScoresLikeTheDeltaItStopsAt(t *testing.T) {
 	if err := rdb.Set(ctx, x.allocKey("users"), "8589934590_999998", 0).Err(); err != nil {
 		t.Fatal(err)
 	}
-	stop, err := x.Notify(ctx, "users", "/", MergeTypeReplace, "oss://b/users/a.dat")
-	if err != nil || stop != (TimeSeqID{Timestamp: 8589934590, SeqID: 999999}) {
-		t.Fatalf("Notify = %v, %v; want 8589934590_999999", stop, err)
+	stop := write(t, x, "users", 1)
+	if stop != (TimeSeqID{Timestamp: 8589934590, SeqID: 999999}) {
+		t.Fatalf("Notify = %v; want 8589934590_999999", stop)
 	}
-	if err := x.AddSnap(ctx, "users", stop, "oss://b/users/"+stop.String()+".snap", ""); err != nil {
+	if err := x.AddSnap(ctx, "users", stop, snapURI("users", stop)); err != nil {
 		t.Fatal(err)
 	}
 	delta, err := rdb.ZRangeWithScores(ctx, x.deltaKey("users"), 0, -1).Result()
@@ -177,10 +262,7 @@ func TestSnapScoresLikeTheDeltaItStopsAt(t *testing.T) {
 	if l := x.List(ctx, "users"); l.Err != nil || l.Snap == nil || len(l.Deltas) != 0 {
 		t.Fatalf("List = %+v; want the snapshot and no delta after it", l)
 	}
-	next, err := x.Notify(ctx, "users", "/", MergeTypeReplace, "oss://b/users/b.dat")
-	if err != nil {
-		t.Fatal(err)
-	}
+	next := write(t, x, "users", 2)
 	if l := x.List(ctx, "users"); l.Err != nil || len(l.Deltas) != 1 || l.Deltas[0].TsSeq != next {
 		t.Fatalf("List after one more write = %+v; want exactly that write", l)
 	}
@@ -205,15 +287,11 @@ func TestIterateSnapsBatchBackup(t *testing.T) {
 	for catalog, stop := range stops {
 		older := TimeSeqID{Timestamp: stop.Timestamp - 60, SeqID: 1}
 		for _, s := range []TimeSeqID{stop, older} {
-			if err := x.AddSnap(ctx, catalog, s, "oss://b/"+catalog+"/"+s.String()+".snap", ""); err != nil {
-				t.Fatalf("AddSnap %s: %v", catalog, err)
-			}
+			record(t, x, catalog, s, snapURI(catalog, s))
 		}
 	}
 	// Other keys of the same catalogs are not snapshots.
-	if _, err := x.Notify(ctx, "users", "/", MergeTypeReplace, "oss://b/users/a.dat"); err != nil {
-		t.Fatal(err)
-	}
+	write(t, x, "users", 1)
 
 	all := make(map[string]SnapInfo)
 	if err := x.IterateSnaps(ctx, func(catalog string, snap SnapInfo) bool {
@@ -231,24 +309,19 @@ func TestIterateSnapsBatchBackup(t *testing.T) {
 			t.Errorf("missing catalog %q from IterateSnaps", catalog)
 			continue
 		}
-		if got.StopTsSeq != want || got.URI != "oss://b/"+catalog+"/"+want.String()+".snap" {
+		if got.StopTsSeq != want || got.URI != snapURI(catalog, want) {
 			t.Errorf("catalog %q: got %+v, want the live snapshot at %v", catalog, got, want)
 		}
 	}
 }
 
-// TestGetLatestSnapMissingReturnsNilNil covers the "no snap yet" path.
-func TestGetLatestSnapMissingReturnsNilNil(t *testing.T) {
+// TestListOfACatalogThatHasNothing covers the "no snapshot, no write" path.
+func TestListOfACatalogThatHasNothing(t *testing.T) {
 	rdb, prefix := indexTestRedis(t)
 	x := New(rdb, prefix)
 
-	ctx := context.Background()
-	got, err := x.GetLatestSnap(ctx, "never-written")
-	if err != nil {
-		t.Fatalf("expected nil error, got %v", err)
-	}
-	if got != nil {
-		t.Fatalf("expected nil SnapInfo, got %+v", got)
+	if l := x.List(context.Background(), "never-written"); l.Err != nil || l.Snap != nil || len(l.Deltas) != 0 {
+		t.Fatalf("List = %+v; want nothing and no error", l)
 	}
 }
 
@@ -263,9 +336,7 @@ func TestIterateSnapsEarlyStop(t *testing.T) {
 	for i := 0; i < 50; i++ {
 		cat := fmt.Sprintf("c%02d", i)
 		ts := TimeSeqID{Timestamp: 1700000000 + int64(i), SeqID: 1}
-		if err := x.AddSnap(ctx, cat, ts, "oss://b/"+ts.String()+".snap", ""); err != nil {
-			t.Fatalf("AddSnap %s: %v", cat, err)
-		}
+		record(t, x, cat, ts, snapURI(cat, ts))
 	}
 
 	var seen int
@@ -281,11 +352,10 @@ func TestIterateSnapsEarlyStop(t *testing.T) {
 	}
 }
 
-// TestDeleteCatalogDropsItsSnapshots: DeleteCatalog removes the delta log,
-// every snapshot record and the allocator, and moves the removal generation
-// on, so a snapshot computed before it cannot come back. A catalog with no
-// state is left alone, generation included.
-func TestDeleteCatalogDropsItsSnapshots(t *testing.T) {
+// TestDeleteCatalog: DeleteCatalog removes the delta log and every snapshot
+// record, and nothing of a catalog that holds nothing. The tsSeq allocator
+// stays, so that the catalog written again never repeats a tsSeq.
+func TestDeleteCatalog(t *testing.T) {
 	rdb, prefix := indexTestRedis(t)
 	x := New(rdb, prefix)
 	ctx := context.Background()
@@ -293,29 +363,27 @@ func TestDeleteCatalogDropsItsSnapshots(t *testing.T) {
 	if deleted, err := x.DeleteCatalog(ctx, "nobody"); err != nil || deleted {
 		t.Fatalf("DeleteCatalog of nothing = %v, %v", deleted, err)
 	}
-	if n := rdb.Exists(ctx, x.genKey("nobody")).Val(); n != 0 {
-		t.Fatal("a removal generation was minted for a catalog that holds nothing")
+	if keys := rdb.Keys(ctx, prefix+":*").Val(); len(keys) != 0 {
+		t.Fatalf("deleting a catalog that holds nothing left keys: %v", keys)
 	}
 
-	stop, err := x.Notify(ctx, "users", "/", MergeTypeReplace, "oss://b/users/a.dat")
-	if err != nil {
-		t.Fatal(err)
-	}
-	before := x.List(ctx, "users")
-	if err := x.AddSnap(ctx, "users", stop, "oss://b/users/"+stop.String()+".snap", before.RemoveGen); err != nil {
+	stop := write(t, x, "users", 1)
+	if err := x.AddSnap(ctx, "users", stop, snapURI("users", stop)); err != nil {
 		t.Fatal(err)
 	}
 	if deleted, err := x.DeleteCatalog(ctx, "users"); err != nil || !deleted {
 		t.Fatalf("DeleteCatalog = %v, %v", deleted, err)
 	}
-	if n := rdb.Exists(ctx, x.deltaKey("users"), x.snapKey("users"), x.allocKey("users")).Val(); n != 0 {
-		t.Fatalf("%d of the catalog's keys are left", n)
+	if n := rdb.Exists(ctx, x.deltaKey("users"), x.snapKey("users")).Val(); n != 0 {
+		t.Fatalf("%d of the catalog's log and snapshot keys are left", n)
 	}
-	// The read that listed before the delete saves its snapshot now.
-	if err := x.AddSnap(ctx, "users", stop, "oss://b/users/"+stop.String()+".snap", before.RemoveGen); err != nil {
-		t.Fatal(err)
+	if l := x.List(ctx, "users"); l.Err != nil || l.Snap != nil || len(l.Deltas) != 0 {
+		t.Fatalf("after the delete: %+v; want an empty catalog", l)
 	}
-	if l := x.List(ctx, "users"); l.Err != nil || l.Snap != nil || len(l.Deltas) != 0 || l.RemoveGen != "1" {
-		t.Fatalf("after the delete: %+v; want an empty catalog at generation 1", l)
+	if last := rdb.Get(ctx, x.allocKey("users")).Val(); last != stop.String() {
+		t.Fatalf("the allocator holds %q after the delete, want the last tsSeq issued, %s", last, stop)
+	}
+	if deleted, err := x.DeleteCatalog(ctx, "users"); err != nil || deleted {
+		t.Fatalf("a second DeleteCatalog = %v, %v; want nothing left to delete", deleted, err)
 	}
 }

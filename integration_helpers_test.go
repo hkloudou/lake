@@ -43,6 +43,13 @@ func (b presignBucket) Delete(ctx context.Context, path string) error {
 	return b.Storage.(storage.Deleter).Delete(ctx, path)
 }
 
+// liveSnap is the catalog's live snapshot as a read sees it: what List
+// returns with the deltas.
+func liveSnap(ctx context.Context, c *Client, catalog string) (*SnapInfo, error) {
+	l := c.idx.List(ctx, catalog)
+	return l.Snap, l.Err
+}
+
 // newMemClient wires a Client against the test Redis (DB 13, under a key
 // prefix of its own that is cleaned up afterwards) and one in-memory store.
 func newMemClient(t testing.TB, opts ...func(*option)) (*Client, *mem.Store, context.Context) {

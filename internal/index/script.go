@@ -2,8 +2,9 @@ package index
 
 import "github.com/redis/go-redis/v9"
 
-// Every index mutation and the atomic read are Lua scripts, dispatched by
-// go-redis's Script.Run (EVALSHA with EVAL fallback on a cold script cache).
+// The index steps that must see and change several keys at once are Lua
+// scripts, dispatched by go-redis's Script.Run (EVALSHA with EVAL fallback
+// on a cold script cache).
 // The two that read a tsSeq out of a value share snapScoreLua, the Lua mirror
 // of DecodeSnapValue (encoding.go).
 
@@ -81,23 +82,21 @@ redis.call("SET", dedupKey, member, "EX", dedupTTL)
 return {ts, seq}
 `
 
-// listScript reads the live snapshot, the removal generation and the deltas
-// past the snapshot in ONE atomic step: a Collect trimming absorbed entries
-// could otherwise pair a non-atomic read's old snapshot with an already
-// trimmed log. The live snapshot is the member of the snap zset with the
-// highest score.
-// KEYS[1] = snap zset, KEYS[2] = delta zset, KEYS[3] = removal generation.
-// Returns {snapValue|false, removeGen, [member, score, ...]}; the snap's
-// score goes from one reply into the next range as the string Redis gave, so
-// no Lua number formatting touches it.
+// listScript reads the live snapshot and the deltas past it in ONE atomic
+// step: a Collect trimming absorbed entries could otherwise pair a non-atomic
+// read's old snapshot with an already trimmed log. The live snapshot is the
+// member of the snap zset with the highest score.
+// KEYS[1] = snap zset, KEYS[2] = delta zset.
+// Returns {snapValue|false, [member, score, ...]}; the snap's score goes from
+// one reply into the next range as the string Redis gave, so no Lua number
+// formatting touches it.
 const listScript = `
 local top = redis.call("ZREVRANGE", KEYS[1], 0, 0, "WITHSCORES")
-local rg = redis.call("GET", KEYS[3]) or "0"
 local min = "-inf"
 if top[1] then
   min = "(" .. top[2]
 end
-return {top[1] or false, rg, redis.call("ZRANGEBYSCORE", KEYS[2], min, "+inf", "WITHSCORES")}
+return {top[1] or false, redis.call("ZRANGEBYSCORE", KEYS[2], min, "+inf", "WITHSCORES")}
 `
 
 // deadScript reads the live snapshot and one page each of what the catalog
@@ -129,65 +128,36 @@ return {top[1], cut,
 `
 
 // addSnapScript records a snapshot in the catalog's snap zset, scored by its
-// stop, if it was computed under the catalog's current removal generation: a
-// RemoveDelta or DeleteCatalog that interleaved between the read and this
-// save would otherwise be undone by a snapshot that still holds what was
-// removed. The live snapshot is whichever record scores highest, so a save
-// that lands late with an older stop is recorded and never read.
-// The score is computed here, by the expression notifyScript scores a delta
-// with, so a snapshot and the delta it stops at score bit-identically.
-// KEYS[1] = snap zset, KEYS[2] = removal generation; ARGV[1] = value,
-// ARGV[2] = the removal generation the snapshot was computed under.
+// stop, if the delta it stops at is still in the catalog's log.
+//
+// A snapshot is saved some time after the read that computed it. If the
+// catalog was deleted meanwhile, or the write the snapshot stops at was
+// removed, that delta is gone and the snapshot must not come back: recorded,
+// it would be read as the catalog's content. A catalog written again after a
+// delete has no entry at the old stop either, because the allocator never
+// issues a tsSeq twice.
+//
+// The live snapshot is whichever record scores highest, so a save that lands
+// late with an older stop is recorded and never read. The score is computed
+// here, by the expression notifyScript scores a delta with, so a snapshot
+// and the delta it stops at score bit-identically.
+// KEYS[1] = snap zset, KEYS[2] = delta zset; ARGV[1] = value.
 // Returns 1 if recorded.
 const addSnapScript = snapScoreLua + `
 local score = snap_score(ARGV[1])
 if not score then
   return redis.error_reply("undecodable snap value")
 end
-if (redis.call("GET", KEYS[2]) or "0") ~= ARGV[2] then
+if redis.call("ZCOUNT", KEYS[2], score, score) == 0 then
   return 0
 end
 redis.call("ZADD", KEYS[1], score, ARGV[1])
 return 1
 `
 
-// removeDeltaScript removes the one entry whose embedded tsSeq matches, and
-// bumps the catalog's removal generation first — Lua does not roll back, so
-// a failing INCR (hand-corrupted value) must fail while the delta is still
-// present. KEYS[1] = delta zset, KEYS[2] = removal generation; ARGV[1] =
-// score, ARGV[2] = tsSeq. Returns 1 if removed.
-const removeDeltaScript = `
-for _, m in ipairs(redis.call("ZRANGEBYSCORE", KEYS[1], ARGV[1], ARGV[1])) do
-  local ok, arr = pcall(cjson.decode, m)
-  if ok and type(arr) == "table" and arr[3] == ARGV[2] then
-    redis.call("INCR", KEYS[2])
-    redis.call("ZREM", KEYS[1], m)
-    return 1
-  end
-end
-return 0
-`
-
-// deleteCatalogScript drops a catalog's delta log, snapshot records and
-// allocator atomically, bumping the removal generation first (same reasoning
-// as removeDeltaScript; and bumped rather than deleted so a read in flight
-// cannot AddSnap its pre-delete snapshot back). A catalog with no state
-// returns 0 and mints nothing. KEYS[1] = snap zset, KEYS[2] = delta zset,
-// KEYS[3] = allocator key, KEYS[4] = removal generation.
-const deleteCatalogScript = `
-if redis.call("EXISTS", KEYS[1], KEYS[2], KEYS[3]) == 0 then
-  return 0
-end
-redis.call("INCR", KEYS[4])
-redis.call("DEL", KEYS[1], KEYS[2], KEYS[3])
-return 1
-`
-
 var (
-	luaNotify        = redis.NewScript(notifyScript)
-	luaList          = redis.NewScript(listScript)
-	luaDead          = redis.NewScript(deadScript)
-	luaAddSnap       = redis.NewScript(addSnapScript)
-	luaRemoveDelta   = redis.NewScript(removeDeltaScript)
-	luaDeleteCatalog = redis.NewScript(deleteCatalogScript)
+	luaNotify  = redis.NewScript(notifyScript)
+	luaList    = redis.NewScript(listScript)
+	luaDead    = redis.NewScript(deadScript)
+	luaAddSnap = redis.NewScript(addSnapScript)
 )

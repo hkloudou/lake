@@ -3,6 +3,7 @@ package index
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"time"
 )
 
@@ -33,46 +34,40 @@ func (x *Index) Notify(ctx context.Context, catalog, fieldPath string, mergeType
 }
 
 // AddSnap records a snapshot of the catalog as [tsSeq, uri], scored by its
-// stop — only when removeGen still matches the catalog's removal generation
-// (see addSnapScript). The record with the highest score is the live
-// snapshot, so one with an older stop is recorded and never read. A refusal
-// is a silent no-op, and the snapshot object just written is then named
-// nowhere.
-func (x *Index) AddSnap(ctx context.Context, catalog string, stop TimeSeqID, uri, removeGen string) error {
+// stop — only while the delta it stops at is still in the catalog's log (see
+// addSnapScript). The record with the highest score is the live snapshot, so
+// one with an older stop is recorded and never read. A refusal is a silent
+// no-op, and the snapshot object just written is then named nowhere.
+func (x *Index) AddSnap(ctx context.Context, catalog string, stop TimeSeqID, uri string) error {
 	val, err := EncodeSnapValue(stop, uri)
 	if err != nil {
 		return err
 	}
-	if removeGen == "" {
-		removeGen = "0"
-	}
-	return luaAddSnap.Run(ctx, x.rdb, []string{x.snapKey(catalog), x.genKey(catalog)}, val, removeGen).Err()
+	return luaAddSnap.Run(ctx, x.rdb, []string{x.snapKey(catalog), x.deltaKey(catalog)}, val).Err()
 }
 
-// RemoveDelta deletes the delta entry with the given tsSeq and bumps the
-// catalog's removal generation (see removeDeltaScript). The body object in
-// storage is untouched. Returns whether an entry was removed.
+// RemoveDelta deletes the delta entry with the given tsSeq: the one entry at
+// its score, since no two writes of a catalog share a tsSeq. The body object
+// in storage is untouched. Returns whether an entry was removed.
 func (x *Index) RemoveDelta(ctx context.Context, catalog string, tsSeq TimeSeqID) (bool, error) {
-	n, err := luaRemoveDelta.Run(ctx, x.rdb,
-		[]string{x.deltaKey(catalog), x.genKey(catalog)},
-		tsSeq.Score(), tsSeq.String(),
-	).Int64()
+	at := strconv.FormatFloat(tsSeq.Score(), 'f', -1, 64)
+	n, err := x.rdb.ZRemRangeByScore(ctx, x.deltaKey(catalog), at, at).Result()
 	if err != nil {
 		return false, fmt.Errorf("remove delta: %w", err)
 	}
-	return n == 1, nil
+	return n > 0, nil
 }
 
-// DeleteCatalog removes the catalog's delta log, snapshot records and
-// allocator and bumps its removal generation (see deleteCatalogScript).
-// Objects in storage are untouched. Returns whether the catalog had any
-// index state.
+// DeleteCatalog removes the catalog's delta log and snapshot records in one
+// step. Objects in storage are untouched. The tsSeq allocator stays and runs
+// out by its own TTL: while it is there, a catalog written again gets
+// tsSeqs later than any it had before, so a snapshot or a cached value of
+// the deleted catalog can never be taken for one of the new. Returns whether
+// the catalog had any index state.
 func (x *Index) DeleteCatalog(ctx context.Context, catalog string) (bool, error) {
-	n, err := luaDeleteCatalog.Run(ctx, x.rdb,
-		[]string{x.snapKey(catalog), x.deltaKey(catalog), x.allocKey(catalog), x.genKey(catalog)},
-	).Int64()
+	n, err := x.rdb.Del(ctx, x.snapKey(catalog), x.deltaKey(catalog)).Result()
 	if err != nil {
 		return false, fmt.Errorf("delete catalog: %w", err)
 	}
-	return n == 1, nil
+	return n > 0, nil
 }

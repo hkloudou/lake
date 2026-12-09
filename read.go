@@ -47,10 +47,10 @@ func (c *Client) readData(ctx context.Context, list *ListResult) ([]byte, error)
 	// mutate result while the save is still reading.
 	if c.snapProvider != "" && len(list.Entries) >= c.snapMinDeltas {
 		if _, busy := c.snapSaving.LoadOrStore(list.catalog, struct{}{}); !busy {
-			stop, gen, data := list.Entries[len(list.Entries)-1].TsSeq, list.removeGen, append([]byte(nil), result...)
+			stop, data := list.Entries[len(list.Entries)-1].TsSeq, append([]byte(nil), result...)
 			go func() {
 				defer c.snapSaving.Delete(list.catalog)
-				c.saveSnapshotAsync(list.catalog, stop, gen, data)
+				c.saveSnapshotAsync(list.catalog, stop, data)
 			}()
 		}
 	}

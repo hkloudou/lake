@@ -59,9 +59,7 @@ func TestNotifyMonotonicAcrossClockRegression_Redis(t *testing.T) {
 	// Snap-stop floor: even with the allocator key gone (expired), a write
 	// must sort strictly after the snapshot bound or it is unreadable.
 	stop := index.TimeSeqID{Timestamp: time.Now().Unix() + 7200, SeqID: 7}
-	if err := c.idx.AddSnap(ctx, "users2", stop, "mem://snaps/x", "0"); err != nil {
-		t.Fatal(err)
-	}
+	newHistory(t, c, store).snap("users2", -2*time.Hour, 7, `{}`, true)
 	writeDelta(t, c, store, "users2", "/", MergeTypeReplace, `{"n":2}`)
 	list2 := c.List(ctx, "users2")
 	if list2.Err != nil {
@@ -76,17 +74,17 @@ func TestNotifyMonotonicAcrossClockRegression_Redis(t *testing.T) {
 }
 
 // TestRemoveDeltaNoStateForMissingTarget_Redis: RemoveDelta on a nonexistent
-// catalog/tsSeq must be a pure no-op — a failed attempt must not
-// mint a permanent removal-generation field for a name that holds nothing (a
-// mistyped ops call must not grow Redis state per attempt).
+// catalog/tsSeq must be a pure no-op — a failed attempt must not leave
+// anything in Redis for a name that holds nothing (a mistyped ops call must
+// not grow Redis state per attempt).
 func TestRemoveDeltaNoStateForMissingTarget_Redis(t *testing.T) {
 	c, store, ctx := newMemClient(t)
 
 	if removed, err := c.RemoveDelta(ctx, "no-such-catalog", "1700000000_1"); err != nil || removed {
 		t.Fatalf("RemoveDelta(missing) = %v, %v; want false, nil", removed, err)
 	}
-	if n, err := c.rdb.Exists(ctx, c.idx.Prefix()+":rg:no-such-catalog").Result(); err != nil || n != 0 {
-		t.Fatalf("removal generation minted for a nonexistent catalog (exists=%v err=%v)", n, err)
+	if keys, err := c.rdb.Keys(ctx, c.idx.Prefix()+":*").Result(); err != nil || len(keys) != 0 {
+		t.Fatalf("a removal from a nonexistent catalog left keys: %v (err=%v)", keys, err)
 	}
 
 	// A real catalog with the WRONG tsSeq must also stay state-free.
@@ -94,8 +92,8 @@ func TestRemoveDeltaNoStateForMissingTarget_Redis(t *testing.T) {
 	if removed, err := c.RemoveDelta(ctx, "users", "1600000000_1"); err != nil || removed {
 		t.Fatalf("RemoveDelta(wrong tsSeq) = %v, %v; want false, nil", removed, err)
 	}
-	if n, _ := c.rdb.Exists(ctx, c.idx.Prefix()+":rg:users").Result(); n != 0 {
-		t.Fatal("removal generation minted for a wrong-tsSeq removal attempt")
+	if n := len(c.List(ctx, "users").Entries); n != 1 {
+		t.Fatalf("a removal with the wrong tsSeq changed the log: %d entries, want 1", n)
 	}
 
 	// And the real removal still works end to end.

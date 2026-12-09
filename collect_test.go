@@ -53,8 +53,9 @@ func (h *history) delta(catalog, bucket string, ago time.Duration) string {
 }
 
 // snap stores a snapshot object holding doc, with its stop at `ago` before
-// now, and returns its URI. With record it is also recorded in the index, as
-// a save does; the recorded snapshot with the latest stop is the live one.
+// now, and returns its URI. With record it is also put into the index where
+// a save records it; the recorded snapshot with the latest stop is the live
+// one.
 func (h *history) snap(catalog string, ago time.Duration, seq int64, doc string, record bool) string {
 	h.t.Helper()
 	ctx := context.Background()
@@ -65,7 +66,8 @@ func (h *history) snap(catalog string, ago time.Duration, seq int64, doc string,
 	}
 	uri := objkey.BuildURI("mem", "snaps", path)
 	if record {
-		if err := h.c.idx.AddSnap(ctx, catalog, stop, uri, "0"); err != nil {
+		member, _ := json.Marshal([2]string{stop.String(), uri})
+		if err := h.c.rdb.ZAdd(ctx, h.c.idx.Prefix()+":s:"+catalog, redis.Z{Score: stop.Score(), Member: string(member)}).Err(); err != nil {
 			h.t.Fatal(err)
 		}
 	}
@@ -154,8 +156,8 @@ func TestCollect_Redis(t *testing.T) {
 		t.Fatalf("before: read = %s, want %s", got, want)
 	}
 	// That read saves a new snapshot, which stops at the fresh write.
-	waitFor(func() bool { s, _ := c.idx.GetLatestSnap(ctx, catalog); return s != nil && s.URI != live })
-	newLive, _ := c.idx.GetLatestSnap(ctx, catalog)
+	waitFor(func() bool { s, _ := liveSnap(ctx, c, catalog); return s != nil && s.URI != live })
+	newLive, _ := liveSnap(ctx, c, catalog)
 
 	// The live snapshot stops at the fresh write, so the cut is one hour
 	// before now: the objects from two and three hours ago are dead, the
@@ -322,7 +324,7 @@ func TestCollect_AReadThatLosesAnObjectFailsWhole(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "load deltas") {
 		t.Fatalf("the early read = %q, %v; want it to fail on the collected deltas", got, err)
 	}
-	if snap, _ := c.idx.GetLatestSnap(ctx, "users"); snap == nil || snap.URI != live {
+	if snap, _ := liveSnap(ctx, c, "users"); snap == nil || snap.URI != live {
 		t.Fatalf("the failed read changed the live snapshot: %+v", snap)
 	}
 	if got, err := ReadString(ctx, c.List(ctx, "users")); err != nil || got != `{"k1":1,"k2":2,"k3":3}` {
@@ -571,7 +573,7 @@ func TestCollect_RealWritesStayReadable_Redis(t *testing.T) {
 		}
 		stop := list.Entries[len(list.Entries)-1].TsSeq
 		var snap *SnapInfo
-		if !waitFor(func() bool { snap, _ = c.idx.GetLatestSnap(ctx, catalog); return snap != nil && snap.StopTsSeq == stop }) {
+		if !waitFor(func() bool { snap, _ = liveSnap(ctx, c, catalog); return snap != nil && snap.StopTsSeq == stop }) {
 			t.Fatal("the read's snapshot was not published")
 		}
 		return snap

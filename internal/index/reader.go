@@ -30,14 +30,12 @@ type DeltaInfo struct {
 	Body      []byte // populated lazily by readers
 }
 
-// Listing is one atomic observation of a catalog: the live snapshot, the
-// deltas past it, and the removal generation ("0" until the first
-// RemoveDelta) that AddSnap later compares against.
+// Listing is one atomic observation of a catalog: the live snapshot and the
+// deltas past it.
 type Listing struct {
-	Snap      *SnapInfo
-	Deltas    []DeltaInfo
-	RemoveGen string
-	Err       error
+	Snap   *SnapInfo
+	Deltas []DeltaInfo
+	Err    error
 }
 
 // List reads the catalog in one atomic Lua call (see listScript).
@@ -46,7 +44,7 @@ func (x *Index) List(ctx context.Context, catalog string) Listing {
 }
 
 func (x *Index) listKeys(catalog string) []string {
-	return []string{x.snapKey(catalog), x.deltaKey(catalog), x.genKey(catalog)}
+	return []string{x.snapKey(catalog), x.deltaKey(catalog)}
 }
 
 // BatchList runs listScript for many catalogs in one pipelined round-trip.
@@ -85,7 +83,7 @@ func parseListing(cmd *redis.Cmd) Listing {
 	if err != nil {
 		return Listing{Err: fmt.Errorf("list: %w", err)}
 	}
-	if len(arr) != 3 {
+	if len(arr) != 2 {
 		return Listing{Err: fmt.Errorf("list: unexpected reply %v", arr)}
 	}
 	var l Listing
@@ -96,8 +94,7 @@ func parseListing(cmd *redis.Cmd) Listing {
 		}
 		l.Snap = &SnapInfo{StopTsSeq: stop, URI: uri}
 	}
-	l.RemoveGen, _ = arr[1].(string)
-	flat, _ := arr[2].([]any)
+	flat, _ := arr[1].([]any)
 	if len(flat)%2 != 0 {
 		return Listing{Err: fmt.Errorf("list: odd WITHSCORES reply length %d", len(flat))}
 	}
@@ -116,20 +113,6 @@ func parseListing(cmd *redis.Cmd) Listing {
 		l.Deltas = append(l.Deltas, *d)
 	}
 	return l
-}
-
-// GetLatestSnap reads the catalog's live snapshot alone (nil if none): the
-// record with the highest score.
-func (x *Index) GetLatestSnap(ctx context.Context, catalog string) (*SnapInfo, error) {
-	top, err := x.rdb.ZRevRange(ctx, x.snapKey(catalog), 0, 0).Result()
-	if err != nil || len(top) == 0 {
-		return nil, err
-	}
-	stop, uri, err := DecodeSnapValue(top[0])
-	if err != nil {
-		return nil, err
-	}
-	return &SnapInfo{StopTsSeq: stop, URI: uri}, nil
 }
 
 // SnapEntry is one snapshot record of a catalog, as its zset holds it.
