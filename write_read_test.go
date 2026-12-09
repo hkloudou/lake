@@ -83,7 +83,7 @@ func TestReadBytesMutationDoesNotCorruptSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse snap URI %q: %v", snap.URI, err)
 	}
-	data, err := store.Bucket("snaps").Get(ctx, "users", path)
+	data, err := store.Bucket("snaps").Get(ctx, path)
 	if err != nil {
 		t.Fatalf("fetch snap object: %v", err)
 	}

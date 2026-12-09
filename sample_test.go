@@ -91,7 +91,7 @@ func TestInputsVersion(t *testing.T) {
 	shared := &ListResult{catalog: "_common/c42/profile"}
 
 	got := inputsVersion([]*ListResult{withDeltas, shared})
-	if want := "A/c42/orders@1700000000_5#0,_common/c42/profile@0#0"; got != want {
+	if want := "A/c42/orders@1700000000_5#0,_common/c42/profile@0_0#0"; got != want {
 		t.Fatalf("version = %q, want %q", got, want)
 	}
 	absorbed := own(ListResult{LatestSnap: &index.SnapInfo{StopTsSeq: ts}})

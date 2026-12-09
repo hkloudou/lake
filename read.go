@@ -26,9 +26,9 @@ func (c *Client) readData(ctx context.Context, list *ListResult) ([]byte, error)
 		wg      sync.WaitGroup
 	)
 	if list.LatestSnap != nil {
-		wg.Go(func() { base, baseErr = c.fetchURI(ctx, storage.Snap, list.catalog, list.LatestSnap.URI) })
+		wg.Go(func() { base, baseErr = c.fetchURI(ctx, storage.Snap, list.LatestSnap.URI) })
 	}
-	deltaErr := c.fillBodies(ctx, list.catalog, list.Entries)
+	deltaErr := c.fillBodies(ctx, list.Entries)
 	wg.Wait()
 	if baseErr != nil {
 		return nil, fmt.Errorf("load snapshot: %w", baseErr)
@@ -59,7 +59,7 @@ func (c *Client) readData(ctx context.Context, list *ListResult) ([]byte, error)
 
 // fillBodies loads every delta Body not yet loaded, up to 10 at a time,
 // stopping at the first failure.
-func (c *Client) fillBodies(ctx context.Context, catalog string, deltas []index.DeltaInfo) error {
+func (c *Client) fillBodies(ctx context.Context, deltas []index.DeltaInfo) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var (
@@ -79,7 +79,7 @@ func (c *Client) fillBodies(ctx context.Context, catalog string, deltas []index.
 		}
 		wg.Go(func() {
 			defer func() { <-sem }()
-			if err := c.fetchDelta(ctx, catalog, d); err != nil {
+			if err := c.fetchDelta(ctx, d); err != nil {
 				once.Do(func() { first = err; cancel() })
 			}
 		})
@@ -93,8 +93,8 @@ func (c *Client) fillBodies(ctx context.Context, catalog string, deltas []index.
 
 // fetchDelta loads one body. A 0-byte object is an error in its own words:
 // the client uploaded nothing, and reads would otherwise refetch it forever.
-func (c *Client) fetchDelta(ctx context.Context, catalog string, d *index.DeltaInfo) error {
-	data, err := c.fetchURI(ctx, storage.Delta, catalog, d.URI)
+func (c *Client) fetchDelta(ctx context.Context, d *index.DeltaInfo) error {
+	data, err := c.fetchURI(ctx, storage.Delta, d.URI)
 	if err != nil {
 		return fmt.Errorf("load delta %s: %w", d.TsSeq, err)
 	}
@@ -106,7 +106,15 @@ func (c *Client) fetchDelta(ctx context.Context, catalog string, d *index.DeltaI
 }
 
 // fetchURI resolves provider://bucket/path through the Resolver and fetches it.
-func (c *Client) fetchURI(ctx context.Context, kind storage.Kind, catalog, uri string) ([]byte, error) {
+// It runs on goroutines readData started, where the caller's own recover
+// cannot reach it, so a panic in the Resolver or the backend is returned as
+// the read's error instead of ending the process.
+func (c *Client) fetchURI(ctx context.Context, kind storage.Kind, uri string) (data []byte, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("storage panicked fetching %s: %v", uri, r)
+		}
+	}()
 	provider, bucket, path, err := objkey.ParseURI(uri)
 	if err != nil {
 		return nil, err
@@ -115,5 +123,5 @@ func (c *Client) fetchURI(ctx context.Context, kind storage.Kind, catalog, uri s
 	if err != nil {
 		return nil, err
 	}
-	return st.Get(ctx, catalog, path)
+	return st.Get(ctx, path)
 }

@@ -21,7 +21,7 @@ type countingStore struct {
 
 func newCountingStore() *countingStore { return &countingStore{data: map[string][]byte{}} }
 
-func (s *countingStore) Get(_ context.Context, _, path string) ([]byte, error) {
+func (s *countingStore) Get(_ context.Context, path string) ([]byte, error) {
 	s.gets.Add(1)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -32,7 +32,7 @@ func (s *countingStore) Get(_ context.Context, _, path string) ([]byte, error) {
 	return append([]byte(nil), v...), nil
 }
 
-func (s *countingStore) Put(_ context.Context, _, path string, data []byte) error {
+func (s *countingStore) Put(_ context.Context, path string, data []byte) error {
 	s.puts.Add(1)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -43,7 +43,7 @@ func (s *countingStore) Put(_ context.Context, _, path string, data []byte) erro
 // presignStore adds presign capability to countingStore.
 type presignStore struct{ *countingStore }
 
-func (presignStore) PresignPut(context.Context, string, string, storage.PresignOptions) (storage.PresignedUpload, error) {
+func (presignStore) PresignPut(context.Context, string, storage.PresignOptions) (storage.PresignedUpload, error) {
 	return storage.PresignedUpload{URL: "x://upload", Method: "PUT"}, nil
 }
 
@@ -84,13 +84,13 @@ func TestWrap_WriteThroughWarmsCache(t *testing.T) {
 	w := Wrap("oss|snaps", base, newMapCache())
 	ctx := context.Background()
 
-	if err := w.Put(ctx, "users", "ab/cd/100.snap", []byte(`{"a":1}`)); err != nil {
+	if err := w.Put(ctx, "ab/cd/100.snap", []byte(`{"a":1}`)); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
 	if got := base.puts.Load(); got != 1 {
 		t.Fatalf("backend puts = %d, want 1", got)
 	}
-	got, err := w.Get(ctx, "users", "ab/cd/100.snap")
+	got, err := w.Get(ctx, "ab/cd/100.snap")
 	if err != nil || string(got) != `{"a":1}` {
 		t.Fatalf("Get = %s, %v; want {\"a\":1}", got, err)
 	}
@@ -104,12 +104,12 @@ func TestWrap_WriteThroughWarmsCache(t *testing.T) {
 func TestWrap_ReadThroughCachesMiss(t *testing.T) {
 	base := newCountingStore()
 	ctx := context.Background()
-	if err := base.Put(ctx, "users", "ab/cd/d.dat", []byte(`{"b":2}`)); err != nil {
+	if err := base.Put(ctx, "ab/cd/d.dat", []byte(`{"b":2}`)); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 	w := Wrap("oss|data", base, newMapCache())
 	for i := 0; i < 3; i++ {
-		if got, err := w.Get(ctx, "users", "ab/cd/d.dat"); err != nil || string(got) != `{"b":2}` {
+		if got, err := w.Get(ctx, "ab/cd/d.dat"); err != nil || string(got) != `{"b":2}` {
 			t.Fatalf("Get #%d = %s, %v; want {\"b\":2}", i, got, err)
 		}
 	}

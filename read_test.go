@@ -16,7 +16,7 @@ func TestFillDeltasBody_CanceledContextDoesNotHang(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- c.fillBodies(ctx, "users", []index.DeltaInfo{{
+		done <- c.fillBodies(ctx, []index.DeltaInfo{{
 			TsSeq: index.TimeSeqID{Timestamp: 1700000000, SeqID: 1},
 			URI:   "mem://data/missing.dat",
 		}})

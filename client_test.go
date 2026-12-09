@@ -77,14 +77,15 @@ func TestNewUsesTheFixedKeyPrefix(t *testing.T) {
 	}
 }
 
-// TestNewPanicsOnNilArguments: a missing index Redis or Resolver is a
-// programmer error, reported at construction.
+// TestNewPanicsOnNilArguments: a missing index Redis, Resolver or sample-cache
+// Redis is a programmer error, reported at construction.
 func TestNewPanicsOnNilArguments(t *testing.T) {
 	rdb := redis.NewClient(&redis.Options{Addr: unreachableRedis})
 	t.Cleanup(func() { _ = rdb.Close() })
 	for name, fn := range map[string]func(){
-		"nil redis":    func() { New(nil, memResolver()) },
-		"nil resolver": func() { New(rdb, nil) },
+		"nil redis":              func() { New(nil, memResolver()) },
+		"nil resolver":           func() { New(rdb, nil) },
+		"nil sample cache redis": func() { WithSampleCacheRedis(nil) },
 	} {
 		func() {
 			defer func() {

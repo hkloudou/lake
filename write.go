@@ -107,7 +107,7 @@ func NewWriteHandle(ctx context.Context, req WriteRequest, resolve storage.Resol
 		return nil, fmt.Errorf("generate uuid: %w", err)
 	}
 	key := objkey.DeltaPath(req.Catalog, uuid)
-	upload, err := presigner.PresignPut(ctx, req.Catalog, key, storage.PresignOptions{
+	upload, err := presigner.PresignPut(ctx, key, storage.PresignOptions{
 		TTL:         o.ttl,
 		ContentType: o.contentType,
 		UserMetadata: map[string]string{

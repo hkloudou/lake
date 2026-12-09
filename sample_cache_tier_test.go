@@ -39,7 +39,7 @@ func TestCacheTier_Redis(t *testing.T) {
 	store := mem.New()
 	wrapped := cached.Wrap(snapNS, store.Bucket("snaps"), cached.NewRedisCache(cache, time.Hour))
 	snapPath := "ab/cd/100.snap"
-	if err := wrapped.Put(ctx, "users", snapPath, []byte(`{"a":1}`)); err != nil {
+	if err := wrapped.Put(ctx, snapPath, []byte(`{"a":1}`)); err != nil {
 		t.Fatalf("snap Put: %v", err)
 	}
 

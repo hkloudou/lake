@@ -1,8 +1,11 @@
 package lake
 
 import (
+	"context"
 	"strings"
 	"testing"
+
+	"github.com/hkloudou/lake/v3/storage"
 )
 
 // TestPoisonBodyFailsLoudly_Redis pins the contract for a body Lake never
@@ -52,5 +55,23 @@ func TestPoisonBodyFailsLoudly_Redis(t *testing.T) {
 	}
 	if got != "{}" {
 		t.Fatalf("read after RemoveDelta = %q, want empty document", got)
+	}
+}
+
+type panickingStore struct{ storage.Storage }
+
+func (panickingStore) Get(context.Context, string) ([]byte, error) { panic("backend boom") }
+
+// TestReadStoragePanicIsReturned_Redis: bodies are fetched on goroutines the
+// read started, where the caller's recover cannot reach them. A panic in a
+// storage backend must come back as the read's error, not end the process.
+func TestReadStoragePanicIsReturned_Redis(t *testing.T) {
+	c, store, ctx := newMemClient(t)
+	writeDelta(t, c, store, "users", "/", MergeTypeReplace, `{"a":1}`)
+	c.resolve = func(storage.Kind, string, string) (storage.Storage, error) { return panickingStore{}, nil }
+
+	_, err := ReadString(ctx, c.List(ctx, "users"))
+	if err == nil || !strings.Contains(err.Error(), "storage panicked") || !strings.Contains(err.Error(), "backend boom") {
+		t.Fatalf("read = %v, want the backend's panic as an error", err)
 	}
 }

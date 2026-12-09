@@ -179,9 +179,9 @@ func TestNewWriteHandle_ZeroTTLUsesDefaultTTL(t *testing.T) {
 // ttlRecorder is a presign-capable Storage that records the TTL it is asked for.
 type ttlRecorder struct{ ttl *time.Duration }
 
-func (ttlRecorder) Get(context.Context, string, string) ([]byte, error) { return nil, nil }
-func (ttlRecorder) Put(context.Context, string, string, []byte) error   { return nil }
-func (r ttlRecorder) PresignPut(_ context.Context, _, _ string, o storage.PresignOptions) (storage.PresignedUpload, error) {
+func (ttlRecorder) Get(context.Context, string) ([]byte, error) { return nil, nil }
+func (ttlRecorder) Put(context.Context, string, []byte) error   { return nil }
+func (r ttlRecorder) PresignPut(_ context.Context, _ string, o storage.PresignOptions) (storage.PresignedUpload, error) {
 	*r.ttl = o.TTL
 	return storage.PresignedUpload{URL: "x://upload", Method: "PUT"}, nil
 }

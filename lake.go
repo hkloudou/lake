@@ -107,8 +107,11 @@ func WithSnapMinDeltas(n int) func(*option) {
 }
 
 // WithSampleCacheRedis routes the sample memo hashes ("lake3:m:*") to a
-// separate, evictable Redis. Defaults to the index Redis.
+// separate, evictable Redis. Defaults to the index Redis. Panics on nil.
 func WithSampleCacheRedis(rdb *redis.Client) func(*option) {
+	if rdb == nil {
+		panic("lake: WithSampleCacheRedis requires a *redis.Client")
+	}
 	return func(o *option) { o.sampleRdb = rdb }
 }
 

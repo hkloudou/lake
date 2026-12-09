@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -226,6 +227,34 @@ func TestBatchSample_SharedInputReadConcurrently_Redis(t *testing.T) {
 // TestSampleLoaderErrorIsReturnedAndNotCached_Redis: the caller gets the
 // loader's own error (errors.Is works), nothing is written to the memo, and
 // the next call runs the loader again.
+// TestBatchSample_LoaderPanicIsThatKeysError_Redis: the loader runs on a
+// goroutine Batch started, where the caller's recover cannot reach it. A
+// panic there must come back as that key's error: it does not end the
+// process, does not fail the other keys, and is never cached.
+func TestBatchSample_LoaderPanicIsThatKeysError_Redis(t *testing.T) {
+	c, _, ctx := newMemClient(t)
+	var runs atomic.Int32
+	s := NewSampler("panics", oneCatalog, func(_ context.Context, key string, _ []*ListResult) (string, error) {
+		if key == "bad" {
+			runs.Add(1)
+			panic("boom")
+		}
+		return "ok:" + key, nil
+	})
+	for range 2 {
+		out := s.Batch(ctx, c, []string{"good", "bad"})
+		if r := out["good"]; r == nil || r.Err != nil || r.Value != "ok:good" {
+			t.Errorf("good = %+v", r)
+		}
+		if r := out["bad"]; r == nil || r.Err == nil || !strings.Contains(r.Err.Error(), "loader panicked: boom") {
+			t.Errorf("bad = %+v, want the panic as an error", r)
+		}
+	}
+	if got := runs.Load(); got != 2 {
+		t.Errorf("the panicking loader ran %d times, want 2 (a failure is never cached)", got)
+	}
+}
+
 func TestSampleLoaderErrorIsReturnedAndNotCached_Redis(t *testing.T) {
 	c, _, ctx := newMemClient(t)
 	sentinel := errors.New("db down")

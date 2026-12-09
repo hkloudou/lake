@@ -13,24 +13,21 @@ import (
 )
 
 // Storage is a bucket-scoped object store. A Resolver has already bound it to
-// one (provider, bucket), so methods take only (catalog, path):
-//
-//   - path    the object key within the bucket. It fully locates the object
-//     and is exactly what Lake records in each delta's URI
-//     (provider://bucket/path), so the URI is a portable locator.
-//   - catalog the owning catalog, passed as context (per-catalog lifecycle
-//     rules, metrics, object tagging). A backend need NOT use it to
-//     locate — path already does that — and may ignore it.
+// one (provider, bucket), so methods take only the path: the object key
+// within the bucket. It fully locates the object and is exactly what Lake
+// records in each delta's URI (provider://bucket/path), so the URI is a
+// portable locator. Every path is the owning catalog's name, "/", and a file
+// name.
 type Storage interface {
-	Get(ctx context.Context, catalog, path string) ([]byte, error)
-	Put(ctx context.Context, catalog, path string, data []byte) error
+	Get(ctx context.Context, path string) ([]byte, error)
+	Put(ctx context.Context, path string, data []byte) error
 }
 
 // Presigner is an optional capability: a Storage that can mint an HTTP-signed
 // URL for a direct client upload. The OSS backend implements it; the memory
 // backend does not, and NewWriteHandle returns ErrPresignNotSupported for it.
 type Presigner interface {
-	PresignPut(ctx context.Context, catalog, path string, opts PresignOptions) (PresignedUpload, error)
+	PresignPut(ctx context.Context, path string, opts PresignOptions) (PresignedUpload, error)
 }
 
 // Kind tells a Resolver which class of object Lake is about to access, so it can

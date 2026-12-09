@@ -63,7 +63,7 @@ func (c *Client) saveSnapshot(ctx context.Context, catalog string, stop index.Ti
 	if err != nil {
 		return "", fmt.Errorf("resolve snap target: %w", err)
 	}
-	if err := st.Put(ctx, catalog, path, data); err != nil {
+	if err := st.Put(ctx, path, data); err != nil {
 		return "", fmt.Errorf("save snapshot: %w", err)
 	}
 	uri = objkey.BuildURI(c.snapProvider, c.snapBucket, path)

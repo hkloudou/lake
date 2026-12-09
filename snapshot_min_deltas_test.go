@@ -14,9 +14,9 @@ type countingStore struct {
 	puts *atomic.Int32
 }
 
-func (s countingStore) Put(ctx context.Context, catalog, path string, data []byte) error {
+func (s countingStore) Put(ctx context.Context, path string, data []byte) error {
 	s.puts.Add(1)
-	return s.Storage.Put(ctx, catalog, path, data)
+	return s.Storage.Put(ctx, path, data)
 }
 
 // TestWithSnapMinDeltas_Redis: with a threshold of 3, reads that see 1 or 2

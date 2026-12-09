@@ -16,9 +16,9 @@ type cachedStorage struct {
 
 // Get is read-through: a cache hit skips the backend; a miss loads from the
 // backend and stores the result.
-func (s cachedStorage) Get(ctx context.Context, catalog, path string) ([]byte, error) {
+func (s cachedStorage) Get(ctx context.Context, path string) ([]byte, error) {
 	return s.cache.Take(ctx, s.namespace, path, func() ([]byte, error) {
-		return s.base.Get(ctx, catalog, path)
+		return s.base.Get(ctx, path)
 	})
 }
 
@@ -26,8 +26,8 @@ func (s cachedStorage) Get(ctx context.Context, catalog, path string) ([]byte, e
 // (write-through). This is what lets the next reader of a just-saved snapshot
 // hit the cache instead of paying a cold backend round-trip. The warm is
 // best-effort: a cache-write failure never fails the Put.
-func (s cachedStorage) Put(ctx context.Context, catalog, path string, data []byte) error {
-	if err := s.base.Put(ctx, catalog, path, data); err != nil {
+func (s cachedStorage) Put(ctx context.Context, path string, data []byte) error {
+	if err := s.base.Put(ctx, path, data); err != nil {
 		return err
 	}
 	_ = s.cache.Set(ctx, s.namespace, path, data)
@@ -42,8 +42,8 @@ type cachedPresignStorage struct {
 	presigner storage.Presigner
 }
 
-func (s cachedPresignStorage) PresignPut(ctx context.Context, catalog, path string, opts storage.PresignOptions) (storage.PresignedUpload, error) {
-	return s.presigner.PresignPut(ctx, catalog, path, opts)
+func (s cachedPresignStorage) PresignPut(ctx context.Context, path string, opts storage.PresignOptions) (storage.PresignedUpload, error) {
+	return s.presigner.PresignPut(ctx, path, opts)
 }
 
 // Wrap decorates base with read-through (Get) and write-through (Put) caching

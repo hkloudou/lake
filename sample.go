@@ -35,9 +35,9 @@ type SampleKey interface {
 //
 // The value is memoised in the Redis hash "lake3:m:<indicator>", one field
 // per key. It is a cache: if that Redis is unreachable the loader simply
-// runs, and a loader error is returned as it is and never cached. Lake has no
-// invalidation call — when the loader's logic changes, delete that hash or
-// give the Sampler a new indicator.
+// runs, and a loader error — or panic, reported as an error — is returned and
+// never cached. Lake has no invalidation call — when the loader's logic
+// changes, delete that hash or give the Sampler a new indicator.
 type Sampler[K SampleKey, T any] struct {
 	indicator string
 	names     func(K) []string
@@ -195,7 +195,7 @@ func (s *Sampler[K, T]) loadAndCache(ctx context.Context, c *Client, j *sampleJo
 			cp.Entries = slices.Clone(l.Entries)
 			in[i] = &cp
 		}
-		v, err := s.loader(ctx, j.key, in)
+		v, err := s.load(ctx, j.key, in)
 		if err != nil {
 			return "", err
 		}
@@ -213,6 +213,18 @@ func (s *Sampler[K, T]) loadAndCache(ctx context.Context, c *Client, j *sampleJo
 		err = json.Unmarshal([]byte(raw), &memo)
 	}
 	return memo.Data, err
+}
+
+// load calls the loader. The loader runs on a goroutine Batch started, where
+// the caller's own recover cannot reach it, so a panic in it is returned as
+// the key's error instead of ending the process.
+func (s *Sampler[K, T]) load(ctx context.Context, key K, in []*ListResult) (v T, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("lake: sampler %q loader panicked: %v", s.indicator, r)
+		}
+	}()
+	return s.loader(ctx, key, in)
 }
 
 // sampleField checks a key and renders it as its memo hash field: the JSON

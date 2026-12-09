@@ -140,7 +140,7 @@ func TestRemoveDeltaSnapshotPathIsolation_Redis(t *testing.T) {
 		t.Fatalf("pointer = %+v (err=%v), want the fresh generation's %s", snap, err, freshURI)
 	}
 	_, _, path, _ := objkey.ParseURI(snap.URI)
-	if data, _ := store.Bucket("snaps").Get(ctx, "users", path); string(data) != `{"fresh":true}` {
+	if data, _ := store.Bucket("snaps").Get(ctx, path); string(data) != `{"fresh":true}` {
 		t.Fatalf("pointer object overwritten by the stale generation: %s", data)
 	}
 }

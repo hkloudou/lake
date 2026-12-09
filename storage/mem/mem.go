@@ -28,9 +28,7 @@ type view struct {
 
 func (v *view) key(path string) string { return v.bucket + "/" + path }
 
-// Get / Put ignore catalog (path locates fully); it is part of the contract
-// only as backend context.
-func (v *view) Get(_ context.Context, _ /*catalog*/, path string) ([]byte, error) {
+func (v *view) Get(_ context.Context, path string) ([]byte, error) {
 	v.s.mu.RLock()
 	data, ok := v.s.m[v.key(path)]
 	v.s.mu.RUnlock()
@@ -40,7 +38,7 @@ func (v *view) Get(_ context.Context, _ /*catalog*/, path string) ([]byte, error
 	return append([]byte(nil), data...), nil
 }
 
-func (v *view) Put(_ context.Context, _ /*catalog*/, path string, data []byte) error {
+func (v *view) Put(_ context.Context, path string, data []byte) error {
 	cp := append([]byte(nil), data...)
 	v.s.mu.Lock()
 	v.s.m[v.key(path)] = cp

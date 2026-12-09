@@ -14,22 +14,28 @@ import (
 type ListResult struct {
 	client     *Client
 	catalog    string
-	removeGen  string // removal generation at list time; guards snapshot saves and sample writes
+	removeGen  string // removal generation at list time; guards snapshot saves, part of a sample's version
 	LatestSnap *index.SnapInfo
 	Entries    []index.DeltaInfo
 	Err        error
 }
 
-// LastUpdated is the score of the most recent observable change.
-func (m ListResult) LastUpdated() float64 {
+// last is the tsSeq of the most recent change this list observed: the newest
+// delta, else the snapshot's stop, else the zero tsSeq "0_0".
+func (m ListResult) last() index.TimeSeqID {
 	if n := len(m.Entries); n > 0 {
-		return m.Entries[n-1].Score
+		return m.Entries[n-1].TsSeq
 	}
 	if m.LatestSnap != nil {
-		return m.LatestSnap.Score()
+		return m.LatestSnap.StopTsSeq
 	}
-	return 0
+	return index.TimeSeqID{}
 }
+
+// LastUpdated is the score of the most recent observable change; its whole
+// part is that change's Unix time in seconds. It is the same tsSeq a Sampler
+// compares to decide whether a cached value is still current.
+func (m ListResult) LastUpdated() float64 { return m.last().Score() }
 
 // Exist reports whether the catalog has any persisted state.
 func (m ListResult) Exist() bool { return m.LatestSnap != nil || len(m.Entries) > 0 }
@@ -44,18 +50,10 @@ func (m ListResult) RemoveGen() string {
 	return m.removeGen
 }
 
-// version identifies the state this list observed: its newest tsSeq and its
-// removal generation. A snapshot absorbing the deltas leaves it unchanged; a
-// write, a RemoveDelta or a DeleteCatalog changes it.
-func (m ListResult) version() string {
-	last := "0"
-	if n := len(m.Entries); n > 0 {
-		last = m.Entries[n-1].TsSeq.String()
-	} else if m.LatestSnap != nil {
-		last = m.LatestSnap.StopTsSeq.String()
-	}
-	return last + "#" + m.RemoveGen()
-}
+// version identifies the state this list observed: when it was last updated
+// (as a tsSeq) and its removal generation. A snapshot absorbing the deltas
+// leaves it unchanged; a write, a RemoveDelta or a DeleteCatalog changes it.
+func (m ListResult) version() string { return m.last().String() + "#" + m.RemoveGen() }
 
 // List reads the catalog's snap pointer and the deltas past it in one atomic
 // Redis op (so an operator trimming absorbed entries can never race a read).

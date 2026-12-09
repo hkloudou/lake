@@ -17,7 +17,7 @@ func TestPresignPut_ForbidsOverwrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	up, err := c.Bucket("bkt").(storage.Presigner).PresignPut(context.Background(), "users", "users/x.dat",
+	up, err := c.Bucket("bkt").(storage.Presigner).PresignPut(context.Background(), "users/x.dat",
 		storage.PresignOptions{UserMetadata: map[string]string{"catalog": "users"}})
 	if err != nil {
 		t.Fatal(err)

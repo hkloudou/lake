@@ -27,14 +27,14 @@ func upload(store *mem.Store, h *WriteHandle, body string) error {
 	if err != nil {
 		return err
 	}
-	return store.Bucket(bucket).Put(context.Background(), h.Catalog, key, []byte(body))
+	return store.Bucket(bucket).Put(context.Background(), key, []byte(body))
 }
 
 // presignBucket wraps a mem bucket with a dummy presigner so NewWriteHandle works
 // against the in-memory backend in tests (the "upload" is a direct Put).
 type presignBucket struct{ storage.Storage }
 
-func (presignBucket) PresignPut(context.Context, string, string, storage.PresignOptions) (storage.PresignedUpload, error) {
+func (presignBucket) PresignPut(context.Context, string, storage.PresignOptions) (storage.PresignedUpload, error) {
 	return storage.PresignedUpload{URL: "mem://upload", Method: "PUT"}, nil
 }
 

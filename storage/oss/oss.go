@@ -27,7 +27,7 @@ type Config struct {
 	Endpoint  string // e.g. "oss-cn-hangzhou" or a full https URL
 	AccessKey string
 	SecretKey string
-	Internal  bool // append "-internal" to the endpoint (intra-VPC)
+	Internal  bool // append "-internal" to a region-shorthand endpoint (the region's internal network)
 }
 
 // Client is an endpoint+credential-scoped OSS handle that vends buckets.
@@ -47,6 +47,11 @@ type Client struct {
 // have to rewrite an address the caller already spelled out, so that
 // combination is rejected loudly instead of minting a host that fails DNS
 // on the first request.
+//
+// FC_REGION: inside Alibaba Cloud Function Compute that variable names the
+// function's region. When a shorthand endpoint names the same region, the
+// internal endpoint is used without setting Internal. Presigned URLs carry
+// the host the client was built with, internal or not.
 func New(cfg Config) (*Client, error) {
 	endpoint := cfg.Endpoint
 	switch {
@@ -101,7 +106,7 @@ type bucket struct {
 	name string
 }
 
-func (b *bucket) Get(ctx context.Context, _ /*catalog*/, path string) ([]byte, error) {
+func (b *bucket) Get(ctx context.Context, path string) ([]byte, error) {
 	h, err := b.c.handle(b.name)
 	if err != nil {
 		return nil, err
@@ -114,7 +119,7 @@ func (b *bucket) Get(ctx context.Context, _ /*catalog*/, path string) ([]byte, e
 	return io.ReadAll(r)
 }
 
-func (b *bucket) Put(ctx context.Context, _ /*catalog*/, path string, data []byte) error {
+func (b *bucket) Put(ctx context.Context, path string, data []byte) error {
 	h, err := b.c.handle(b.name)
 	if err != nil {
 		return err
@@ -131,7 +136,7 @@ func (b *bucket) Put(ctx context.Context, _ /*catalog*/, path string, data []byt
 // PUT could rewrite the body of a delta the index already references. A
 // client whose upload retry gets 409 FileAlreadyExists should treat it as
 // success (an earlier attempt landed) and proceed to WriteNotify.
-func (b *bucket) PresignPut(_ context.Context, _ /*catalog*/, path string, opts storage.PresignOptions) (storage.PresignedUpload, error) {
+func (b *bucket) PresignPut(_ context.Context, path string, opts storage.PresignOptions) (storage.PresignedUpload, error) {
 	h, err := b.c.handle(b.name)
 	if err != nil {
 		return storage.PresignedUpload{}, err

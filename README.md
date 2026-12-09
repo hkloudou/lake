@@ -289,8 +289,9 @@ func New(rdb *redis.Client, resolve storage.Resolver, opts ...func(*option)) *Cl
 
 A Client has no background goroutines and nothing to close. `New` panics on a
 nil `rdb` or nil `resolve`; option constructors panic on invalid input
-(`WithSnapTarget` on an ambiguous provider/bucket, `WithSnapMinDeltas(0)`) —
-all programmer errors, caught at construction time.
+(`WithSnapTarget` on an ambiguous provider/bucket, `WithSnapMinDeltas(0)`,
+`WithSampleCacheRedis(nil)`) — all programmer errors, caught at construction
+time.
 
 **One Redis DB holds one Lake.** Every key Lake writes starts with the fixed
 prefix `lake3`; there is no per-deployment prefix. Two deployments (test and
@@ -330,12 +331,12 @@ your resolver:
 
 ```go
 type Storage interface {
-    // path locates the object; catalog is context (lifecycle / metrics).
-    Get(ctx context.Context, catalog, path string) ([]byte, error)
-    Put(ctx context.Context, catalog, path string, data []byte) error
+    // path is the object key within the bucket: the catalog name, "/", a file name.
+    Get(ctx context.Context, path string) ([]byte, error)
+    Put(ctx context.Context, path string, data []byte) error
 }
 type Presigner interface { // optional; OSS-class only
-    PresignPut(ctx context.Context, catalog, path string, opts PresignOptions) (PresignedUpload, error)
+    PresignPut(ctx context.Context, path string, opts PresignOptions) (PresignedUpload, error)
 }
 type Kind uint8 // Delta | Snap — which object class is being resolved
 type Resolver func(kind Kind, provider, bucket string) (Storage, error)
@@ -347,6 +348,14 @@ mints, possibly concurrently. So keep the resolver cheap and concurrency-safe:
 build SDK clients once outside the closure and only look them up inside (the
 bundled backends and `cached.Resolver` all work this way); routing by
 credential / endpoint / account lives in the closure.
+
+`oss.Config.Endpoint` is a region shorthand (`oss-cn-hangzhou`), a full host
+or a full URL. With the shorthand, `Internal: true` selects the region's
+internal endpoint, and inside Alibaba Cloud Function Compute the backend
+selects it on its own, when the `FC_REGION` environment variable names the
+endpoint's region. The presigned upload URLs then carry the internal host as
+well: if uploads come from outside that region's network, spell the public
+host out (`oss-cn-hangzhou.aliyuncs.com`), which is used exactly as written.
 
 `storage/cached` is a decorator, not a backend: `cached.Wrap(namespace, backend, cache)`
 adds read-through (Get) and write-through (Put) caching to any `Storage`, and
@@ -517,11 +526,13 @@ lake.MergeTypeRFC7396  // = 2: RFC 7396 JSON Merge Patch (null removes)
 
 A `ListResult` exposes `LatestSnap`, `Entries` and `Err`, plus three
 accessors: `Exist()` (any persisted state), `LastUpdated()` (the score of the
-newest delta, else the snap stop, else 0) and `RemoveGen()` (the removal
-generation observed with the list, `"0"` until the first `RemoveDelta` or
-`DeleteCatalog`). The last two together identify the state a list observed —
-a removal can leave `LastUpdated()` unchanged — and they are what a `Sampler`
-records for every catalog it reads.
+newest delta, else the snap stop, else 0 — its whole part is that change's
+Unix time in seconds) and `RemoveGen()` (the removal generation observed with
+the list, `"0"` until the first `RemoveDelta` or `DeleteCatalog`). The last
+two together identify the state a list observed — a removal can leave
+`LastUpdated()` unchanged — and they are what a `Sampler` records for every
+catalog it reads: a cached value is recomputed as soon as either one moved
+for any of its catalogs.
 
 ```go
 list := client.List(ctx, "users")
@@ -538,6 +549,8 @@ A `Read*` call takes the `ListResult` through four steps:
    bodies (`resolve(Delta, …).Get`, at most 10 in flight) load concurrently;
    the first failure cancels the rest. A 0-byte object is an error naming the
    delta's tsSeq (the client uploaded nothing — unblock with `RemoveDelta`).
+   The fetches run on goroutines of Lake's own, so a panic in a Resolver or a
+   backend is returned as the read's error instead of ending the process.
 2. **Memoise.** Fetched delta bodies are kept on the `ListResult`, so reading
    the same `ListResult` again fetches no delta twice. The snapshot body is
    not kept: each `Read*` call fetches it again (from cache when the policy
@@ -629,7 +642,10 @@ loader that also reads a database or the clock keeps serving its first answer.
   a separate, evictable Redis (`WithSampleCacheRedis`); if that Redis is
   unreachable, or has evicted the hash, the loader simply runs.
 - **Errors.** A loader error is returned as it is and never cached; a listing
-  error names the input that failed. Nothing substitutes a default value.
+  error names the input that failed. A loader that panics is reported the
+  same way, as that key's error: loaders run on goroutines of Lake's own,
+  where your `recover` could not reach them. Nothing substitutes a default
+  value.
 - **No invalidation call.** When the loader's logic changes, the cached
   values are wrong and Lake cannot know. Delete the hash
   (`DEL lake3:m:risk`) or give the sampler a new indicator (`"risk-v2"`).
@@ -668,9 +684,9 @@ err := client.IterateSnaps(ctx, func(catalog string, snap lake.SnapInfo) bool {
 (`merge failed (path=… tsSeq=1700000000_42 …)`). It is destructive — the
 removed write disappears from every future read — and it is coherent with
 derived state: the removal bumps the catalog's **removal generation**, so an
-in-flight read that listed the removed delta can neither persist a snapshot
-nor cache a sample computed from pre-removal state. That barrier is exactly
-what a hand-issued `ZREM` would skip.
+in-flight read that listed the removed delta cannot persist a snapshot, and a
+sample computed from pre-removal state is never served again. That barrier is
+exactly what a hand-issued `ZREM` would skip.
 
 `DeleteCatalog` applies the same barrier to a whole catalog: the index step is
 one atomic script that bumps the removal generation before dropping the log,
@@ -1049,6 +1065,11 @@ changes one of them is a design change, not a bug fix.
 - **Bodies are not validated at write time.** `WriteNotify` neither fetches
   the object nor checks that it exists; an invalid, empty or missing body
   surfaces on the next read, as an error naming the delta.
+- **Stored data is trusted.** Lake does not defend against its own storage
+  returning wrong bytes. A snapshot is read back and used as it is, from the
+  bucket or from a cache in front of it: one that was truncated or altered
+  behind Lake's back yields a wrong document without an error, and the next
+  snapshot is built on it.
 - **No transaction across catalogs, no conditional write within one.**
   Writers to one catalog are ordered by when they notify, and later writes
   apply on top of earlier ones.
