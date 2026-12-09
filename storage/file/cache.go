@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -27,9 +28,11 @@ import (
 // When an entry is written, the snapshots from before that are deleted. The
 // window is measured on the catalog's own timeline, not on the clock: a
 // catalog snapshotted once a day keeps its latest snapshot, one snapshotted
-// every second keeps an hour of them. What trimming cannot reach — the last
-// snapshots of a catalog nobody writes to any more — Sweep removes when the
-// program calls it. Nothing runs in the background.
+// every second keeps the last few minutes of them. What trimming cannot
+// reach — the last snapshots of a catalog nobody writes to any more — Sweep
+// removes by age when the program calls it, and it spares what is still
+// being read: a hit refreshes the time of a file that has not been touched
+// for an hour. Nothing runs in the background.
 //
 // Every file may vanish at any time without harm: a missing or unreadable
 // entry is a miss, answered from the bucket, and a failed write is ignored.
@@ -56,18 +59,24 @@ type Cache struct {
 }
 
 // DefaultWindow is the window a Cache keeps when none is given.
-const DefaultWindow = time.Hour
+const DefaultWindow = 5 * time.Minute
+
+// touchAfter is how old the modification time of a file that is still being
+// read may get before a hit sets it to now. It keeps the write this costs to
+// one an hour per file, and means Sweep never removes a file that was read
+// within its age less this hour.
+const touchAfter = time.Hour
 
 // NewCache returns a Cache under the directory root that keeps, for each
 // catalog, the snapshots of the window before its newest one. A window
 // shorter than a second, zero included, means DefaultWindow.
 //
 // The window is how long a reader may take between listing a catalog and
-// fetching the snapshot it was pointed at and still find it here; a minute
-// covers any reader. Its cost is disk: a directory holds every snapshot
-// saved in that span, so a catalog snapshotted ten times a second holds
-// 36,000 of them under the default. Give such catalogs a shorter window.
-// Nothing is created until the first entry is stored.
+// fetching the snapshot it was pointed at and still find it here. Its cost
+// is disk: a directory holds every snapshot saved in that span, so a catalog
+// snapshotted ten times a second holds 3,000 of them under the default. Give
+// such catalogs a shorter window. Nothing is created until the first entry
+// is stored.
 func NewCache(root string, window time.Duration) *Cache {
 	if window < time.Second {
 		window = DefaultWindow
@@ -92,10 +101,8 @@ func (c *Cache) Take(ctx context.Context, namespace, key string, loader func() (
 		return nil, err
 	}
 	entry := namespace + "/" + key
-	if raw, err := os.ReadFile(name); err == nil {
-		if data, ok := unframe(raw, entry); ok {
-			return data, nil
-		}
+	if data, ok := read(name, entry); ok {
+		return data, nil
 	}
 	data, err := c.flight.Do(ctx, name, func() ([]byte, error) {
 		data, err := loader()
@@ -108,6 +115,31 @@ func (c *Cache) Take(ctx context.Context, namespace, key string, loader func() (
 		return nil, err
 	}
 	return append([]byte(nil), data...), nil
+}
+
+// read returns the content of the cache file name if it is whole and is the
+// one for entry. A hit on a file whose modification time is older than
+// touchAfter sets it to now: that time is what Sweep goes by, so a file that
+// is still being read is not swept away.
+func read(name, entry string) (data []byte, ok bool) {
+	f, err := os.Open(name)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, false
+	}
+	raw := make([]byte, info.Size())
+	if _, err := io.ReadFull(f, raw); err != nil {
+		return nil, false
+	}
+	if data, ok = unframe(raw, entry); ok && time.Since(info.ModTime()) > touchAfter {
+		now := time.Now()
+		_ = os.Chtimes(name, now, now)
+	}
+	return data, ok
 }
 
 // Set writes data through to the cache (write-through warming).
@@ -192,15 +224,17 @@ func (c *Cache) trim(dir, incoming string) (store bool) {
 	return stops[incoming] >= oldest
 }
 
-// Sweep deletes every file under the root that was written more than
-// olderThan ago, and reports how many it removed and how many bytes of
-// entries remain; with olderThan <= 0 it only measures. It is the one way to
-// reach the files of a catalog that is no longer written, so a long-lived
-// cache needs it now and then; the program decides when, for example nightly
-// with a week as olderThan. A snapshot that is still current is fetched from
-// the bucket again on its next read. Sweep may run beside readers and
-// writers. The walk visits every file once, so its cost grows with the
-// number of entries. Directories are left in place.
+// Sweep deletes every file under the root whose modification time is more
+// than olderThan ago, and reports how many it removed and how many bytes of
+// entries remain; with olderThan <= 0 it only measures. That time is when
+// the file was written or, for a file still being read, at most an hour
+// before its last hit — so Sweep removes what has not been read for
+// olderThan less an hour. Use an age well above that hour: a day, a week.
+// Sweep is the one way to reach the files of a catalog that is no longer
+// written or read, so a long-lived cache needs it now and then; the program
+// decides when, for example nightly. It may run beside readers and writers.
+// The walk visits every file once, so its cost grows with the number of
+// entries. Directories are left in place.
 func (c *Cache) Sweep(ctx context.Context, olderThan time.Duration) (removed int, remaining int64, err error) {
 	err = filepath.WalkDir(c.root, func(path string, d fs.DirEntry, walkErr error) error {
 		if err := ctx.Err(); err != nil {

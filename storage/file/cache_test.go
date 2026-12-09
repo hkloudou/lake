@@ -180,20 +180,66 @@ func TestCache_ASnapshotFromBeforeTheWindowIsNotStored(t *testing.T) {
 }
 
 // TestCache_AWindowBelowASecondMeansTheDefault: zero, and a bare number
-// passed where a duration belongs, both mean one hour.
+// passed where a duration belongs, both mean five minutes.
 func TestCache_AWindowBelowASecondMeansTheDefault(t *testing.T) {
 	for _, window := range []time.Duration{0, 2, -time.Minute} {
 		root, ctx := t.TempDir(), context.Background()
 		c := NewCache(root, window)
-		for _, key := range []string{"users/1700000000_1.snap", "users/1700003599_1.snap", "users/1700003600_1.snap", "users/1700003601_1.snap"} {
+		for _, key := range []string{"users/1700000000_1.snap", "users/1700000001_1.snap", "users/1700000300_1.snap", "users/1700000301_1.snap"} {
 			if err := c.Set(ctx, "ns", key, []byte("x")); err != nil {
 				t.Fatal(err)
 			}
 		}
-		want := []string{"1700003599_1.snap", "1700003600_1.snap", "1700003601_1.snap"}
+		want := []string{"1700000001_1.snap", "1700000300_1.snap", "1700000301_1.snap"}
 		if got := files(t, filepath.Join(root, "ns", "users")); !slices.Equal(got, want) {
-			t.Errorf("window %v: directory = %v, want the hour before the newest %v", window, got, want)
+			t.Errorf("window %v: directory = %v, want the five minutes before the newest %v", window, got, want)
 		}
+	}
+}
+
+// TestCache_AFileStillBeingReadIsNotSwept: Sweep goes by a file's
+// modification time, and a hit on a file that has not been touched for more
+// than an hour sets that time to now. So of two snapshots cached equally
+// long ago, the one that is still read stays and the other goes. A hit on a
+// recent file writes nothing.
+func TestCache_AFileStillBeingReadIsNotSwept(t *testing.T) {
+	root, ctx := t.TempDir(), context.Background()
+	c := NewCache(root, time.Hour)
+	for _, key := range []string{"read/1_1.snap", "idle/1_1.snap", "recent/1_1.snap"} {
+		if err := c.Set(ctx, "ns", key, []byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := func(key string) string { return filepath.Join(root, "ns", filepath.FromSlash(key)) }
+	age(t, path("read/1_1.snap"), 3*time.Hour)
+	age(t, path("idle/1_1.snap"), 3*time.Hour)
+	age(t, path("recent/1_1.snap"), 10*time.Minute)
+	before, err := os.Stat(path("recent/1_1.snap"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hit := func(key string) {
+		t.Helper()
+		if got, err := c.Take(ctx, "ns", key, func() ([]byte, error) { return nil, errors.New("unexpected load") }); err != nil || string(got) != "x" {
+			t.Fatalf("Take %s = %q, %v; want a hit", key, got, err)
+		}
+	}
+	hit("read/1_1.snap")
+	hit("recent/1_1.snap")
+	if after, _ := os.Stat(path("recent/1_1.snap")); !after.ModTime().Equal(before.ModTime()) {
+		t.Errorf("a hit on a file written ten minutes ago changed its time: %v -> %v", before.ModTime(), after.ModTime())
+	}
+
+	removed, _, err := c.Sweep(ctx, 2*time.Hour)
+	if err != nil || removed != 1 {
+		t.Fatalf("Sweep = %d removed, %v; want only the file nobody read", removed, err)
+	}
+	if _, err := os.Stat(path("read/1_1.snap")); err != nil {
+		t.Errorf("the file that was just read was swept: %v", err)
+	}
+	if _, err := os.Stat(path("idle/1_1.snap")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the file nobody read survived the sweep: %v", err)
 	}
 }
 

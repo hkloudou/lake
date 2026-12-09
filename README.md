@@ -31,7 +31,8 @@
   own `provider://bucket/path` locator, so a catalog's bodies can span buckets/clouds
 - **💾 Composable Caching** — opt-in `storage/cached` decorator (read-through Get,
   write-through Put) routes by object **Kind**: cache snapshots, skip short-lived
-  deltas — so the next read skips a cold object-store fetch
+  deltas — so the next read skips a cold object-store fetch. The cache is a
+  local directory by default, or a Redis shared between instances
 - **🎯 Snapshot Acceleration** — read-path packed snapshots, async generation
 - **🧮 Derived values** — a `Sampler` computes a value from the catalogs it
   declares and caches it until one of them changes; replaces v2's separate
@@ -154,6 +155,7 @@ import (
     "github.com/hkloudou/lake/v3"
     "github.com/hkloudou/lake/v3/storage"
     "github.com/hkloudou/lake/v3/storage/cached"
+    lakefile "github.com/hkloudou/lake/v3/storage/file"
     lakeoss "github.com/hkloudou/lake/v3/storage/oss"
     "github.com/redis/go-redis/v9"
 )
@@ -173,13 +175,12 @@ func main() {
         return nil, fmt.Errorf("unknown provider %q", provider)
     }
 
-    // Recommended default: cache reads through a SEPARATE, ephemeral Redis
-    // (allkeys-lru, no persistence — see Configuration). Cache snapshots (read on
-    // every catalog read; a save warms them write-through) and skip deltas (read
-    // once, then absorbed). Routing is by Kind, so snaps and deltas may even share
-    // one bucket.
-    cacheRDB := redis.NewClient(&redis.Options{Addr: "cache-redis:6379"})
-    snapCache := cached.NewRedisCache(cacheRDB, 2*time.Hour)
+    // Recommended default: snapshots stay in the object store, and a local
+    // directory in front of it answers the reads (see Read caching). Cache
+    // snapshots (read on every catalog read; a save warms them write-through)
+    // and skip deltas (read once, then absorbed). Routing is by Kind, so snaps
+    // and deltas may even share one bucket.
+    snapCache := lakefile.NewCache("/var/cache/lake", 5*time.Minute)
     resolve := cached.Resolver(backends, func(kind storage.Kind, provider, bucket string) cached.Cache {
         if kind == storage.Snap {
             return snapCache
@@ -252,20 +253,30 @@ so the policy decides per class: snapshot `Get`s are read-through and snapshot
   catalog read, and write-through means a freshly-saved one is already warm — the
   one cache that always pays off.
 - **Skip deltas (return `nil`).** A delta is read only until the next snapshot
-  absorbs it, then never again — rarely worth a Redis round-trip. (They're also
+  absorbs it, then never again — rarely worth caching. (They're also
   client-uploaded via presign, so they could only ever be read-through cached,
   never write-through warmed.) For genuinely hot re-reads, hand `storage.Delta`
-  a short-TTL `cached.NewRedisCache` instead.
+  a short-TTL `cached.NewRedisCache` instead; the directory cache is for
+  snapshots only.
 
 Because routing is by Kind, **snapshots and deltas may share one bucket** — no path
 inspection, no bucket split. Separate buckets stay tidier for independent
 lifecycle/TTL, but they're no longer required to cache correctly.
 
-The cache tier is a **separate, ephemeral Redis** (`maxmemory-policy allkeys-lru`,
-no persistence) — never the index Redis, because a Redis instance's eviction policy
-is server-wide and the authoritative index must not be evicted. The full tiered
-wiring (snap vs delta vs the sample memo) and the Redis policy table are in
-**Configuration** below.
+Two caches ship, and which one a deployment uses is the program's choice:
+
+- **`file.NewCache`, a local directory — the default in these examples.** No
+  extra service and nothing held in memory. Each instance keeps its own, so a
+  snapshot is fetched from the bucket once per instance. See **Storage** for
+  how it trims itself and how to sweep it.
+- **`cached.NewRedisCache`, a Redis shared by every instance.** A snapshot
+  fetched or saved by one instance is warm for all of them, at the price of
+  whole documents held in memory. It must be a **separate, ephemeral Redis**
+  (`maxmemory-policy allkeys-lru`, no persistence) — never the index Redis,
+  because a Redis instance's eviction policy is server-wide and the
+  authoritative index must not be evicted.
+
+The full wiring and the Redis policy table are in **Configuration** below.
 
 ## 📚 API Reference
 
@@ -366,7 +377,7 @@ remains the place of record, and a directory answers the reads. This is the
 role for a local disk:
 
 ```go
-dirCache := lakefile.NewCache("/var/cache/lake", time.Hour) // lakefile ".../storage/file"
+dirCache := lakefile.NewCache("/var/cache/lake", 5*time.Minute) // lakefile ".../storage/file"
 resolve := cached.Resolver(backends, func(kind storage.Kind, provider, bucket string) cached.Cache {
     if kind == storage.Snap {
         return dirCache // a file at /var/cache/lake/<provider>/<bucket>/<catalog>/<stop>.snap
@@ -388,19 +399,21 @@ the way snapshots are used:
   snapshot's. When an entry is written, the snapshots from before that are
   deleted. The window is measured on the catalog's own timeline, not on the
   clock: a catalog snapshotted once a day keeps its latest snapshot, one
-  snapshotted every second keeps an hour of them. It is how long a reader
-  may take between listing a catalog and fetching the snapshot it was
+  snapshotted every second keeps five minutes of them. It is how long a
+  reader may take between listing a catalog and fetching the snapshot it was
   pointed at and still find it in the cache. A window below one second
-  means the default, one hour. Its cost is disk — every snapshot saved in
-  that span stays — so give a catalog that is snapshotted many times a
+  means the default, five minutes. Its cost is disk — every snapshot saved
+  in that span stays — so give a catalog that is snapshotted many times a
   second a shorter one.
-- `dirCache.Sweep(ctx, 7*24*time.Hour)` clears the whole tree of files
-  written longer ago than that. It is the fallback for what trimming cannot
-  reach: a catalog nobody writes to any more. Nothing in Lake runs in the
+- `dirCache.Sweep(ctx, 7*24*time.Hour)` clears the whole tree of files whose
+  modification time is older than that. It is the fallback for what trimming
+  cannot reach: a catalog nobody writes to any more. A file that is still
+  being read is spared: a hit on a file not touched for an hour sets its
+  time to now, so the sweep removes what has not been read for the given age
+  less that hour — use an age of a day or more. Nothing in Lake runs in the
   background, so the program calls it when it suits, for example nightly. It
   returns the number of files removed and the bytes that remain; one walk
-  over 100,000 files took about a second on a local SSD. A snapshot it
-  removes while still current is simply fetched from the bucket again.
+  over 100,000 files took about a second on a local SSD.
 
 Any file of the cache may vanish at any moment without harm: a missing or
 unreadable entry is a miss, answered from the bucket, and a failed write is
@@ -905,34 +918,45 @@ merge.Merge   (CPU-bound, in-process)
 
 Everything is explicit at `New`; there is no Redis-side `lake.setting` and no
 global state. Lake core owns only the **index Redis** (durable, must persist);
-read-path caching is opt-in and composed into your resolver with `storage/cached`,
-backed by an ephemeral, LRU-evictable **cache Redis**:
+read-path caching is opt-in and composed into your resolver with `storage/cached`:
 
 ```go
-// Build the cache tiers ONCE and share the instances — don't construct a cache
+// Build each cache ONCE and share the instance — don't construct a cache
 // inside the policy. `backends` is the bare resolver from Quick Start; `resolve`
 // is what you pass to lake.New. A snapshot Put warms the cache (write-through),
 // so the next read skips a cold object-store GET. Routing is by Kind, not bucket.
-cacheRDB := redis.NewClient(&redis.Options{Addr: "cache-redis:6379"}) // ephemeral, LRU
-snapCache := cached.NewRedisCache(cacheRDB, 2*time.Hour) // snapshots: shared, long TTL
-deltaCache := cached.NewRedisCache(cacheRDB, time.Minute) // deltas (optional): short TTL
+snapCache := lakefile.NewCache("/var/cache/lake", 5*time.Minute) // snapshots, in a local directory
 
 resolve := cached.Resolver(backends, func(kind storage.Kind, provider, bucket string) cached.Cache {
-    switch kind {
-    case storage.Snap:
-        return snapCache  // read on every read — always worth caching
-    default:
-        return deltaCache // optional; return nil for the simplest default (deltas are short-lived)
+    if kind == storage.Snap {
+        return snapCache // read on every read — always worth caching
     }
+    return nil // deltas are short-lived: read straight from object storage
 })
 
+cacheRDB := redis.NewClient(&redis.Options{Addr: "cache-redis:6379"}) // ephemeral, LRU
 client := lake.New(
     redis.NewClient(&redis.Options{Addr: "main-redis:6379"}), // index (durable)
     resolve,
     lake.WithSnapTarget("oss", "my-bucket"),
-    lake.WithSampleCacheRedis(cacheRDB), // sample memo shares the same cache tier
+    lake.WithSampleCacheRedis(cacheRDB), // optional: the sample memo on an evictable Redis
 )
+
+// Lake starts no timers. Once a day, drop the cache files nothing has read
+// for a week; removed and remaining are worth logging.
+go func() {
+    for range time.Tick(24 * time.Hour) {
+        removed, remaining, err := snapCache.Sweep(context.Background(), 7*24*time.Hour)
+        log.Printf("lake cache sweep: removed=%d remaining=%dB err=%v", removed, remaining, err)
+    }
+}()
 ```
+
+To share one snapshot cache between instances, return a
+`cached.NewRedisCache(cacheRDB, 2*time.Hour)` for `storage.Snap` instead of the
+directory; a `cached.NewRedisCache(cacheRDB, time.Minute)` for `storage.Delta`
+caches deltas too, which only pays off when the same catalog is re-read many
+times before a snapshot absorbs them.
 
 Cache keys are namespaced by `provider/bucket` and nothing else: two
 deployments sharing one cache — a cache Redis or a cache directory — whose
@@ -942,12 +966,12 @@ instances / DBs / directories, or distinct names.
 The sample memo is keyed by indicator alone, so two Lakes never share a
 sample-cache DB.
 
-Everything in the cache Redis — snapshot bytes *and* the sample memo
-(`WithSampleCacheRedis`) — is rebuildable, so `maxmemory-policy allkeys-lru` plus
-per-key TTL evicts it safely; only the index Redis must persist. (Snapshot bytes
-are one TTL'd string per object, evicted per-key; the sample memo is one Hash per
-indicator, so LRU drops a whole indicator at once — both just recompute on the
-next read.)
+Everything in the cache Redis — the sample memo (`WithSampleCacheRedis`), and
+snapshot bytes if you cache them there — is rebuildable, so
+`maxmemory-policy allkeys-lru` plus per-key TTL evicts it safely; only the
+index Redis must persist. (Snapshot bytes are one TTL'd string per object,
+evicted per-key; the sample memo is one Hash per indicator, so LRU drops a
+whole indicator at once — both just recompute on the next read.)
 
 | Property | Index Redis | Cache Redis |
 |----------|-------------|-------------|
@@ -1155,10 +1179,11 @@ changes one of them is a design change, not a bug fix.
   (and `storage.Presigner`) you implement.
 - **The directory cache has no size limit and no timer.** `file.NewCache`
   keeps a time window of snapshots per catalog, and its `Sweep` removes
-  files by age, but only when the program calls it. Until then a catalog
-  that is no longer written keeps its last cached snapshots on disk. Disk
-  use is bounded by the number of catalogs cached, how fast they are
-  snapshotted, the window and how often you sweep, not by a byte count.
+  files nobody has read for a given age, but only when the program calls
+  it. Until then a catalog that is no longer written or read keeps its last
+  cached snapshots on disk. Disk use is bounded by the number of catalogs
+  cached, how fast they are snapshotted, the window and how often you
+  sweep, not by a byte count.
 - **Object paths carry no hash shard.** All objects of a catalog share its
   name as their key prefix. Object stores partition by key prefix, and OSS's
   own guidance for sustained very high request rates is a randomised prefix;
