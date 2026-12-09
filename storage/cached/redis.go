@@ -34,7 +34,7 @@ func (c *RedisCache) Take(ctx context.Context, namespace, key string, loader fun
 	if data, err := c.client.GetEx(ctx, cacheKey, c.ttl).Bytes(); err == nil {
 		return data, nil
 	}
-	data, err := c.flight.Do(cacheKey, func() ([]byte, error) {
+	data, err := c.flight.Do(ctx, cacheKey, func() ([]byte, error) {
 		data, err := loader()
 		if err == nil {
 			c.write(ctx, cacheKey, data)

@@ -21,7 +21,7 @@
   tsSeq) is allocated only after the upload succeeds, so a slow / aborted upload
   never appears in the index — no pending phase, nothing to roll back. Notify is
   idempotent, so a client retry after a lost response never duplicates a write
-- **📜 RFC Standard** — Full RFC 7396 (JSON Merge Patch), plus simple field Replace
+- **📜 RFC Standard** — RFC 7396 (JSON Merge Patch), plus simple field Replace
 - **⚡ One Redis call per commit** — `WriteNotify` is a single Lua call. The
   seqid space allows 999,999 writes per catalog per second, but that is a
   bound on numbering: the measured rate is about 13,000 commits per second on
@@ -290,8 +290,8 @@ func New(rdb *redis.Client, resolve storage.Resolver, opts ...func(*option)) *Cl
 A Client has no background goroutines and nothing to close. `New` panics on a
 nil `rdb` or nil `resolve`; option constructors panic on invalid input
 (`WithSnapTarget` on an ambiguous provider/bucket, `WithSnapMinDeltas(0)`,
-`WithSampleCacheRedis(nil)`) — all programmer errors, caught at construction
-time.
+`WithSampleCacheRedis(nil)`), and so does `Use(nil)` — all programmer errors,
+caught where they are made.
 
 **One Redis DB holds one Lake.** Every key Lake writes starts with the fixed
 prefix `lake3`; there is no per-deployment prefix. Two deployments (test and
@@ -468,9 +468,11 @@ above. Lake does not authenticate callers: the presigned URL is the object
 store's own credential for the upload, and whether a caller may begin or
 notify a write is decided by whatever guards the two endpoints. Lake carries
 no approval token between them, so the notify endpoint must authorize the
-handle's `Catalog`, `Path` and `MergeType` exactly as the begin endpoint did —
-a client can edit those fields between the two calls, and `WriteNotify`
-commits what it is given.
+handle's `Catalog`, `Path`, `MergeType` and the provider and bucket named in
+its `URI` exactly as the begin endpoint did — a client can edit all of them
+between the two calls, and `WriteNotify` commits what it is given. A Resolver
+that returns an error for every bucket it does not serve is the simplest such
+check.
 
 **Handle integrity**: handles round-trip through clients Lake does not trust,
 so `WriteNotify` checks that the URI's object path is a delta path of the
@@ -547,8 +549,9 @@ A `Read*` call takes the `ListResult` through four steps:
 
 1. **Fetch.** The snapshot (`resolve(Snap, …).Get`) and the delta
    bodies (`resolve(Delta, …).Get`, at most 10 in flight) load concurrently;
-   the first failure cancels the rest. A 0-byte object is an error naming the
-   delta's tsSeq (the client uploaded nothing — unblock with `RemoveDelta`).
+   the first delta that fails cancels the delta fetches still to come. A
+   0-byte object is an error naming the delta's tsSeq (the client uploaded
+   nothing — unblock with `RemoveDelta`).
    The fetches run on goroutines of Lake's own, so a panic in a Resolver or a
    backend is returned as the read's error instead of ending the process.
 2. **Memoise.** Fetched delta bodies are kept on the `ListResult`, so reading
@@ -646,6 +649,10 @@ loader that also reads a database or the clock keeps serving its first answer.
   same way, as that key's error: loaders run on goroutines of Lake's own,
   where your `recover` could not reach them. Nothing substitutes a default
   value.
+- **Shared runs.** Concurrent callers of one key at one version share one
+  loader run, which gets the first caller's `ctx`. Each caller is still bound
+  by its own `ctx` only: one whose context ends stops waiting, and if the
+  first caller's context ends, another caller runs the loader itself.
 - **No invalidation call.** When the loader's logic changes, the cached
   values are wrong and Lake cannot know. Delete the hash
   (`DEL lake3:m:risk`) or give the sampler a new indicator (`"risk-v2"`).
@@ -1065,6 +1072,11 @@ changes one of them is a design change, not a bug fix.
 - **Bodies are not validated at write time.** `WriteNotify` neither fetches
   the object nor checks that it exists; an invalid, empty or missing body
   surfaces on the next read, as an error naming the delta.
+- **An RFC 7396 write drops `null` members of objects inside arrays.** The
+  body `{"a":[{"b":null,"c":1}]}` stores `{"a":[{"c":1}]}`; the RFC takes an
+  array as it is. This is the behaviour of the merge-patch library Lake uses.
+  Write the array with a Replace when its nulls matter — a Replace stores the
+  value exactly.
 - **Stored data is trusted.** Lake does not defend against its own storage
   returning wrong bytes. A snapshot is read back and used as it is, from the
   bucket or from a cache in front of it: one that was truncated or altered

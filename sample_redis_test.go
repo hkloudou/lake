@@ -246,12 +246,61 @@ func TestBatchSample_LoaderPanicIsThatKeysError_Redis(t *testing.T) {
 		if r := out["good"]; r == nil || r.Err != nil || r.Value != "ok:good" {
 			t.Errorf("good = %+v", r)
 		}
-		if r := out["bad"]; r == nil || r.Err == nil || !strings.Contains(r.Err.Error(), "loader panicked: boom") {
+		if r := out["bad"]; r == nil || r.Err == nil || !strings.Contains(r.Err.Error(), "panicked: boom") {
 			t.Errorf("bad = %+v, want the panic as an error", r)
 		}
 	}
 	if got := runs.Load(); got != 2 {
 		t.Errorf("the panicking loader ran %d times, want 2 (a failure is never cached)", got)
+	}
+}
+
+type explosive struct{}
+
+func (explosive) MarshalJSON() ([]byte, error) { panic("marshal boom") }
+
+// TestSamplePanicOutsideTheLoaderIsAnError_Redis: the worker goroutine also
+// runs the value's own JSON methods; a panic there is the key's error too.
+func TestSamplePanicOutsideTheLoaderIsAnError_Redis(t *testing.T) {
+	c, _, ctx := newMemClient(t)
+	s := NewSampler("explosive", oneCatalog, func(context.Context, string, []*ListResult) (explosive, error) {
+		return explosive{}, nil
+	})
+	if _, err := s.Sample(ctx, c, "users"); err == nil || !strings.Contains(err.Error(), "panicked: marshal boom") {
+		t.Fatalf("err = %v, want the panic as an error", err)
+	}
+}
+
+// TestSampleWaiterSurvivesLeadersCancellation_Redis: concurrent callers of
+// one key share one loader run, which uses the first caller's context. When
+// that caller goes away, the others must still get the value.
+func TestSampleWaiterSurvivesLeadersCancellation_Redis(t *testing.T) {
+	c, _, ctx := newMemClient(t)
+	entered := make(chan struct{})
+	var once sync.Once
+	s := NewSampler("leader-leaves", oneCatalog, func(lctx context.Context, _ string, _ []*ListResult) (int, error) {
+		once.Do(func() { close(entered) })
+		select {
+		case <-lctx.Done():
+			return 0, lctx.Err()
+		case <-time.After(100 * time.Millisecond):
+			return 7, nil
+		}
+	})
+	leaderCtx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Go(func() { _, _ = s.Sample(leaderCtx, c, "users") })
+	<-entered
+	var (
+		got int
+		err error
+	)
+	wg.Go(func() { got, err = s.Sample(ctx, c, "users") })
+	time.Sleep(20 * time.Millisecond) // let the second caller join; if it did not, it runs the loader itself
+	cancel()
+	wg.Wait()
+	if got != 7 || err != nil {
+		t.Fatalf("second caller got (%d, %v), want (7, nil)", got, err)
 	}
 }
 

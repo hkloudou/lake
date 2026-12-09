@@ -2,6 +2,7 @@ package lake
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/hkloudou/lake/v3/storage"
@@ -48,5 +49,29 @@ func TestSaveSnapshotGuarded_PanicIsContainedAndObservable(t *testing.T) {
 
 	if !spy.seen("SnapshotError") {
 		t.Fatal("SnapshotError event must be emitted when the snapshot save panics")
+	}
+}
+
+// TestSaveSnapshotGuarded_SurvivesAHandlerThatPanics: a handler that panics
+// on SnapshotError panics twice here — once on the event for the failed save,
+// and again on the event that reports that first panic. Neither may leave the
+// detached goroutine.
+func TestSaveSnapshotGuarded_SurvivesAHandlerThatPanics(t *testing.T) {
+	resolve := func(_ storage.Kind, _, _ string) (storage.Storage, error) {
+		return nil, errors.New("no such bucket")
+	}
+	c := newDeadClientOpts(t, resolve, WithSnapTarget("mem", "snaps"))
+	calls := 0
+	c.Use(func(_, event string, attrs map[string]any) {
+		if event == "SnapshotError" {
+			calls++
+			_ = attrs["err"].(error) // the attribute is a string: this panics
+		}
+	})
+
+	c.saveSnapshotAsync("users", TimeSeqID{Timestamp: 1700000000, SeqID: 1}, "0", []byte("{}"))
+
+	if calls != 2 {
+		t.Fatalf("handler saw %d SnapshotError events, want 2", calls)
 	}
 }

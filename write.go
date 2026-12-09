@@ -133,10 +133,11 @@ func NewWriteHandle(ctx context.Context, req WriteRequest, resolve storage.Resol
 // path must be a delta path of this handle's own Catalog (the catalog, "/", a
 // well-formed UUID, ".dat") — a tampered handle can never point one catalog's
 // index at another's objects, or at anything that is not a delta. Whether
-// the caller may commit this Catalog / Path / MergeType is the HTTP layer's
-// decision, made at notify time on the handle it receives: Lake carries no
-// approval token from the begin step, so a client can edit those fields in
-// between and WriteNotify commits what it is given.
+// the caller may commit this Catalog / Path / MergeType, and the provider and
+// bucket named in the URI, is the HTTP layer's decision, made at notify time
+// on the handle it receives: Lake carries no approval token from the begin
+// step, so a client can edit all of them in between and WriteNotify commits
+// what it is given.
 func (c *Client) WriteNotify(ctx context.Context, h *WriteHandle) error {
 	if h == nil {
 		return errors.New("nil WriteHandle")

@@ -172,6 +172,15 @@ func (s *Sampler[K, T]) Batch(ctx context.Context, c *Client, keys []K) map[K]*S
 		sem <- struct{}{}
 		wg.Go(func() {
 			defer func() { <-sem }()
+			// This goroutine is Batch's own, where the caller's recover
+			// cannot reach: a panic in the loader, in T's JSON methods or in
+			// an event handler becomes this key's error instead of ending
+			// the process.
+			defer func() {
+				if r := recover(); r != nil {
+					j.res.Err = fmt.Errorf("lake: sampler %q panicked: %v", s.indicator, r)
+				}
+			}()
 			j.res.Value, j.res.Err = s.loadAndCache(ctx, c, j)
 		})
 	}
@@ -185,7 +194,7 @@ func (s *Sampler[K, T]) Batch(ctx context.Context, c *Client, keys []K) map[K]*S
 // was computed from, so one computed from listings taken before a write or a
 // removal is simply not served afterwards — the write-back needs no barrier.
 func (s *Sampler[K, T]) loadAndCache(ctx context.Context, c *Client, j *sampleJob[K, T]) (T, error) {
-	raw, err := c.sampleFlight.Do(s.indicator+"\x00"+j.field+"\x00"+j.version, func() (string, error) {
+	raw, err := c.sampleFlight.Do(ctx, s.indicator+"\x00"+j.field+"\x00"+j.version, func() (string, error) {
 		// One listing can feed several keys' loaders at once, and a Read*
 		// stores the bodies it fetches on the ListResult it is given — so
 		// every run reads from copies of its own.
@@ -195,7 +204,7 @@ func (s *Sampler[K, T]) loadAndCache(ctx context.Context, c *Client, j *sampleJo
 			cp.Entries = slices.Clone(l.Entries)
 			in[i] = &cp
 		}
-		v, err := s.load(ctx, j.key, in)
+		v, err := s.loader(ctx, j.key, in)
 		if err != nil {
 			return "", err
 		}
@@ -213,18 +222,6 @@ func (s *Sampler[K, T]) loadAndCache(ctx context.Context, c *Client, j *sampleJo
 		err = json.Unmarshal([]byte(raw), &memo)
 	}
 	return memo.Data, err
-}
-
-// load calls the loader. The loader runs on a goroutine Batch started, where
-// the caller's own recover cannot reach it, so a panic in it is returned as
-// the key's error instead of ending the process.
-func (s *Sampler[K, T]) load(ctx context.Context, key K, in []*ListResult) (v T, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("lake: sampler %q loader panicked: %v", s.indicator, r)
-		}
-	}()
-	return s.loader(ctx, key, in)
 }
 
 // sampleField checks a key and renders it as its memo hash field: the JSON

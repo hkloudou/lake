@@ -11,8 +11,11 @@ type EventHandler func(catalog, event string, attrs map[string]any)
 // Use registers an event handler; handlers run in registration order. The
 // handler list is copy-on-write behind an atomic pointer, so Use is safe to
 // call at any time — including on a live Client — and emitEvent stays a
-// single atomic load on the hot path.
+// single atomic load on the hot path. Panics on a nil handler.
 func (c *Client) Use(h EventHandler) {
+	if h == nil {
+		panic("lake: Use requires an EventHandler")
+	}
 	c.useMu.Lock()
 	defer c.useMu.Unlock()
 	var next []EventHandler

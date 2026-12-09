@@ -28,6 +28,7 @@ func (c *Client) IterateSnaps(ctx context.Context, fn func(catalog string, snap 
 func (c *Client) saveSnapshotAsync(catalog string, stop index.TimeSeqID, removeGen string, data []byte) {
 	defer func() {
 		if r := recover(); r != nil {
+			defer func() { _ = recover() }() // a handler that panics on this event too
 			c.emitEvent(catalog, "SnapshotError", map[string]any{"stop": stop.String(), "err": fmt.Sprintf("panic: %v", r)})
 		}
 	}()

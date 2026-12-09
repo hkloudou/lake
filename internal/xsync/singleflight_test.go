@@ -1,6 +1,7 @@
 package xsync
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"runtime"
@@ -21,11 +22,11 @@ func TestSingleFlight_PanicDoesNotWedgeKey(t *testing.T) {
 				t.Fatal("panic must propagate to the leader caller")
 			}
 		}()
-		_, _ = g.Do("k", func() (int, error) { panic("boom") })
+		_, _ = g.Do(context.Background(), "k", func() (int, error) { panic("boom") })
 	}()
 
 	// If the key were still held, this Do would deadlock on wg.Wait().
-	got, err := g.Do("k", func() (int, error) { return 42, nil })
+	got, err := g.Do(context.Background(), "k", func() (int, error) { return 42, nil })
 	if err != nil || got != 42 {
 		t.Fatalf("after a panicking call, Do(k) = (%d, %v), want (42, nil)", got, err)
 	}
@@ -51,7 +52,7 @@ func testAbnormalLeaderSurfacesErrorToWaiters(t *testing.T, abort func()) {
 		release := make(chan struct{})
 		go func() { // leader: exits abnormally once released
 			defer func() { _ = recover() }()
-			_, _ = g.Do(key, func() (int, error) {
+			_, _ = g.Do(context.Background(), key, func() (int, error) {
 				close(entered)
 				<-release
 				abort()
@@ -68,7 +69,7 @@ func testAbnormalLeaderSurfacesErrorToWaiters(t *testing.T, abort func()) {
 		done := make(chan result, 1)
 		go func() { // waiter: tries to join the in-flight call
 			own := false
-			v, err := g.Do(key, func() (int, error) {
+			v, err := g.Do(context.Background(), key, func() (int, error) {
 				own = true // lost the race: the leader was already gone
 				return -1, nil
 			})
@@ -104,12 +105,83 @@ func TestSingleFlight_GoexitSurfacesErrorToWaiters(t *testing.T) {
 func TestSingleFlight_ReturnsValueAndError(t *testing.T) {
 	g := new(SingleFlight[string])
 
-	if v, err := g.Do("a", func() (string, error) { return "ok", nil }); v != "ok" || err != nil {
+	if v, err := g.Do(context.Background(), "a", func() (string, error) { return "ok", nil }); v != "ok" || err != nil {
 		t.Fatalf(`Do("a") = (%q, %v), want ("ok", nil)`, v, err)
 	}
 
 	sentinel := errors.New("boom")
-	if v, err := g.Do("b", func() (string, error) { return "", sentinel }); v != "" || !errors.Is(err, sentinel) {
+	if v, err := g.Do(context.Background(), "b", func() (string, error) { return "", sentinel }); v != "" || !errors.Is(err, sentinel) {
 		t.Fatalf(`Do("b") = (%q, %v), want ("", boom)`, v, err)
+	}
+}
+
+// TestSingleFlight_WaiterDoesNotInheritLeadersCancellation: the shared run
+// uses the leader's context. When that context ends, a waiter whose own
+// context is live must not be handed the leader's context error: it runs fn
+// itself. The join is retried like in testAbnormalLeaderSurfacesErrorToWaiters.
+func TestSingleFlight_WaiterDoesNotInheritLeadersCancellation(t *testing.T) {
+	g := new(SingleFlight[int])
+	for attempt := 0; attempt < 100; attempt++ {
+		key := fmt.Sprintf("k%d", attempt)
+		leaderCtx, cancel := context.WithCancel(context.Background())
+		entered := make(chan struct{})
+		go func() {
+			_, _ = g.Do(leaderCtx, key, func() (int, error) {
+				close(entered)
+				<-leaderCtx.Done()
+				return 0, leaderCtx.Err()
+			})
+		}()
+		<-entered
+
+		type result struct {
+			v      int
+			err    error
+			joined bool
+		}
+		done := make(chan result, 1)
+		go func() {
+			joined := false
+			v, err := g.Do(context.Background(), key, func() (int, error) {
+				// Runs after the leader is gone. If the leader had already
+				// been cancelled, this caller waited for it first.
+				joined = leaderCtx.Err() != nil
+				return 42, nil
+			})
+			done <- result{v, err, joined}
+		}()
+		time.Sleep(10 * time.Millisecond) // best-effort; a missed join just retries
+		cancel()
+
+		res := <-done
+		if res.v != 42 || res.err != nil {
+			t.Fatalf("waiter got (%d, %v), want (42, nil): the leader's cancellation is not the waiter's", res.v, res.err)
+		}
+		if res.joined {
+			return
+		}
+	}
+	t.Fatal("waiter never joined the leader's flight in 100 attempts")
+}
+
+// TestSingleFlight_WaiterStopsAtItsOwnDeadline: a waiter is bound by its own
+// context, not by how long the leader takes.
+func TestSingleFlight_WaiterStopsAtItsOwnDeadline(t *testing.T) {
+	g := new(SingleFlight[int])
+	entered, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	go func() {
+		_, _ = g.Do(context.Background(), "k", func() (int, error) {
+			close(entered)
+			<-release
+			return 1, nil
+		})
+	}()
+	<-entered
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := g.Do(ctx, "k", func() (int, error) { return 2, nil }); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waiter err = %v, want its own deadline", err)
 	}
 }
