@@ -72,9 +72,10 @@ WriteNotify    → append the delta to the Redis log      (no storage write)
 
 The index entry is created only at `WriteNotify`, *after* the upload succeeded —
 so a slow or aborted upload never appears in the index, and there is no pending
-state to roll back. `WriteNotify` is idempotent per handle (for an hour): a retry
-after a lost response returns success without appending a second delta, so a
-retried body can never overtake writes that landed in between.
+state to roll back. `WriteNotify` commits a handle once: a retry after a lost
+response finds the write's entry in the log and returns success without
+appending a second delta, so a retried body can never overtake writes that
+landed in between.
 
 **A read** fetches the live snapshot + the delta log after it (1 atomic Redis
 op — a Lua script returns both together, so a read can never pair a stale
@@ -493,7 +494,7 @@ name different places.
 |----------|-------------|
 | `NewWriteHandle(ctx, WriteRequest, resolve, opts...) (*WriteHandle, error)` | Reserve a UUID, derive the object path, presign a PUT against `resolve(Delta, Provider, Bucket)` (which must implement `storage.Presigner`). **No Redis op, no Client.** |
 | (caller's HTTP PUT) | The caller uploads the body itself to `handle.Upload.URL` with `handle.Upload.Method` and every `handle.Upload.Headers` entry verbatim. Lake never performs the upload. |
-| `(*Client) WriteNotify(ctx, *WriteHandle) error` | Allocate the tsSeq and atomically record the delta (carrying `handle.URI`). **No storage op.** Idempotent per handle for an hour — safe to retry |
+| `(*Client) WriteNotify(ctx, *WriteHandle) error` | Allocate the tsSeq and atomically record the delta (carrying `handle.URI`). **No storage op.** A handle is committed once, for as long as its entry is in the log — safe to retry |
 
 ```go
 type WriteRequest struct {
@@ -898,7 +899,7 @@ never derive a path: they fetch the URI the index entry names.
 ```
 NewWriteHandle: UUID v4 → object path → resolve(provider, bucket).PresignPut(path)  (NO Redis op, NO Client)
 (the caller PUTs the body to handle.Upload.URL)
-WriteNotify: Lua → dedup by uri (a replay returns the original entry) → monotonic tsSeq alloc; ZADD [mergeType, path, tsSeq, uri]  (NO storage op)
+WriteNotify: Lua → already in the log? (a replay returns the entry's tsSeq) → monotonic tsSeq alloc; ZADD [mergeType, path, uri] at that score  (NO storage op)
 ```
 
 Because tsSeq is allocated only at notify (after the upload), a slow or aborted
@@ -911,8 +912,11 @@ An aborted write leaves at most one orphaned object.
 
 ```
 lake3:d:{catalog}    ZSet  # delta — per-catalog change log
-  score  = timestamp + seqid/1e6        (e.g. 1700000000.000123)
-  member = [mergeType, path, tsSeq, uri] (JSON array; written by the notify Lua via cjson)
+  score  = timestamp + seqid/1e6        (e.g. 1700000000.000123): the write's tsSeq
+  member = [mergeType, path, uri]       (JSON array; written by the notify Lua via cjson)
+  The member holds what the handle carries and not the tsSeq, so a handle
+  notified again builds the same member: finding it in the log is how a
+  retry is recognised, and no other record of a write is kept.
 
 lake3:s:{catalog}    ZSet  # snap — every snapshot saved for the catalog
   score  = that of the stop tsSeq       (the same number as the delta it stops at)
@@ -931,10 +935,6 @@ lake3:seq:{catalog}  String  # tsSeq allocator — last issued "ts_seq" (7-day T
   duplicate tsSeq or a write that sorts below the snapshot bound.
   DeleteCatalog leaves this key in place: a catalog written again continues
   from it, so no tsSeq of a catalog is ever issued twice.
-
-lake3:n:{uri}        String  # notify dedup — the member committed for this write (1-hour TTL)
-  A repeat WriteNotify for the same handle returns this entry instead of
-  allocating again, so a retried write never overtakes later ones.
 ```
 
 The `lake3` prefix is fixed, which is why one Redis DB holds one Lake.
@@ -1254,11 +1254,12 @@ by replaying deltas. Keep snapshots in storage as durable as the bodies.
 - superseded snapshots from the days kept: they go when they are older
   than that and no longer among the newest.
 
-**One hazard remains: replayed handles.** The notify dedup record lives one
-hour; a handle notified again after that commits a *new* entry with the
-*same* URI. If a `Collect` has already deleted that object, the new entry is
-a poison delta: repair it with `RemoveDelta`, and treat a replay that late as
-the client bug it is.
+**One hazard remains: replayed handles.** A handle is recognised as already
+committed by its entry in the log. Once a `Collect` has removed that entry
+and deleted the object, notifying the handle again commits a *new* entry
+with the *same* URI, and that entry is a poison delta: its object is gone.
+Repair it with `RemoveDelta`, and treat a replay that late — after the days
+kept — as the client bug it is.
 
 **Running it.** Lake starts no timers. A nightly pass over every catalog that
 has a snapshot:
@@ -1359,8 +1360,10 @@ changes one of them is a design change, not a bug fix.
   apply on top of earlier ones.
 - **Order is notify order, in the Redis clock's seconds.** A tsSeq says when
   a write was committed, not when its body was produced or uploaded.
-- **Notify is idempotent for one hour.** A handle notified again after that
-  appends a second delta naming the same object.
+- **A handle is committed once only while its entry is in the log.** What
+  makes two notifies the same write is the merge type, the path and the URI
+  together. After a `RemoveDelta` or a `Collect` has removed the entry, the
+  same handle commits a new write.
 - **Catalogs cannot be enumerated.** There is no "list catalogs" and no
   prefix query; `IterateSnaps` yields only the catalogs that have a
   snapshot, and finds them by scanning the Redis keyspace.
@@ -1408,7 +1411,7 @@ v3 is **not** wire-compatible with v2. The headline changes:
   `internal/config` layer are gone; storage is injected via a `Resolver`.
 - **Storage is per-write + self-describing**: `WriteRequest` gains
   `Provider` + `Bucket`; the delta records `provider://bucket/path`. The delta
-  member is now a JSON array `[mergeType, path, tsSeq, uri]` and a snapshot
+  member is now a JSON array `[mergeType, path, uri]` scored by its tsSeq, and a snapshot
   record is the snapshot's `uri`, scored by its stop — old members/snaps
   don't decode; flush and repopulate.
 - **RFC 6902 removed**: only `MergeTypeReplace` (1) and `MergeTypeRFC7396` (2)

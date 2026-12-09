@@ -45,7 +45,7 @@ func (h *history) delta(catalog, bucket string, ago time.Duration) string {
 		h.t.Fatal(err)
 	}
 	uri := objkey.BuildURI("mem", bucket, path)
-	member, _ := json.Marshal([]any{MergeTypeRFC7396, "/", id.String(), uri})
+	member, _ := json.Marshal([]any{MergeTypeRFC7396, "/", uri})
 	if err := h.c.rdb.ZAdd(ctx, h.c.idx.Prefix()+":d:"+catalog, redis.Z{Score: id.Score(), Member: string(member)}).Err(); err != nil {
 		h.t.Fatal(err)
 	}
@@ -100,7 +100,7 @@ func indexed(t *testing.T, c *Client, catalog string) []string {
 	for _, m := range members {
 		var arr []any
 		_ = json.Unmarshal([]byte(m), &arr)
-		uris = append(uris, arr[3].(string))
+		uris = append(uris, arr[2].(string))
 	}
 	return uris
 }
@@ -560,7 +560,7 @@ func TestCollect_ManyEntriesAndFailuresInBetween(t *testing.T) {
 		id := TimeSeqID{Timestamp: start + int64(i/10), SeqID: int64(i%10 + 1)}
 		path := objkey.DeltaPath("users", fmt.Sprintf("%032x", i))
 		_ = store.Bucket("data").Put(ctx, path, []byte(`1`))
-		member, _ := json.Marshal([]any{MergeTypeReplace, "/a", id.String(), objkey.BuildURI("mem", "data", path)})
+		member, _ := json.Marshal([]any{MergeTypeReplace, "/a", objkey.BuildURI("mem", "data", path)})
 		pipe.ZAdd(ctx, prefix+":d:users", redis.Z{Score: id.Score(), Member: string(member)})
 		if i == 3 || i == 4 || i == collectPage+7 {
 			denied[path] = true

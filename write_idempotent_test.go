@@ -10,9 +10,11 @@ import (
 // whose Notify succeeded but whose response was lost is retried by the
 // client, possibly after other writes landed. The retry must return success
 // WITHOUT appending a second delta — otherwise the retried body gets a newer
-// tsSeq than the writes in between and silently overwrites them.
+// tsSeq than the writes in between and silently overwrites them. That holds
+// while the write is in the log, snapshotted or not. Once an operator has
+// removed it, the handle commits again, as a new write.
 func TestWriteNotify_IdempotentRetry_Redis(t *testing.T) {
-	c, store, ctx := newMemClient(t)
+	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 
 	begin := func(body string) *WriteHandle {
 		t.Helper()
@@ -56,14 +58,29 @@ func TestWriteNotify_IdempotentRetry_Redis(t *testing.T) {
 		t.Fatalf("doc = %s, want /x=2 (B must not be overwritten by A's retry)", got)
 	}
 
-	// A retry of a write the operator removed must not resurrect it.
+	// A read snapshots the catalog; the entries stay in the log, and a retry
+	// that comes after is still the same write.
+	if _, err := c.saveSnapshot(ctx, "acct", list.Entries[1].TsSeq, []byte(got)); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.WriteNotify(ctx, hA); err != nil {
+		t.Fatalf("retried Notify A after a snapshot: %v", err)
+	}
+	after := c.List(ctx, "acct")
+	if after.Err != nil || after.LatestSnap == nil || len(after.Entries) != 0 {
+		t.Fatalf("after the snapshot and a retry: %+v; want nothing past the snapshot", after)
+	}
+
+	// A write the operator removed is no longer in the log: its handle
+	// commits it again, and it is then the newest write.
 	if removed, err := c.RemoveDelta(ctx, "acct", list.Entries[0].TsSeq.String()); err != nil || !removed {
 		t.Fatalf("RemoveDelta: removed=%v err=%v", removed, err)
 	}
 	if err := c.WriteNotify(ctx, hA); err != nil {
 		t.Fatalf("Notify A after removal: %v", err)
 	}
-	if n := len(c.List(ctx, "acct").Entries); n != 1 {
-		t.Fatalf("entries after removal + retry = %d, want 1", n)
+	again := c.List(ctx, "acct")
+	if again.Err != nil || len(again.Entries) != 1 || again.Entries[0].URI != hA.URI || again.Entries[0].TsSeq.Score() <= list.Entries[1].TsSeq.Score() {
+		t.Fatalf("after the removal and a retry: %+v; want A committed again, after B", again.Entries)
 	}
 }

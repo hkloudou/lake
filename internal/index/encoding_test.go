@@ -11,12 +11,14 @@ import (
 const testURI = "oss://my-bucket/users/0123456789abcdef.dat"
 
 // mkMember builds a delta member the way the notify Lua script does:
-// a JSON array [mergeType, fieldPath, tsSeq, uri].
-func mkMember(mt int, path, tsSeq, uri string) string {
-	b, _ := json.Marshal([]any{mt, path, tsSeq, uri})
+// a JSON array [mergeType, fieldPath, uri].
+func mkMember(mt int, path, uri string) string {
+	b, _ := json.Marshal([]any{mt, path, uri})
 	return string(b)
 }
 
+// A delta member holds the merge type, the path and the uri; the write's
+// tsSeq is the score, and DecodeDeltaMember takes it from there.
 func TestDecodeMember(t *testing.T) {
 	u := testURI
 	tests := []struct {
@@ -28,19 +30,17 @@ func TestDecodeMember(t *testing.T) {
 		expectURI       string
 		expectError     bool
 	}{
-		{mkMember(1, "/user/name", "1700000000_1", u), 1700000000.000001, "/user/name", MergeTypeReplace, TimeSeqID{1700000000, 1}, u, false},
-		{mkMember(2, "/profile", "1700000000_2", u), 1700000000.000002, "/profile", MergeTypeRFC7396, TimeSeqID{1700000000, 2}, u, false},
-		{mkMember(1, "/"+strings.Repeat("a", utils.MaxFieldPathLen+64), "1700000000_3", u), 1700000000.000003, "", 0, TimeSeqID{}, "", true}, // path over cap
+		{mkMember(1, "/user/name", u), 1700000000.000001, "/user/name", MergeTypeReplace, TimeSeqID{1700000000, 1}, u, false},
+		{mkMember(2, "/profile", u), 1700000000.000002, "/profile", MergeTypeRFC7396, TimeSeqID{1700000000, 2}, u, false},
+		{mkMember(1, "/"+strings.Repeat("a", utils.MaxFieldPathLen+64), u), 1700000000.000003, "", 0, TimeSeqID{}, "", true}, // path over cap
 		// Invalid formats
 		{"not json", 0, "", 0, TimeSeqID{}, "", true},
-		{`[1,"/x"]`, 0, "", 0, TimeSeqID{}, "", true},                                            // too few elements
-		{`[1,"/x","1700000000_1","oss://b/k","extra"]`, 0, "", 0, TimeSeqID{}, "", true},         // too many
-		{mkMember(0, "/x", "1700000000_1", u), 0, "", 0, TimeSeqID{}, "", true},                  // merge type 0
-		{mkMember(3, "/x", "1700000000_1", u), 0, "", 0, TimeSeqID{}, "", true},                  // merge type 3 (RFC6902 removed)
-		{mkMember(1, "x", "1700000000_1", u), 1700000000.000001, "", 0, TimeSeqID{}, "", true},   // bad path (no leading /)
-		{mkMember(1, "/x", "invalid", u), 0, "", 0, TimeSeqID{}, "", true},                       // bad tsSeq
-		{mkMember(1, "/x", "1700000000_1", ""), 1700000000.000001, "", 0, TimeSeqID{}, "", true}, // empty uri
-		{mkMember(1, "/x", "1700000000_1", u), 1700000000.000002, "", 0, TimeSeqID{}, "", true},  // score mismatch
+		{`[1,"/x"]`, 0, "", 0, TimeSeqID{}, "", true},                            // too few elements
+		{`[1,"/x","1700000000_1","oss://b/k"]`, 0, "", 0, TimeSeqID{}, "", true}, // too many: what an earlier version stored
+		{mkMember(0, "/x", u), 0, "", 0, TimeSeqID{}, "", true},                  // merge type 0
+		{mkMember(3, "/x", u), 0, "", 0, TimeSeqID{}, "", true},                  // merge type 3 (RFC6902 removed)
+		{mkMember(1, "x", u), 1700000000.000001, "", 0, TimeSeqID{}, "", true},   // bad path (no leading /)
+		{mkMember(1, "/x", ""), 1700000000.000001, "", 0, TimeSeqID{}, "", true}, // empty uri
 	}
 	for _, tt := range tests {
 		d, err := DecodeDeltaMember(tt.member, tt.score)

@@ -7,33 +7,34 @@ import "github.com/redis/go-redis/v9"
 // on a cold script cache).
 // The two that work with a tsSeq share tsSeqLua (encoding.go).
 
-// notifyScript allocates a TimeSeqID and appends the delta member in one step.
+// notifyScript commits a write: it allocates a TimeSeqID and appends the
+// delta member, in one step.
+//
+// A handle is committed once. The member holds what the handle carries —
+// merge type, path, uri — and not the tsSeq, so notifying a handle again
+// builds the same member, finds it in the log and returns the tsSeq it has.
+// Handles travel through clients that retry on timeouts; appending again
+// would give the retried body a NEWER tsSeq than the writes that landed in
+// between and silently overwrite them. This holds for as long as the entry
+// is in the log; a handle notified after its entry was removed (RemoveDelta,
+// Collect) is committed as a new write.
 //
 // Allocation is monotonic per catalog: the issued (ts, seq) is floored by the
 // allocator key (last issued pair), the snap stop and the newest delta, so a
 // backwards Redis clock (NTP step, failover) can never mint a duplicate or a
-// write that sorts at-or-below the snapshot bound, which reads would skip
-// (and an operator's index trim would delete). When the 999,999 seq budget of a second is exhausted
-// allocation spills into the next second.
+// write that sorts at-or-below the snapshot bound, which reads would skip.
+// When the 999,999 seq budget of a second is exhausted allocation spills
+// into the next second.
 //
-// Notify is idempotent per uri for the dedup TTL: the committed member is
-// remembered under KEYS[4] and a repeat call returns it without allocating
-// again. Handles travel through clients that retry on timeouts; a naive
-// re-append would give the retried body a NEWER tsSeq than writes that landed
-// in between and silently overwrite them. The record outlives RemoveDelta, so
-// a retry of a removed write cannot resurrect it.
-//
-// KEYS[1] = delta zset, KEYS[2] = snap zset, KEYS[3] = allocator key,
-// KEYS[4] = dedup key; ARGV[1] = fieldPath, ARGV[2] = mergeType, ARGV[3] = uri,
-// ARGV[4] = dedup TTL seconds. Returns {ts, seq}.
+// KEYS[1] = delta zset, KEYS[2] = snap zset, KEYS[3] = allocator key;
+// ARGV[1] = fieldPath, ARGV[2] = mergeType, ARGV[3] = uri. Returns {ts, seq}.
 const notifyScript = tsSeqLua + `
-local zsetKey, snapsKey, allocKey, dedupKey = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
-local fieldPath, mergeType, uri, dedupTTL = ARGV[1], ARGV[2], ARGV[3], ARGV[4]
+local zsetKey, snapsKey, allocKey = KEYS[1], KEYS[2], KEYS[3]
+local member = cjson.encode({tonumber(ARGV[2]), ARGV[1], ARGV[3]})
 
-local prev = redis.call("GET", dedupKey)
-if prev then
-  local pts, pseq = parse_tsseq(cjson.decode(prev)[3])
-  return {pts, pseq}
+local committed = redis.call("ZSCORE", zsetKey, member)
+if committed then
+  return {tsseq_of_score(committed)}
 end
 
 local ts = tonumber(redis.call("TIME")[1])
@@ -62,14 +63,11 @@ end
 if ts > 8589934591 then
   return redis.error_reply("timestamp " .. ts .. " beyond score-safe cap (server clock misconfigured?)")
 end
-local tsSeq = ts .. "_" .. seq
-redis.call("SET", allocKey, tsSeq, "EX", 604800)
+redis.call("SET", allocKey, ts .. "_" .. seq, "EX", 604800)
 
--- score MUST stay bit-identical to TimeSeqID.Score(): the read path
--- recomputes it and DecodeDeltaMember rejects a mismatch.
-local member = cjson.encode({tonumber(mergeType), fieldPath, tsSeq, uri})
+-- The score MUST stay bit-identical to TimeSeqID.Score(): the read path
+-- takes the tsSeq back out of it.
 redis.call("ZADD", zsetKey, ts + (seq / 1000000.0), member)
-redis.call("SET", dedupKey, member, "EX", dedupTTL)
 return {ts, seq}
 `
 

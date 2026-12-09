@@ -4,20 +4,16 @@ import (
 	"context"
 	"fmt"
 	"strconv"
-	"time"
 )
 
-// notifyDedupTTL bounds how long a Notify stays idempotent for its uri. It
-// covers every realistic retry loop; a later repeat is a new write.
-const notifyDedupTTL = time.Hour
-
-// Notify allocates a TimeSeqID for an already-uploaded delta and commits it
-// (see notifyScript). A repeat call with the same uri within notifyDedupTTL
-// returns the entry the first call committed.
+// Notify commits an already-uploaded delta: it allocates a TimeSeqID and
+// appends the entry (see notifyScript). A repeat call for the same write —
+// the same merge type, path and uri — returns the tsSeq the first call
+// committed, for as long as that entry is in the log.
 func (x *Index) Notify(ctx context.Context, catalog, fieldPath string, mergeType MergeType, uri string) (TimeSeqID, error) {
 	res, err := luaNotify.Run(ctx, x.rdb,
-		[]string{x.deltaKey(catalog), x.snapKey(catalog), x.allocKey(catalog), x.dedupKey(uri)},
-		fieldPath, int(mergeType), uri, int64(notifyDedupTTL/time.Second),
+		[]string{x.deltaKey(catalog), x.snapKey(catalog), x.allocKey(catalog)},
+		fieldPath, int(mergeType), uri,
 	).Slice()
 	if err != nil {
 		return TimeSeqID{}, fmt.Errorf("notify: %w", err)

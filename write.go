@@ -126,8 +126,11 @@ func NewWriteHandle(ctx context.Context, req WriteRequest, resolve storage.Resol
 
 // WriteNotify commits a write: allocates a tsSeq and records the delta
 // (carrying handle.URI) in Redis. No storage op — the body is already at
-// handle.URI. Idempotent per handle for an hour: a retry after a lost
-// response returns success without appending a second delta.
+// handle.URI. A handle is committed once: a retry after a lost response
+// returns success without appending a second delta, for as long as the
+// write's entry is in the catalog's log. A handle notified after its entry
+// was removed — by RemoveDelta, or by a Collect — is committed as a new
+// write.
 //
 // Handles round-trip through clients Lake does not trust, so the URI's object
 // path must be a delta path of this handle's own Catalog (the catalog, "/", a

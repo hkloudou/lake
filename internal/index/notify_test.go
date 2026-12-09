@@ -2,6 +2,7 @@ package index
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/redis/go-redis/v9"
@@ -9,10 +10,8 @@ import (
 
 // TestNotifyMemberConsistency_Redis pins the Lua↔Go contract: the notify
 // script is the sole encoder of a delta (member via cjson, score via
-// ts + seq/1e6) and DecodeDeltaMember + TimeSeqID.Score are the decoders.
-// Only a real Redis catches a drift between the two. It also pins notify's
-// idempotency: a repeat call for the same uri returns the original tsSeq and
-// appends nothing.
+// ts + seq/1e6) and DecodeDeltaMember + TimeSeqIDOfScore are the decoders.
+// Only a real Redis catches a drift between the two.
 func TestNotifyMemberConsistency_Redis(t *testing.T) {
 	rdb, prefix := indexTestRedis(t)
 	x := New(rdb, prefix)
@@ -23,32 +22,83 @@ func TestNotifyMemberConsistency_Redis(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Notify #1: %v", err)
 	}
-	if _, err := x.Notify(ctx, catalog, "/", MergeTypeReplace, "oss://bucket/users/b.dat"); err != nil {
+	ts2, err := x.Notify(ctx, catalog, "/", MergeTypeReplace, "oss://bucket/users/b.dat")
+	if err != nil {
 		t.Fatalf("Notify #2: %v", err)
-	}
-	again, err := x.Notify(ctx, catalog, "/profile", MergeTypeRFC7396, "oss://bucket/users/a.dat")
-	if err != nil || again != ts1 {
-		t.Fatalf("repeat Notify = %v/%v, want the original %v (idempotent)", again, err, ts1)
 	}
 
 	zs, err := rdb.ZRangeByScoreWithScores(ctx, x.deltaKey(catalog), &redis.ZRangeBy{Min: "-inf", Max: "+inf"}).Result()
-	if err != nil {
-		t.Fatalf("zrange: %v", err)
+	if err != nil || len(zs) != 2 {
+		t.Fatalf("zset = %v, %v; want the two writes", zs, err)
 	}
-	if len(zs) != 2 {
-		t.Fatalf("zset entries = %d, want 2 (the repeat must not append)", len(zs))
-	}
-	for _, z := range zs {
-		d, derr := DecodeDeltaMember(z.Member.(string), z.Score)
-		if derr != nil {
-			t.Fatalf("DecodeDeltaMember(%q, %.6f): %v — Lua member drifted from the Go decoder", z.Member, z.Score, derr)
+	for i, want := range []struct {
+		tsSeq TimeSeqID
+		mt    MergeType
+		path  string
+		uri   string
+	}{{ts1, MergeTypeRFC7396, "/profile", "oss://bucket/users/a.dat"}, {ts2, MergeTypeReplace, "/", "oss://bucket/users/b.dat"}} {
+		d := DecodeOrFatal(t, zs[i])
+		if d.TsSeq != want.tsSeq || d.TsSeq.Score() != zs[i].Score || d.MergeType != want.mt || d.Path != want.path || d.URI != want.uri {
+			t.Fatalf("entry %d decodes to %+v at score %v; want %+v — the Lua member or score drifted from the Go decoder", i, d, zs[i].Score, want)
 		}
-		if d.TsSeq.Score() != z.Score {
-			t.Fatalf("score lockstep broken for %s: Go=%v, Redis=%v", d.TsSeq, d.TsSeq.Score(), z.Score)
-		}
 	}
-	if zs[0].Member.(string) == zs[1].Member.(string) || DecodeOrFatal(t, zs[0]).TsSeq != ts1 {
-		t.Fatalf("first stored member %q is not the one Notify #1 returned (%v)", zs[0].Member, ts1)
+}
+
+// TestNotifyCommitsAHandleOnce: notifying a write again finds its entry in
+// the log and returns the tsSeq it has, without appending and without a
+// record of its own anywhere else — whatever was written in between, and
+// whether or not a snapshot has absorbed it since. What makes two calls the
+// same write is the merge type, the path and the uri together. Once the
+// entry is gone from the log, the same call is a new write.
+func TestNotifyCommitsAHandleOnce(t *testing.T) {
+	rdb, prefix := indexTestRedis(t)
+	x := New(rdb, prefix)
+	ctx := context.Background()
+	notify := func(path, uri string) TimeSeqID {
+		t.Helper()
+		id, err := x.Notify(ctx, "users", path, MergeTypeRFC7396, uri)
+		if err != nil {
+			t.Fatalf("Notify: %v", err)
+		}
+		return id
+	}
+	entries := func() int64 { return rdb.ZCard(ctx, x.deltaKey("users")).Val() }
+
+	a := notify("/profile", "oss://bucket/users/a.dat")
+	b := notify("/profile", "oss://bucket/users/b.dat")
+	if again := notify("/profile", "oss://bucket/users/a.dat"); again != a || entries() != 2 {
+		t.Fatalf("the repeat got %v with %d entries; want the original %v and still 2", again, entries(), a)
+	}
+
+	// A snapshot absorbs both; the entries stay in the log until a Collect.
+	if err := x.AddSnap(ctx, "users", b, "oss://bucket/users/"+b.String()+".snap"); err != nil {
+		t.Fatal(err)
+	}
+	if again := notify("/profile", "oss://bucket/users/a.dat"); again != a || entries() != 2 {
+		t.Fatalf("the repeat after a snapshot got %v with %d entries; want the original %v and still 2", again, entries(), a)
+	}
+	if l := x.List(ctx, "users"); l.Err != nil || len(l.Deltas) != 0 {
+		t.Fatalf("List = %+v; want nothing past the snapshot", l)
+	}
+
+	// The index holds the log, the snapshots and the allocator: nothing else.
+	keys, _ := rdb.Keys(ctx, prefix+":*").Result()
+	slices.Sort(keys)
+	if want := []string{x.deltaKey("users"), x.snapKey("users"), x.allocKey("users")}; !slices.Equal(keys, want) {
+		t.Fatalf("keys = %v, want %v", keys, want)
+	}
+
+	// The same uri under another path is another write.
+	if other := notify("/settings", "oss://bucket/users/a.dat"); other == a || entries() != 3 {
+		t.Fatalf("the same uri under another path got %v with %d entries; want a new write", other, entries())
+	}
+
+	// Removed from the log, the handle commits again, as the newest write.
+	if removed, err := x.RemoveDelta(ctx, "users", a); err != nil || !removed {
+		t.Fatalf("RemoveDelta = %v, %v", removed, err)
+	}
+	if again := notify("/profile", "oss://bucket/users/a.dat"); again.Score() <= b.Score() || entries() != 3 {
+		t.Fatalf("the repeat after the removal got %v with %d entries; want a new write after %v", again, entries(), b)
 	}
 }
 

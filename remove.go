@@ -23,6 +23,9 @@ import (
 // write: nothing marks the catalog as changed. Removing the newest write is
 // exact: the snapshot of such a read is refused and the samples recompute.
 //
+// The write's handle can commit it again: once the entry is gone, a
+// WriteNotify with that handle is a new write.
+//
 // DESTRUCTIVE: the removed write disappears from every future read.
 func (c *Client) RemoveDelta(ctx context.Context, catalog, tsSeq string) (bool, error) {
 	c.emitEvent(catalog, "RemoveDelta", map[string]any{"tsSeq": tsSeq})

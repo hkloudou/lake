@@ -21,38 +21,30 @@ const (
 )
 
 // DecodeDeltaMember parses a delta member — the JSON array [mergeType, path,
-// tsSeq, uri] the notify script writes via cjson — and verifies its score
-// matches the embedded tsSeq.
+// uri] the notify script writes via cjson. The write's tsSeq is not in the
+// member: it is the score. That is what makes a write's member the same
+// every time its handle is notified, and so the one thing notify has to look
+// for to know a handle is already committed.
 func DecodeDeltaMember(member string, score float64) (*DeltaInfo, error) {
 	var arr []json.RawMessage
-	if err := json.Unmarshal([]byte(member), &arr); err != nil || len(arr) != 4 {
+	if err := json.Unmarshal([]byte(member), &arr); err != nil || len(arr) != 3 {
 		return nil, fmt.Errorf("invalid delta member %q", member)
 	}
 	var mt int
 	if err := json.Unmarshal(arr[0], &mt); err != nil || mt < 1 || mt > 2 {
 		return nil, fmt.Errorf("invalid merge type in %q", member)
 	}
-	var path, tsSeqStr, uri string
+	var path, uri string
 	if err := json.Unmarshal(arr[1], &path); err != nil {
 		return nil, fmt.Errorf("invalid path in %q: %w", member, err)
 	}
 	if err := utils.ValidateFieldPath(path); err != nil {
 		return nil, fmt.Errorf("invalid path in %q: %w", member, err)
 	}
-	if err := json.Unmarshal(arr[2], &tsSeqStr); err != nil {
-		return nil, fmt.Errorf("invalid tsSeq in %q: %w", member, err)
-	}
-	tsSeq, err := ParseTimeSeqID(tsSeqStr)
-	if err != nil {
-		return nil, fmt.Errorf("invalid tsSeq in %q: %w", member, err)
-	}
-	if tsSeq.Score() != score {
-		return nil, fmt.Errorf("score mismatch in %q (member=%.6f, redis=%.6f)", member, tsSeq.Score(), score)
-	}
-	if err := json.Unmarshal(arr[3], &uri); err != nil || uri == "" {
+	if err := json.Unmarshal(arr[2], &uri); err != nil || uri == "" {
 		return nil, fmt.Errorf("invalid uri in %q", member)
 	}
-	return &DeltaInfo{Member: member, Score: score, Path: path, TsSeq: tsSeq, MergeType: MergeType(mt), URI: uri}, nil
+	return &DeltaInfo{Member: member, Score: score, Path: path, TsSeq: TimeSeqIDOfScore(score), MergeType: MergeType(mt), URI: uri}, nil
 }
 
 // decodeSnap reads one snapshot record: a member of the catalog's snap zset
