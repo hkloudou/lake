@@ -30,7 +30,7 @@ func TestNewSamplerValidates(t *testing.T) {
 		}()
 		fn()
 	}
-	for _, bad := range []string{"", "a:b", "a|b", "(paren", "has space", "中文"} {
+	for _, bad := range []string{"", "a:b", "a|b", "(paren", "has space", "\u4e2d\u6587"} {
 		mustPanic("indicator "+bad, func() { NewSampler(bad, oneCatalog, loader) })
 	}
 	mustPanic("nil names", func() { NewSampler[string, int]("x", nil, loader) })
@@ -53,11 +53,9 @@ func TestSampleField(t *testing.T) {
 		t.Errorf("quad key: got %s, %v", got, err)
 	}
 
-	// A joined string would map these two keys to the same "a/b/c".
-	left, _ := sampleField([2]string{"a/b", "c"})
-	right, _ := sampleField([2]string{"a", "b/c"})
-	if left == right {
-		t.Errorf("distinct keys share the field %s", left)
+	// A plain string key may be a whole catalog name.
+	if got, err := sampleField("acme/c42/orders"); err != nil || got != `"acme/c42/orders"` {
+		t.Errorf("string key with slashes: got %s, %v", got, err)
 	}
 	// Same strings, different tuple length: different keys, different fields.
 	pair, _ := sampleField([2]string{"a", "b"})
@@ -73,6 +71,9 @@ func TestSampleField(t *testing.T) {
 		"short pair literal": func() (string, error) { return sampleField([2]string{"A"}) },
 		"empty middle":       func() (string, error) { return sampleField([3]string{"A", "", "x"}) },
 		"invalid utf-8":      func() (string, error) { return sampleField([2]string{"A", "\xff"}) },
+		// Joined with "/", these two would name what ["a","b","c"] names.
+		"slash in first":  func() (string, error) { return sampleField([2]string{"a/b", "c"}) },
+		"slash in second": func() (string, error) { return sampleField([2]string{"a", "b/c"}) },
 	} {
 		if got, err := bad(); err == nil {
 			t.Errorf("%s: expected an error, got field %s", name, got)

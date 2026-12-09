@@ -57,7 +57,7 @@ func TestValidateCatalog_Rejected(t *testing.T) {
 		{"ampersand", "tenant&users"},
 		{"space", "tenant users"},
 		{"tab", "tenant\tusers"},
-		{"unicode", "用户"},
+		{"unicode", "\u7528\u6237"},
 		{"backslash", "tenant\\users"},
 		{"asterisk", "tenant*users"},
 		{"question_mark", "tenant?users"},
@@ -107,7 +107,7 @@ func TestValidateFieldPath(t *testing.T) {
 		{"contains # symbol", "/user#tag", true},
 		{"starts with dot", "/.config", true},
 		{"segment starts with dot", "/user/.config", true},
-		{"contains chinese characters", "/用户", true},
+		{"contains non-ASCII characters", "/\u7528\u6237", true},
 	}
 
 	for _, tt := range tests {

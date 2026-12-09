@@ -1,6 +1,6 @@
 // Package objkey renders Lake's canonical object paths and storage URIs.
 // Both are part of the Lake data spec: a delta's URI (provider://bucket/path)
-// is a complete, portable object locator that any S3/OSS tool can fetch.
+// is a complete, portable object locator that any object-store tool can fetch.
 //
 // A path is the catalog as it is, then one file name. The catalog charset
 // (ASCII letters, digits, "_", ".", "-", segments joined by "/") needs no

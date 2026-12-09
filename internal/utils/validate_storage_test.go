@@ -19,7 +19,7 @@ func TestValidateStorageProviderBucket(t *testing.T) {
 
 	// "/" and ":" would desynchronise BuildURI/ParseURI; the rest are the
 	// usual delimiter / convention hazards shared with catalog names.
-	invalid := []string{"", "a/b", "a:b", "a|b", ".hidden", "-flag", "空", "a b", "a\tb",
+	invalid := []string{"", "a/b", "a:b", "a|b", ".hidden", "-flag", "\u7a7a", "a b", "a\tb",
 		strings.Repeat("b", MaxStoragePartLen+1)}
 	for _, s := range invalid {
 		if err := ValidateStorageProvider(s); err == nil {

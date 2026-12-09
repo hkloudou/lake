@@ -17,6 +17,9 @@ import (
 // tuple of strings (a tenant and a company code, say). The length is part of
 // the type, so a Sampler declared for [2]string cannot be called with three
 // strings, and it is a plain value that Batch can key its results by.
+//
+// Each element of a tuple is one name segment: it cannot be empty and cannot
+// contain "/". A plain string key may be a whole catalog name, "/" included.
 type SampleKey interface {
 	string | [2]string | [3]string | [4]string
 }
@@ -212,16 +215,18 @@ func (s *Sampler[K, T]) loadAndCache(ctx context.Context, c *Client, j *sampleJo
 	return memo.Data, err
 }
 
-// sampleField renders a key as its memo hash field: the JSON of the string,
-// or of the tuple. JSON rather than a joined string, so ["a/b","c"] and
-// ["a","b/c"] can never share a field. An empty element is rejected: a
-// too-short array literal compiles with "" in the missing slot, and that
-// must not quietly read some other catalog.
+// sampleField checks a key and renders it as its memo hash field: the JSON
+// of the string, or of the tuple, so a string key and a tuple never share a
+// field. An empty element is rejected: a too-short array literal compiles
+// with "" in the missing slot, and that must not quietly read some other
+// catalog. So is "/" inside a tuple element: joined into a catalog name,
+// ["a/b","c"] and ["a","b","c"] would be the same thing under two keys.
 func sampleField[K SampleKey](key K) (string, error) {
 	var parts []string
+	tuple := true
 	switch k := any(key).(type) {
 	case string:
-		parts = []string{k}
+		parts, tuple = []string{k}, false
 	case [2]string:
 		parts = k[:]
 	case [3]string:
@@ -232,6 +237,9 @@ func sampleField[K SampleKey](key K) (string, error) {
 	for _, p := range parts {
 		if p == "" || !utf8.ValidString(p) {
 			return "", fmt.Errorf("lake: sample key %q has an empty or non-UTF-8 element", parts)
+		}
+		if tuple && strings.Contains(p, "/") {
+			return "", fmt.Errorf(`lake: sample key %q: an element of a tuple key is one name segment, without "/"`, parts)
 		}
 	}
 	b, err := json.Marshal(key)

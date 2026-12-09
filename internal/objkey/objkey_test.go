@@ -4,7 +4,7 @@ import "testing"
 
 // The object path and URI shapes are part of Lake's DATA SPEC: every recorded
 // delta/snap URI must stay fetchable by future versions (and by plain
-// S3/OSS tooling), so these tests pin the exact rendered forms — a change
+// object-store tooling), so these tests pin the exact rendered forms — a change
 // that breaks one of them breaks already-written deployments.
 
 func TestDeltaAndSnapPathShape(t *testing.T) {

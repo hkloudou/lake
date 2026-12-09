@@ -27,9 +27,8 @@ type Storage interface {
 }
 
 // Presigner is an optional capability: a Storage that can mint an HTTP-signed
-// URL for a direct client upload. Object stores (OSS / S3 / COS) implement it;
-// the memory backend does not, and NewWriteHandle returns
-// ErrPresignNotSupported for it.
+// URL for a direct client upload. The OSS backend implements it; the memory
+// backend does not, and NewWriteHandle returns ErrPresignNotSupported for it.
 type Presigner interface {
 	PresignPut(ctx context.Context, catalog, path string, opts PresignOptions) (PresignedUpload, error)
 }
@@ -73,7 +72,7 @@ type Resolver func(kind Kind, provider, bucket string) (Storage, error)
 // PresignOptions tunes the signed PUT.
 type PresignOptions struct {
 	TTL          time.Duration     // signature validity
-	UserMetadata map[string]string // mapped to x-oss-meta-* / x-amz-meta-*
+	UserMetadata map[string]string // stored as object metadata (x-oss-meta-* on OSS)
 	ContentType  string            // optional; if set, signed and required
 }
 
