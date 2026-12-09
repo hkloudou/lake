@@ -21,7 +21,7 @@ func TestDeleteCatalog_Redis(t *testing.T) {
 	resolve := func(_ storage.Kind, _, bucket string) (storage.Storage, error) {
 		return presignBucket{store.Bucket(bucket)}, nil
 	}
-	c := New(prefix, rdb, resolve, WithSnapTarget("mem", "snaps"))
+	c := newClient(prefix, rdb, resolve, WithSnapTarget("mem", "snaps"))
 	ctx := context.Background()
 
 	write := func(body string) {

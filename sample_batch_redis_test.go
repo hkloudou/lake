@@ -22,7 +22,7 @@ func TestBatchSample_HitsAndMisses_Redis(t *testing.T) {
 	prefix := testPrefix(t)
 	cleanupKeys(t, rdb, prefix+":*")
 
-	c := New(prefix, rdb, memResolver())
+	c := newClient(prefix, rdb, memResolver())
 
 	ctx := context.Background()
 

@@ -24,7 +24,7 @@ func TestPoisonBodyFailsLoudly_Redis(t *testing.T) {
 	resolve := func(_ storage.Kind, provider, bucket string) (storage.Storage, error) {
 		return presignBucket{store.Bucket(bucket)}, nil
 	}
-	c := New(prefix, rdb, resolve, WithSnapTarget("mem", "snaps"))
+	c := newClient(prefix, rdb, resolve, WithSnapTarget("mem", "snaps"))
 
 	ctx := context.Background()
 	h, err := beginWrite(c, WriteRequest{

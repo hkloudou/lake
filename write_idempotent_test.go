@@ -23,7 +23,7 @@ func TestWriteNotify_IdempotentRetry_Redis(t *testing.T) {
 	resolve := func(_ storage.Kind, _, bucket string) (storage.Storage, error) {
 		return presignBucket{store.Bucket(bucket)}, nil
 	}
-	c := New(prefix, rdb, resolve)
+	c := newClient(prefix, rdb, resolve)
 	ctx := context.Background()
 
 	begin := func(body string) *WriteHandle {

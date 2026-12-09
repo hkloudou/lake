@@ -34,7 +34,7 @@ func TestWithSnapMinDeltas_Redis(t *testing.T) {
 		}
 		return presignBucket{store.Bucket(bucket)}, nil
 	}
-	c := New(prefix, rdb, resolve, WithSnapTarget("mem", "snaps"), WithSnapMinDeltas(3))
+	c := newClient(prefix, rdb, resolve, WithSnapTarget("mem", "snaps"), WithSnapMinDeltas(3))
 	ctx := context.Background()
 
 	writeAndRead := func() {

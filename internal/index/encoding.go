@@ -51,7 +51,7 @@ func DecodeDeltaMember(member string, score float64) (*DeltaInfo, error) {
 	return &DeltaInfo{Member: member, Score: score, Path: path, TsSeq: tsSeq, MergeType: MergeType(mt), URI: uri}, nil
 }
 
-// Snap value layout: the JSON array [tsSeq, uri], stored under "<prefix>:s"
+// Snap value layout: the JSON array [tsSeq, uri], stored under "lake3:s"
 // keyed by catalog.
 func EncodeSnapValue(stop TimeSeqID, uri string) (string, error) {
 	b, err := json.Marshal([2]string{stop.String(), uri})

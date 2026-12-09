@@ -22,7 +22,7 @@ func newMemClient(t *testing.T, opts ...func(*option)) (*Client, *mem.Store, con
 	resolve := func(_ storage.Kind, _, bucket string) (storage.Storage, error) {
 		return presignBucket{store.Bucket(bucket)}, nil
 	}
-	c := New(prefix, rdb, resolve, opts...)
+	c := newClient(prefix, rdb, resolve, opts...)
 	return c, store, context.Background()
 }
 

@@ -26,7 +26,7 @@ func benchClient(b *testing.B, nDeltas int) (*Client, context.Context) {
 	resolve := func(_ storage.Kind, _, bucket string) (storage.Storage, error) {
 		return presignBucket{store.Bucket(bucket)}, nil
 	}
-	c := New(prefix, rdb, resolve)
+	c := newClient(prefix, rdb, resolve)
 
 	ctx := context.Background()
 	for i := 0; i < nDeltas; i++ {

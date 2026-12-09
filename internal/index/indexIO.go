@@ -3,13 +3,14 @@ package index
 import "github.com/redis/go-redis/v9"
 
 // Index is Lake's Redis index: the per-catalog delta log, the snap pointers,
-// the tsSeq allocator and the notify dedup records, all under one key prefix.
+// the tsSeq allocator and the notify dedup records, all under one key prefix
+// (the lake package always passes "lake3"; tests pass their own).
 //
-//	{prefix}:d:{catalog}   ZSet    delta log; score = ts + seq/1e6, member = [mergeType, path, tsSeq, uri]
-//	{prefix}:s             Hash    catalog → [tsSeq, uri]; "{catalog}:rg" → removal generation
-//	{prefix}:seq:{catalog} String  last issued "ts_seq" (7-day TTL)
-//	{prefix}:n:{uri}       String  member committed for this write (dedup, 1-hour TTL)
-//	{prefix}:m:{indicator} Hash    sample memo (owned by the lake package)
+//	lake3:d:{catalog}   ZSet    delta log; score = ts + seq/1e6, member = [mergeType, path, tsSeq, uri]
+//	lake3:s             Hash    catalog → [tsSeq, uri]; "{catalog}:rg" → removal generation
+//	lake3:seq:{catalog} String  last issued "ts_seq" (7-day TTL)
+//	lake3:n:{uri}       String  member committed for this write (dedup, 1-hour TTL)
+//	lake3:m:{indicator} Hash    sample memo (owned by the lake package)
 type Index struct {
 	rdb    *redis.Client
 	prefix string

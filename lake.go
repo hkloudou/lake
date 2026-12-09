@@ -13,7 +13,7 @@ import (
 )
 
 // Client is the entry point for Lake v3. Everything is wired explicitly at
-// New: a key prefix, the authoritative index Redis, and a storage Resolver.
+// New: the authoritative index Redis and a storage Resolver.
 // Lake core never imports a cloud SDK; it only calls the Storage the Resolver
 // returns. A Client has no background goroutines and nothing to close.
 type Client struct {
@@ -43,12 +43,24 @@ type option struct {
 	snapMinDeltas int
 }
 
-// New creates a Lake client. prefix namespaces every Redis key; rdb is the
-// durable index Redis; resolve maps (kind, provider, bucket) to a Storage.
-// Panics on a nil/empty argument (programmer error).
-func New(prefix string, rdb *redis.Client, resolve storage.Resolver, opts ...func(*option)) *Client {
-	if prefix == "" || rdb == nil || resolve == nil {
-		panic("lake: New requires a prefix, an index *redis.Client and a storage.Resolver")
+// keyPrefix starts every Redis key Lake writes. It is fixed, so one Redis DB
+// holds one Lake: separate deployments (test and production, say) use
+// separate Redis DBs — for the index and for the sample cache alike.
+const keyPrefix = "lake3"
+
+// New creates a Lake client. rdb is the durable index Redis; resolve maps
+// (kind, provider, bucket) to a Storage. Panics on a nil argument
+// (programmer error).
+func New(rdb *redis.Client, resolve storage.Resolver, opts ...func(*option)) *Client {
+	return newClient(keyPrefix, rdb, resolve, opts...)
+}
+
+// newClient is New with the key prefix as an argument. Only tests pass one of
+// their own: it lets them share a developer's Redis without touching its
+// other keys and without flushing it.
+func newClient(prefix string, rdb *redis.Client, resolve storage.Resolver, opts ...func(*option)) *Client {
+	if rdb == nil || resolve == nil {
+		panic("lake: New requires an index *redis.Client and a storage.Resolver")
 	}
 	o := &option{sampleRdb: rdb, snapMinDeltas: 1}
 	for _, fn := range opts {
@@ -95,7 +107,7 @@ func WithSnapMinDeltas(n int) func(*option) {
 	return func(o *option) { o.snapMinDeltas = n }
 }
 
-// WithSampleCacheRedis routes the sample memo hashes ("<prefix>:m:*") to a
+// WithSampleCacheRedis routes the sample memo hashes ("lake3:m:*") to a
 // separate, evictable Redis. Defaults to the index Redis.
 func WithSampleCacheRedis(rdb *redis.Client) func(*option) {
 	return func(o *option) { o.sampleRdb = rdb }

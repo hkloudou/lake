@@ -19,10 +19,10 @@ func memResolver() storage.Resolver {
 	}
 }
 
-// newTestClientRDB builds a Client on the given index Redis with prefix "test"
-// and an in-memory storage resolver.
+// newTestClientRDB builds a Client on the given index Redis with the key
+// prefix "test" and an in-memory storage resolver.
 func newTestClientRDB(rdb *redis.Client) *Client {
-	return New("test", rdb, memResolver())
+	return newClient("test", rdb, memResolver())
 }
 
 // newTestClient builds a test Client pointed at a Redis addr (often
@@ -60,5 +60,39 @@ func newDeadClientOpts(t *testing.T, resolve storage.Resolver, opts ...func(*opt
 	t.Helper()
 	rdb := redis.NewClient(&redis.Options{Addr: unreachableRedis, DialTimeout: 200 * time.Millisecond, MaxRetries: -1, DialerRetries: 1})
 	t.Cleanup(func() { _ = rdb.Close() })
-	return New("test", rdb, resolve, opts...)
+	return newClient("test", rdb, resolve, opts...)
+}
+
+// TestNewUsesTheFixedKeyPrefix: the public constructor takes no prefix — every
+// Redis key starts with "lake3", so one Redis DB holds one Lake.
+func TestNewUsesTheFixedKeyPrefix(t *testing.T) {
+	rdb := redis.NewClient(&redis.Options{Addr: unreachableRedis})
+	t.Cleanup(func() { _ = rdb.Close() })
+	c := New(rdb, memResolver())
+	if got := c.idx.Prefix(); got != "lake3" {
+		t.Fatalf("key prefix = %q, want %q", got, "lake3")
+	}
+	if got := c.idx.SampleKey("risk"); got != "lake3:m:risk" {
+		t.Fatalf("sample memo key = %q, want %q", got, "lake3:m:risk")
+	}
+}
+
+// TestNewPanicsOnNilArguments: a missing index Redis or Resolver is a
+// programmer error, reported at construction.
+func TestNewPanicsOnNilArguments(t *testing.T) {
+	rdb := redis.NewClient(&redis.Options{Addr: unreachableRedis})
+	t.Cleanup(func() { _ = rdb.Close() })
+	for name, fn := range map[string]func(){
+		"nil redis":    func() { New(nil, memResolver()) },
+		"nil resolver": func() { New(rdb, nil) },
+	} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("%s: expected panic, got none", name)
+				}
+			}()
+			fn()
+		}()
+	}
 }

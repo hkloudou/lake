@@ -45,7 +45,7 @@ func TestCacheTier_Redis(t *testing.T) {
 	}
 
 	// Sample memo → cache tier (DB 14) via WithSampleCacheRedis.
-	c := New(prefix, idx, memResolver(), WithSampleCacheRedis(cache))
+	c := newClient(prefix, idx, memResolver(), WithSampleCacheRedis(cache))
 	stop := index.TimeSeqID{Timestamp: 1700000100, SeqID: 500}
 	list := &ListResult{client: c, catalog: "users", Entries: []index.DeltaInfo{{TsSeq: stop, Score: stop.Score()}}}
 	if _, err := NewSampler[int]("daily", func(*ListResult) (int, error) { return 42, nil }).Sample(ctx, list); err != nil {
