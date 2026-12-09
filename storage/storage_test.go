@@ -18,7 +18,7 @@ func TestKindStringExhaustiveAndUnique(t *testing.T) {
 		}
 		seen[s] = k
 	}
-	if Delta.String() != "delta" || Snap.String() != "snap" || Index.String() != "index" {
-		t.Errorf("labels: Delta=%q Snap=%q Index=%q, want delta/snap/index", Delta, Snap, Index)
+	if Delta.String() != "delta" || Snap.String() != "snap" {
+		t.Errorf("labels: Delta=%q Snap=%q, want delta/snap", Delta, Snap)
 	}
 }

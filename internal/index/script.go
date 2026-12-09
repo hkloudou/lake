@@ -24,9 +24,7 @@ import "github.com/redis/go-redis/v9"
 //
 // KEYS[1] = delta zset, KEYS[2] = snaps hash, KEYS[3] = allocator key,
 // KEYS[4] = dedup key; ARGV[1] = fieldPath, ARGV[2] = mergeType, ARGV[3] = uri,
-// ARGV[4] = catalog, ARGV[5] = dedup TTL seconds. Returns {ts, seq, member}:
-// the member is the committed entry itself, so the caller can record exactly
-// what the index holds — on a repeat call, the entry of the first one.
+// ARGV[4] = catalog, ARGV[5] = dedup TTL seconds. Returns {ts, seq}.
 const notifyScript = snapScoreLua + `
 local zsetKey, snapsKey, allocKey, dedupKey = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
 local fieldPath, mergeType, uri, catalog, dedupTTL = ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5]
@@ -34,7 +32,7 @@ local fieldPath, mergeType, uri, catalog, dedupTTL = ARGV[1], ARGV[2], ARGV[3], 
 local prev = redis.call("GET", dedupKey)
 if prev then
   local pts, pseq = parse_tsseq(cjson.decode(prev)[3])
-  return {pts, pseq, prev}
+  return {pts, pseq}
 end
 
 local ts = tonumber(redis.call("TIME")[1])
@@ -79,7 +77,7 @@ redis.call("SET", allocKey, tsSeq, "EX", 604800)
 local member = cjson.encode({tonumber(mergeType), fieldPath, tsSeq, uri})
 redis.call("ZADD", zsetKey, ts + (seq / 1000000.0), member)
 redis.call("SET", dedupKey, member, "EX", dedupTTL)
-return {ts, seq, member}
+return {ts, seq}
 `
 
 // listScript reads the snap pointer, the removal generation and the deltas

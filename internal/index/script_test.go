@@ -7,7 +7,7 @@ import "testing"
 // own retry — exercised here against a freshly flushed script cache.
 func TestBatchListSurvivesScriptFlush(t *testing.T) {
 	x, ctx := scriptFlushRedis(t)
-	if _, _, err := x.Notify(ctx, "users", "/", MergeTypeReplace, "oss://b/x.dat"); err != nil {
+	if _, err := x.Notify(ctx, "users", "/", MergeTypeReplace, "oss://b/x.dat"); err != nil {
 		t.Fatalf("Notify: %v", err)
 	}
 	if err := x.rdb.ScriptFlush(ctx).Err(); err != nil {

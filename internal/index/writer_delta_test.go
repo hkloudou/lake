@@ -19,7 +19,7 @@ func TestRemoveDelta(t *testing.T) {
 
 	var stops []TimeSeqID
 	for i := 0; i < 3; i++ {
-		ts, _, err := x.Notify(ctx, catalog, "/", MergeTypeReplace, fmt.Sprintf("%s%d", uri, i))
+		ts, err := x.Notify(ctx, catalog, "/", MergeTypeReplace, fmt.Sprintf("%s%d", uri, i))
 		if err != nil {
 			t.Fatalf("Notify #%d: %v", i, err)
 		}
@@ -88,7 +88,7 @@ func TestAddSnapRemoveGenBarrier(t *testing.T) {
 
 	ctx := context.Background()
 	const catalog = "users"
-	ts, _, err := x.Notify(ctx, catalog, "/", MergeTypeReplace, "oss://b/x.dat")
+	ts, err := x.Notify(ctx, catalog, "/", MergeTypeReplace, "oss://b/x.dat")
 	if err != nil {
 		t.Fatalf("Notify: %v", err)
 	}

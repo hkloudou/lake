@@ -46,11 +46,6 @@ func SnapPath(catalog, stopTsSeq string) string {
 	return catalog + "/" + stopTsSeq + ".snap"
 }
 
-// IndexPath: "{catalog}/{tsSeq}.idx", the record of one committed write.
-func IndexPath(catalog, tsSeq string) string {
-	return catalog + "/" + tsSeq + ".idx"
-}
-
 // BuildURI assembles "provider://bucket/path".
 func BuildURI(provider, bucket, path string) string {
 	return provider + "://" + bucket + "/" + path

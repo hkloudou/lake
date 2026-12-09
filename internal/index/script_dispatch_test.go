@@ -28,7 +28,7 @@ func scriptFlushRedis(t *testing.T) (*Index, context.Context) {
 // cold script cache through Script.Run's built-in EVAL fallback.
 func TestScriptDispatchSurvivesScriptFlush(t *testing.T) {
 	x, ctx := scriptFlushRedis(t)
-	tsSeq, _, err := x.Notify(ctx, "users", "/profile", MergeTypeReplace, "oss://b/x.dat")
+	tsSeq, err := x.Notify(ctx, "users", "/profile", MergeTypeReplace, "oss://b/x.dat")
 	if err != nil {
 		t.Fatalf("Notify on cold script cache: %v", err)
 	}
