@@ -14,10 +14,12 @@
 // left when the index is lost, so use this role only on a filesystem as
 // durable as the object store.
 //
-// Catalog names are case-sensitive, so the filesystem must be too. A
-// catalog's snapshot files sit in the directory of its name, beside the
-// directories of the catalogs below it; the two never share a name, because
-// a segment of a catalog name has no "." except one in front of it.
+// Catalog names are case-sensitive, so the filesystem under a Store must be
+// too; a Cache checks each file against the name it was asked for and needs
+// no such thing. A catalog's snapshot files sit in the directory of its
+// name, beside the directories of the catalogs below it; the two never share
+// a name, because a segment of a catalog name has no "." except one in front
+// of it.
 package file
 
 import (
@@ -67,18 +69,21 @@ func (b bucket) Get(_ context.Context, path string) ([]byte, error) {
 }
 
 // Put writes the object so that a reader sees the old file or the whole new
-// one, never part of it.
+// one, never part of it, and flushes it to disk first: this file is the
+// place of record.
 func (b bucket) Put(_ context.Context, path string, data []byte) error {
 	name, err := b.file(path)
 	if err != nil {
 		return err
 	}
-	return writeFile(name, data)
+	return writeFile(name, true, data)
 }
 
-// writeFile puts data at name through a temporary file in the same
-// directory: written, flushed to disk, then renamed into place.
-func writeFile(name string, data []byte) (err error) {
+// writeFile puts the parts, one after the other, at name through a temporary
+// file in the same directory, renamed into place when complete. With flush
+// the bytes are forced to disk before the rename, so the name never refers
+// to a file a crash could leave incomplete.
+func writeFile(name string, flush bool, parts ...[]byte) (err error) {
 	dir := filepath.Dir(name)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("file: put: %w", err)
@@ -95,14 +100,18 @@ func writeFile(name string, data []byte) (err error) {
 			err = fmt.Errorf("file: put: %w", err)
 		}
 	}()
-	if _, err = tmp.Write(data); err != nil {
-		return err
+	for _, part := range parts {
+		if _, err = tmp.Write(part); err != nil {
+			return err
+		}
 	}
 	if err = tmp.Chmod(0o644); err != nil { // CreateTemp makes it owner-only
 		return err
 	}
-	if err = tmp.Sync(); err != nil {
-		return err
+	if flush {
+		if err = tmp.Sync(); err != nil {
+			return err
+		}
 	}
 	if err = tmp.Close(); err != nil {
 		return err

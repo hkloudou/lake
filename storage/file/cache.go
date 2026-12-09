@@ -2,8 +2,11 @@ package file
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -33,6 +36,21 @@ import (
 // entry is a miss, answered from the bucket, and a failed write is ignored.
 // So a full disk, or a Sweep running beside readers, costs reads of the
 // bucket and never an error.
+//
+// A cache must never answer with the wrong bytes, so every file starts with
+// eight bytes that the content has to agree with:
+//
+//	bytes 0-3  the length of the content, big-endian
+//	bytes 4-7  the CRC-32C of the entry's name, a zero byte, and the content
+//
+// A file that does not check out is a miss like a missing one. That covers
+// a file cut short by a crash (which is why writes are not flushed to disk),
+// one damaged later, and one that belongs to another entry: on a filesystem
+// that does not tell upper-case names from lower-case ones — the default on
+// macOS and Windows — the catalogs "Users" and "users" share their files,
+// and each is still only ever given its own snapshot, because the name is
+// part of what is checked. There is no version field: a file in any other
+// layout fails the check and is rewritten on its next load.
 type Cache struct {
 	root   string
 	keep   int
@@ -56,21 +74,25 @@ func (c *Cache) file(namespace, key string) (string, error) {
 	return filepath.Join(c.root, filepath.FromSlash(namespace), filepath.FromSlash(key)), nil
 }
 
-// Take is read-through. A missing or unreadable entry is a miss: the loader
-// then runs once per entry across concurrent callers, and its result is
-// stored best-effort. Every caller gets a private slice.
+// Take is read-through. An entry that is missing, unreadable or does not
+// check out is a miss: the loader then runs once per entry across concurrent
+// callers, and its result is stored best-effort. Every caller gets a private
+// slice.
 func (c *Cache) Take(ctx context.Context, namespace, key string, loader func() ([]byte, error)) ([]byte, error) {
 	name, err := c.file(namespace, key)
 	if err != nil {
 		return nil, err
 	}
-	if data, err := os.ReadFile(name); err == nil {
-		return data, nil
+	entry := namespace + "/" + key
+	if raw, err := os.ReadFile(name); err == nil {
+		if data, ok := unframe(raw, entry); ok {
+			return data, nil
+		}
 	}
 	data, err := c.flight.Do(ctx, name, func() ([]byte, error) {
 		data, err := loader()
 		if err == nil {
-			_ = c.write(name, data) // best-effort
+			_ = c.write(name, entry, data) // best-effort
 		}
 		return data, err
 	})
@@ -86,7 +108,7 @@ func (c *Cache) Set(_ context.Context, namespace, key string, data []byte) error
 	if err != nil {
 		return err
 	}
-	return c.write(name, data)
+	return c.write(name, namespace+"/"+key, data)
 }
 
 // write makes room in the entry's directory, then stores the entry. The
@@ -94,11 +116,37 @@ func (c *Cache) Set(_ context.Context, namespace, key string, data []byte) error
 // snapshot of a second earlier than the keep newest already there is not
 // stored at all — the reader that asked for it holds its bytes, and nobody
 // will ask again.
-func (c *Cache) write(name string, data []byte) error {
-	if !c.trim(filepath.Dir(name), filepath.Base(name)) {
+func (c *Cache) write(name, entry string, data []byte) error {
+	if !c.trim(filepath.Dir(name), filepath.Base(name)) || uint64(len(data)) > math.MaxUint32 {
 		return nil
 	}
-	return writeFile(name, data)
+	head := frame(entry, data)
+	return writeFile(name, false, head[:], data)
+}
+
+const frameLen = 8
+
+var crc32c = crc32.MakeTable(crc32.Castagnoli)
+
+// frame is what precedes the content of a cache file for data stored as
+// entry: its length, and a checksum that covers the entry's name as well.
+func frame(entry string, data []byte) (head [frameLen]byte) {
+	sum := crc32.Update(0, crc32c, []byte(entry))
+	sum = crc32.Update(sum, crc32c, []byte{0})
+	sum = crc32.Update(sum, crc32c, data)
+	binary.BigEndian.PutUint32(head[0:4], uint32(len(data)))
+	binary.BigEndian.PutUint32(head[4:8], sum)
+	return head
+}
+
+// unframe returns the content of a cache file, if the file is whole and is
+// the one for entry.
+func unframe(raw []byte, entry string) (data []byte, ok bool) {
+	if len(raw) < frameLen || uint64(len(raw)-frameLen) > math.MaxUint32 {
+		return nil, false
+	}
+	data = raw[frameLen:]
+	return data, [frameLen]byte(raw[:frameLen]) == frame(entry, data)
 }
 
 // trim deletes the snapshots of dir that fall outside the keep newest stop

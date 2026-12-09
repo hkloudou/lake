@@ -48,9 +48,13 @@ func TestCache_ReadThroughThenHit(t *testing.T) {
 	if got, err := c.Take(ctx, "oss/snaps", "users/1_1.snap", load); err != nil || string(got) != `{"a":1}` {
 		t.Fatalf("first Take = %q, %v", got, err)
 	}
+	// Eight bytes, then the content: its length, and the CRC-32C of the
+	// entry's name, a zero byte and the content (0x24144a81, computed apart
+	// from this code).
 	onDisk := filepath.Join(root, "oss", "snaps", "users", "1_1.snap")
-	if data, err := os.ReadFile(onDisk); err != nil || string(data) != `{"a":1}` {
-		t.Fatalf("cache file = %q, %v", data, err)
+	want := append([]byte{0, 0, 0, 7, 0x24, 0x14, 0x4a, 0x81}, `{"a":1}`...)
+	if data, err := os.ReadFile(onDisk); err != nil || !bytes.Equal(data, want) {
+		t.Fatalf("cache file = %q, %v; want %q", data, err, want)
 	}
 	got, err := c.Take(ctx, "oss/snaps", "users/1_1.snap", func() ([]byte, error) {
 		return nil, errors.New("a hit must not run the loader")
@@ -210,9 +214,17 @@ func TestCache_Sweep(t *testing.T) {
 		age(t, filepath.Join(base, filepath.FromSlash(old)), 2*time.Hour)
 	}
 
+	var kept int64
+	for _, key := range []string{"busy/2_1.snap", "other/deep/a/1_1.snap"} {
+		info, err := os.Stat(filepath.Join(base, filepath.FromSlash(key)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		kept += info.Size()
+	}
 	removed, remaining, err := c.Sweep(ctx, time.Hour)
-	if err != nil || removed != 3 || remaining != int64(len("kept-12345")+len("kept-1")) {
-		t.Fatalf("Sweep = %d removed, %d bytes remaining, %v; want 3 removed and 16 bytes", removed, remaining, err)
+	if err != nil || removed != 3 || remaining != kept {
+		t.Fatalf("Sweep = %d removed, %d bytes remaining, %v; want 3 removed and the %d bytes of the two kept files", removed, remaining, err, kept)
 	}
 	for key, want := range map[string]bool{
 		"idle/1_1.snap": false, "idle/nested/1_1.snap": false, "busy/1_1.snap": false,
@@ -234,9 +246,14 @@ func TestCache_SweepEdges(t *testing.T) {
 	if err := c.Set(ctx, "ns", "users/1_1.snap", []byte("12345")); err != nil {
 		t.Fatal(err)
 	}
-	age(t, filepath.Join(root, "ns", "users", "1_1.snap"), 1000*time.Hour)
-	if removed, remaining, err := c.Sweep(ctx, 0); err != nil || removed != 0 || remaining != 5 {
-		t.Fatalf("Sweep without an age = %d removed, %d bytes, %v; want 0 removed, 5 bytes", removed, remaining, err)
+	onDisk := filepath.Join(root, "ns", "users", "1_1.snap")
+	age(t, onDisk, 1000*time.Hour)
+	info, err := os.Stat(onDisk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed, remaining, err := c.Sweep(ctx, 0); err != nil || removed != 0 || remaining != info.Size() {
+		t.Fatalf("Sweep without an age = %d removed, %d bytes, %v; want 0 removed, %d bytes", removed, remaining, err, info.Size())
 	}
 
 	never := NewCache(filepath.Join(root, "never-created"), 2)
@@ -377,4 +394,74 @@ func TestCache_DeletesBesideReadersAreOnlyMisses(t *testing.T) {
 		t.Fatalf("%d reads, %d files deleted by the sweep: the test did not exercise deletes beside readers", takes.Load(), removed.Load())
 	}
 	t.Logf("%d reads beside %d sweep deletions", takes.Load(), removed.Load())
+}
+
+// TestCache_AFileThatDoesNotCheckOutIsAMiss: a cache must never answer with
+// the wrong bytes. A file cut short, damaged, emptied or written in another
+// format is treated like a missing one: the loader answers, and the file is
+// whole again afterwards.
+func TestCache_AFileThatDoesNotCheckOutIsAMiss(t *testing.T) {
+	const body = `{"name":"Alice","orders":[1,2,3]}`
+	for name, damage := range map[string]func([]byte) []byte{
+		"cut short":         func(b []byte) []byte { return b[:len(b)-3] },
+		"one byte changed":  func(b []byte) []byte { b[len(b)-5] ^= 0x01; return b },
+		"empty":             func([]byte) []byte { return nil },
+		"header only":       func(b []byte) []byte { return b[:8] },
+		"no header":         func(b []byte) []byte { return b[8:] },
+		"longer than said":  func(b []byte) []byte { return append(b, '}') },
+		"length replaced":   func(b []byte) []byte { b[3]++; return b },
+		"checksum replaced": func(b []byte) []byte { copy(b[4:8], []byte{0, 0, 0, 0}); return b },
+		"another layout":    func(b []byte) []byte { return append([]byte("lake-cache/1 cff7d56a 33 x\n"), b[8:]...) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			root, ctx := t.TempDir(), context.Background()
+			c := NewCache(root, 2)
+			if err := c.Set(ctx, "ns", "users/1_1.snap", []byte(body)); err != nil {
+				t.Fatal(err)
+			}
+			onDisk := filepath.Join(root, "ns", "users", "1_1.snap")
+			whole, err := os.ReadFile(onDisk)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(onDisk, damage(bytes.Clone(whole)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			loads := 0
+			got, err := c.Take(ctx, "ns", "users/1_1.snap", func() ([]byte, error) { loads++; return []byte(body), nil })
+			if err != nil || string(got) != body || loads != 1 {
+				t.Fatalf("Take of the damaged file = %q, %v after %d loads; want the loader's bytes", got, err, loads)
+			}
+			got, err = c.Take(ctx, "ns", "users/1_1.snap", func() ([]byte, error) { return nil, errors.New("unexpected load") })
+			if err != nil || string(got) != body {
+				t.Fatalf("Take after the reload = %q, %v; want a hit on the rewritten file", got, err)
+			}
+		})
+	}
+}
+
+// TestCache_NamesThatDifferOnlyInCaseNeverShareContent: catalog names are
+// case-sensitive. On a filesystem that is not, "Users" and "users" are one
+// directory and their snapshots one file — and still neither catalog is
+// ever given the other's snapshot, because a file names the entry it holds.
+// On a case-sensitive filesystem the two simply have files of their own;
+// the test holds on both.
+func TestCache_NamesThatDifferOnlyInCaseNeverShareContent(t *testing.T) {
+	root, ctx := t.TempDir(), context.Background()
+	c := NewCache(root, 2)
+	load := func(body string) func() ([]byte, error) {
+		return func() ([]byte, error) { return []byte(body), nil }
+	}
+	if err := c.Set(ctx, "ns", "Users/1_1.snap", []byte("upper")); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if got, err := c.Take(ctx, "ns", "users/1_1.snap", load("lower")); err != nil || string(got) != "lower" {
+			t.Fatalf(`Take of "users" = %q, %v; want its own snapshot`, got, err)
+		}
+		if got, err := c.Take(ctx, "ns", "Users/1_1.snap", load("upper")); err != nil || string(got) != "upper" {
+			t.Fatalf(`Take of "Users" = %q, %v; want its own snapshot`, got, err)
+		}
+	}
 }

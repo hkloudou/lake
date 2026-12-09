@@ -404,6 +404,15 @@ unreadable entry is a miss, answered from the bucket, and a failed write is
 ignored. A full disk or a sweep beside live readers therefore costs reads of
 the bucket, never an error.
 
+A cache must also never answer with the wrong bytes, so each file starts with
+eight bytes the content has to agree with: its length, and a CRC-32C over the
+entry's name and the content. A file that does not check out is a miss too.
+That covers a file cut short by a crash, one damaged later, and — on a
+filesystem that does not tell `Users` from `users`, the default on macOS and
+Windows — a file that belongs to the other catalog. The check costs about
+0.1 ms per megabyte on a hit; in exchange cache writes are not flushed to
+disk, which made them about ten times faster.
+
 **As a storage backend**, at `root/bucket/path`. A filesystem cannot presign
 an upload, so it holds what Lake itself writes, the snapshots, and never the
 deltas:
@@ -423,7 +432,9 @@ so a reader never sees part of one. Snapshots are what is left of a catalog
 when the index is lost (see **Limitations**), so use this role only on a
 filesystem as durable as the object store; on a local disk, prefer the cache.
 
-In both roles the filesystem must be case-sensitive, as catalog names are.
+As a backend the filesystem must be case-sensitive, as catalog names are:
+there a file is the place of record and has nothing to check it against. The
+cache has no such requirement.
 
 `storage/cached` is a decorator, not a backend: `cached.Wrap(namespace, backend, cache)`
 adds read-through (Get) and write-through (Put) caching to any `Storage`, and
