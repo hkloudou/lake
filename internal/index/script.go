@@ -96,36 +96,53 @@ return {top[1] or false, top[2] or false, redis.call("ZRANGEBYSCORE", KEYS[2], m
 
 // deadScript reads the live snapshot and one page of what the catalog no
 // longer needs, in ONE atomic step: the members of one of its zsets — the
-// delta log, or the snapshots — whose score lies before the cut.
+// delta log, or the snapshots — that lie before the line.
 //
-// The cut is the earlier of two seconds: that of the stop of the oldest
-// snapshot to keep (the keep-th newest), and now less the window, by the
-// clock of Redis, which is the clock every tsSeq comes from. So the newest
-// keep snapshots are never returned whatever their age, nothing from inside
-// the window is, and a delta is returned only when a kept snapshot holds
-// it: every kept snapshot can still be brought up to date from the deltas
-// after it. A catalog with fewer snapshots than keep has nothing dead.
-// Reading the snapshots and the page together is what makes this true of
-// every entry returned, whatever happens to the catalog a moment later.
+// Every snapshot is a line that is safe to cut at: it holds every write up
+// to its stop, so nothing before it is needed to read the catalog. The line
+// chosen is the last one that leaves enough behind it:
+//
+//   - at least keep snapshots stay, so it is the keep-th newest snapshot or
+//     an older one;
+//   - nothing from inside the window goes, so it is a snapshot that stops
+//     before the window begins: before now less the window, by the clock of
+//     Redis, which is the clock every tsSeq comes from.
+//
+// Dead is what scores below the line's own score, so the comparison is by
+// tsSeq, not by second. The line's snapshot stays, and with it every delta
+// after it: each kept snapshot can still be brought up to date. A catalog
+// with fewer snapshots than keep, or with none from before the window, has
+// nothing dead. Reading the snapshots and the page together is what makes
+// this true of every entry returned, whatever happens to the catalog a
+// moment later; and the line only ever moves forward.
 // KEYS[1] = snap zset, KEYS[2] = the zset to page; ARGV[1] = keep,
 // ARGV[2] = window seconds, ARGV[3] = lower score bound ("-inf", or "(score"
 // to resume after a page), ARGV[4] = page size.
-// Returns {liveSnapURI|false, liveSnapScore|false, cut, [member, score, ...]}.
+// Returns {liveSnapURI|false, liveSnapScore|false, lineScore|false,
+// [member, score, ...]}; the line's score is the string Redis gave, so no
+// Lua number formatting touches it.
 const deadScript = `
 local keep = tonumber(ARGV[1])
 local newest = redis.call("ZREVRANGE", KEYS[1], 0, keep - 1, "WITHSCORES")
 if not newest[1] then
-  return {false, false, 0, {}}
+  return {false, false, false, {}}
 end
-local cut = 0
+local line = false
 if #newest == 2 * keep then
-  cut = math.max(0, math.min(math.floor(tonumber(newest[#newest])),
-    tonumber(redis.call("TIME")[1]) - tonumber(ARGV[2])))
+  local begins = tonumber(redis.call("TIME")[1]) - tonumber(ARGV[2])
+  local aged = redis.call("ZREVRANGEBYSCORE", KEYS[1], "(" .. string.format("%d", begins), "-inf",
+    "WITHSCORES", "LIMIT", 0, 1)
+  if aged[2] then
+    line = newest[#newest]
+    if tonumber(aged[2]) < tonumber(line) then
+      line = aged[2]
+    end
+  end
 end
-if cut == 0 then
-  return {newest[1], newest[2], 0, {}}
+if not line then
+  return {newest[1], newest[2], false, {}}
 end
-return {newest[1], newest[2], cut, redis.call("ZRANGEBYSCORE", KEYS[2], ARGV[3], "(" .. string.format("%d", cut),
+return {newest[1], newest[2], line, redis.call("ZRANGEBYSCORE", KEYS[2], ARGV[3], "(" .. line,
   "WITHSCORES", "LIMIT", 0, tonumber(ARGV[4]))}
 `
 

@@ -116,10 +116,10 @@ func parseListing(cmd *redis.Cmd) Listing {
 }
 
 // Dead is one atomic observation of what a catalog no longer needs: the live
-// snapshot, the cut, and one page of the entries from before the cut.
+// snapshot, the line, and one page of the entries from before the line.
 type Dead struct {
 	Snap    *SnapInfo   // the live snapshot; nil when the catalog has none
-	Cut     int64       // Unix second (see deadScript); 0 when nothing can be dead
+	Line    TimeSeqID   // the stop of the snapshot to cut at (see deadScript); zero when nothing can be dead
 	Entries []DeadEntry // oldest first
 }
 
@@ -133,7 +133,7 @@ type DeadEntry struct {
 }
 
 // DeadDeltas reads the live snapshot and up to limit delta entries from
-// before the cut, in one atomic Lua call (see deadScript): keep is how many
+// before the line, in one atomic Lua call (see deadScript): keep is how many
 // of the newest snapshots stay, window how far back from now nothing is
 // dead. after is the score of the last entry of the previous page, 0 for
 // the first.
@@ -165,7 +165,15 @@ func (x *Index) dead(ctx context.Context, catalog, pageKey string, keep int, win
 	if d.Snap == nil {
 		return Dead{}, nil
 	}
-	d.Cut, _ = arr[2].(int64)
+	line, ok := arr[2].(string)
+	if !ok {
+		return d, nil // fewer snapshots than are to be kept, or none from before the window
+	}
+	at, err := strconv.ParseFloat(line, 64)
+	if err != nil {
+		return Dead{}, fmt.Errorf("dead: invalid line %q", line)
+	}
+	d.Line = TimeSeqIDOfScore(at)
 	err = eachScored(arr[3], func(uri string, score float64) error {
 		tsSeq, err := decodeEntry(uri, score)
 		d.Entries = append(d.Entries, DeadEntry{Score: score, TsSeq: tsSeq, URI: uri})

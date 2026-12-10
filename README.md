@@ -553,50 +553,59 @@ snapshot and the deltas after it, but not free.
 keep := lake.Keep{Snaps: 2, Window: 7 * 24 * time.Hour} // what lake.Keep{} means
 
 list, err := client.Collectable(ctx, "acme/c42/orders", keep) // lists, deletes nothing
-// list.Cut, list.Deltas (TsSeq, URI), list.Snaps (StopTsSeq, URI)
+// list.Line, list.Deltas (TsSeq, URI), list.Snaps (StopTsSeq, URI)
 
 res, err := client.Collect(ctx, "acme/c42/orders", keep) // deletes what Collectable lists
 // res.Deltas, res.Snaps, res.Failed
 ```
 
-**What is kept**
+**Where the cut is made.** Every snapshot is a line that is safe to cut at:
+it holds every write up to its stop, so nothing before it is needed to read
+the catalog. `Collect` cuts at the last line that leaves enough behind it:
+the newest snapshot that is both
 
-- `Snaps`: the catalog's newest snapshots, whatever their age, with every
-  delta after the oldest of them. At least 1; the default is 2.
-- `Window`: how far back from now nothing is collected, a `time.Duration` of
-  any length from a second up: `time.Minute`, `time.Hour`, thirty days. The
-  default is seven days, and anything below a second means the default — a
-  bare `60` is sixty nanoseconds in Go, not sixty seconds.
+- the `Snaps`-th newest or an older one, so that many snapshots stay,
+  whatever their age. At least 1; the default is 2;
+- from before `Window`: it stops more than the window back from now. The
+  window is a `time.Duration` of any length from a second up: `time.Minute`,
+  `time.Hour`, thirty days. The default is seven days, and anything below a
+  second means the default — a bare `60` is sixty nanoseconds in Go, not
+  sixty seconds.
 
-Everything else is dead: the delta entries and snapshot records from before
-the cut, and the objects they name.
+Dead is every snapshot record and every delta entry **before the line, by
+tsSeq**, with the object it names. The line's snapshot stays, and so does
+everything after it.
+
+So no write is lost; every kept snapshot can still be brought up to date
+from the deltas after it; and everything from inside the window can be
+replayed from a snapshot older than the window. A catalog with fewer
+snapshots than `Snaps`, or with none from before the window, has nothing
+dead: old deltas stay until a snapshot that holds them has aged past the
+window.
+
+Two snapshots, at 15:26:30 and 15:27:30, and it is 17:26:30:
 
 ```
-cut = the earlier of   the stop of the oldest snapshot kept
-                       now − Window
+Keep{Snaps: 1, Window: 5 * time.Minute}   the line is the snapshot of 15:27:30
+    dead: the snapshot of 15:26:30 and every delta before the line's tsSeq
+    kept: the snapshot of 15:27:30, the write it stops at, every later write
+
+Keep{Snaps: 2, Window: 5 * time.Minute}   the line is the snapshot of 15:26:30
+    dead: every delta before it          kept: both snapshots
+
+Keep{Snaps: 1, Window: 3 * time.Hour}     no snapshot is from before the window
+    dead: nothing
 ```
 
-A delta is dead only when a kept snapshot holds it, so no write is lost. A
-catalog with fewer snapshots than `Snaps` has nothing dead. For a catalog
-nobody has written for a month, with the default:
+On a catalog in daily use the newest snapshots are from today, so the window
+decides: the line is the newest snapshot older than the window, and from
+there on everything is kept, superseded snapshots included. That is a record
+of how the catalog changed, and it costs only object storage.
 
-```
-snapshot S1   stop 40 days ago   dead   (not one of the two newest, older than 7 days)
-snapshot S2   stop 31 days ago   kept   (one of the two newest)
-snapshot S3   stop 30 days ago   kept   (the live one)
-deltas before S2                 dead
-deltas after S2                  kept
-```
-
-On a catalog in daily use the two newest snapshots are from today, so the
-window decides: everything from inside it is kept, superseded snapshots
-included. That is a record of how the catalog changed, and it costs only
-object storage. With `lake.Keep{Snaps: 2, Window: time.Hour}` the same
-catalog keeps an hour of it.
-
-Times are those of tsSeqs, and now is the clock of Redis, which issues them.
-Both lists come from the index alone: no bucket is listed, and a file the
-index does not name is never touched.
+Times are those of tsSeqs — a snapshot's is that of the write it stops at,
+not of when its file was made — and now is the clock of Redis, which issues
+them. Both lists come from the index alone: no bucket is listed, and a file
+the index does not name is never touched.
 
 **Objects first, the index after.** `Collect` deletes an object and only
 then the entry that names it. "The object does not exist" counts as deleted.
@@ -607,16 +616,16 @@ credentials need permission to delete.
 
 **What to know before running it**
 
-- *After a `Collect`, the kept snapshots are the only copy* of the history
-  before them. Keep snapshots in storage as durable as the bodies. With two
+- *After a `Collect`, the snapshot cut at is the only copy* of the history
+  before it. Keep snapshots in storage as durable as the bodies. With two
   kept, losing the live one's file costs a replay, not the catalog.
 - *A read in flight can fail once.* A read that listed the catalog under a
-  snapshot that is neither kept nor inside the window may find its deltas
-  gone. It returns an error — never the document without those writes — and
-  the next read succeeds. With two snapshots kept this takes two new
-  snapshots within one read. With one kept and a window of minutes it takes
-  only two overlapping reads of a catalog that sat unread for longer than
-  the window: **with a short window, keep at least two.**
+  snapshot older than the line may find its deltas gone. It returns an error
+  — never the document without those writes — and the next read succeeds.
+  With two snapshots kept this takes two new snapshots within one read. With
+  one kept and a window of minutes it takes only two overlapping reads of a
+  catalog whose last write is older than the window: **with a short window,
+  keep at least two.**
 - *The window is also how long a handle may be notified again.* A retry that
   arrives after its entry was collected is committed as a new write whose
   object is gone: a poison delta, which fails every read of the catalog
@@ -720,7 +729,7 @@ client.Use(func(catalog, event string, attrs map[string]any) {
 | `Sample` | `indicator`, `key`; once per key, with an empty catalog |
 | `SampleCacheError` | `indicator`, `key`, `op`, `err`: the memo write failed; the value is still returned |
 | `SnapshotError` | `stop`, `err`: the asynchronous save failed |
-| `Collect` | `deltas`, `snaps`, `failed`: at the end of a `Collect`, unless the catalog has fewer snapshots than `Keep.Snaps` and so nothing to consider |
+| `Collect` | `deltas`, `snaps`, `failed`: at the end of a `Collect`, unless the catalog had no snapshot to cut at and so nothing to consider |
 
 Operation events fire at the start, before validation, so a handler sees
 every attempt. For tracing, instrument the Redis and storage clients you

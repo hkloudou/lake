@@ -71,6 +71,11 @@ func (h *history) snap(catalog string, ago time.Duration, seq int64, doc string,
 	return uri
 }
 
+// at is the tsSeq of an entry planted `ago` before now with that seq.
+func (h *history) at(ago time.Duration, seq int64) TimeSeqID {
+	return TimeSeqID{Timestamp: h.now - int64(ago/time.Second), SeqID: seq}
+}
+
 func exists(store *mem.Store, uri string) bool {
 	_, bucket, path, _ := objkey.ParseURI(uri)
 	_, err := store.Bucket(bucket).Get(context.Background(), path)
@@ -100,26 +105,26 @@ func indexed(t *testing.T, c *Client, catalog string) []string {
 const day = 24 * time.Hour
 
 // TestCollect_Redis is the rule end to end, with two snapshots and one day
-// kept. The deltas and snapshots that are older than a day and lie before
-// the second-newest snapshot are listed and then deleted — objects and index
-// entries — and nothing else is: not an absorbed delta or a superseded
-// snapshot from the last day, not the two newest snapshots, not a write
-// after them, nothing of the catalog one level down, and no file that the
-// index has no record of.
+// kept. The line is the newest snapshot from before the day: what lies
+// before it is listed and then deleted — objects and index entries — and
+// nothing else is: not that snapshot or the delta it stops at, not an
+// absorbed delta or a superseded snapshot after it, not a write after the
+// newest, nothing of the catalog one level down, and no file that the index
+// has no record of.
 func TestCollect_Redis(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 	h := newHistory(t, c, store)
 	const catalog = "acme/.common/orders"
 	keep := Keep{Snaps: 2, Window: day}
 
-	dead1 := h.delta(catalog, "data", 3*day)
-	dead2 := h.delta(catalog, "data2", 2*day) // a second bucket: every entry names its own
+	dead := h.delta(catalog, "data", 3*day)
+	atLine := h.delta(catalog, "data2", 2*day) // a second bucket: every entry names its own
 	recent := h.delta(catalog, "data", 20*time.Hour)
 	newest := h.delta(catalog, "data", 10*time.Hour)
 	// Recorded out of order, as late saves are: the latest stop is live.
 	live := h.snap(catalog, 10*time.Hour, 4, `{"k1":1,"k2":2,"k3":3,"k4":4}`, true)
-	deadSnap2 := h.snap(catalog, 2*day, 2, `{"k1":1,"k2":2}`, true)
-	deadSnap1 := h.snap(catalog, 3*day, 1, `{"k1":1}`, true)
+	lineSnap := h.snap(catalog, 2*day, 2, `{"k1":1,"k2":2}`, true)
+	deadSnap := h.snap(catalog, 3*day, 1, `{"k1":1}`, true)
 	recentSnap := h.snap(catalog, 20*time.Hour, 3, `{"k1":1,"k2":2,"k3":3}`, true)
 	// Old files with no record: Collect goes by the index, not by the bucket.
 	strayOld := h.snap(catalog, 4*day, 9, `{}`, false)
@@ -154,10 +159,11 @@ func TestCollect_Redis(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The second-newest snapshot is ten hours old, so it is the day that
-	// sets the cut: a day before now, by the clock of Redis.
-	if list.Snap == nil || list.Snap.URI != newLive.URI || list.Cut < h.now-86400 || list.Cut > time.Now().Unix()-86400 {
-		t.Fatalf("Collectable = %+v, want the live snapshot %s and a cut one day back from now", list, newLive.URI)
+	// The two newest snapshots are from inside the day, and so is the one
+	// from twenty hours back. The newest from before the day stops two days
+	// back: that is the line, to the tsSeq.
+	if list.Snap == nil || list.Snap.URI != newLive.URI || list.Line != h.at(2*day, 2) {
+		t.Fatalf("Collectable = %+v, want the live snapshot %s and the line at the snapshot of two days back", list, newLive.URI)
 	}
 	var deltas, snaps []string
 	for _, d := range list.Deltas {
@@ -166,10 +172,10 @@ func TestCollect_Redis(t *testing.T) {
 	for _, s := range list.Snaps {
 		snaps = append(snaps, s.URI)
 	}
-	if !slices.Equal(deltas, []string{dead1, dead2}) || !slices.Equal(snaps, []string{deadSnap1, deadSnap2}) {
-		t.Fatalf("listed deltas %v and snaps %v;\nwant deltas %v and snaps %v", deltas, snaps, []string{dead1, dead2}, []string{deadSnap1, deadSnap2})
+	if !slices.Equal(deltas, []string{dead}) || !slices.Equal(snaps, []string{deadSnap}) {
+		t.Fatalf("listed deltas %v and snaps %v;\nwant deltas %v and snaps %v", deltas, snaps, []string{dead}, []string{deadSnap})
 	}
-	if !exists(store, dead1) || !exists(store, deadSnap1) || len(indexed(t, c, catalog)) != 5 || len(snapshots(t, c, catalog)) != 5 {
+	if !exists(store, dead) || !exists(store, deadSnap) || len(indexed(t, c, catalog)) != 5 || len(snapshots(t, c, catalog)) != 5 {
 		t.Fatal("Collectable deleted something")
 	}
 
@@ -180,26 +186,26 @@ func TestCollect_Redis(t *testing.T) {
 		}
 	})
 	res, err := c.Collect(ctx, catalog, keep)
-	if err != nil || res != (Collected{Deltas: 2, Snaps: 2}) {
-		t.Fatalf("Collect = %+v, %v; want 2 deltas and 2 snapshots", res, err)
+	if err != nil || res != (Collected{Deltas: 1, Snaps: 1}) {
+		t.Fatalf("Collect = %+v, %v; want 1 delta and 1 snapshot", res, err)
 	}
-	if len(events) != 1 || events[0]["deltas"] != 2 || events[0]["snaps"] != 2 || events[0]["failed"] != 0 {
+	if len(events) != 1 || events[0]["deltas"] != 1 || events[0]["snaps"] != 1 || events[0]["failed"] != 0 {
 		t.Errorf("Collect events = %v", events)
 	}
-	for _, uri := range []string{dead1, dead2, deadSnap1, deadSnap2} {
+	for _, uri := range []string{dead, deadSnap} {
 		if exists(store, uri) {
 			t.Errorf("%s is still in storage", uri)
 		}
 	}
-	for _, uri := range []string{recent, newest, recentSnap, live, newLive.URI, after, nestedDelta, nestedSnap, strayOld, strayBody} {
+	for _, uri := range []string{atLine, lineSnap, recent, newest, recentSnap, live, newLive.URI, after, nestedDelta, nestedSnap, strayOld, strayBody} {
 		if !exists(store, uri) {
 			t.Errorf("%s was deleted", uri)
 		}
 	}
-	if got, want := indexed(t, c, catalog), []string{recent, newest, after}; !slices.Equal(got, want) {
+	if got, want := indexed(t, c, catalog), []string{atLine, recent, newest, after}; !slices.Equal(got, want) {
 		t.Errorf("index after Collect = %v, want %v", got, want)
 	}
-	if got, want := snapshots(t, c, catalog), []string{recentSnap, live, newLive.URI}; !slices.Equal(got, want) {
+	if got, want := snapshots(t, c, catalog), []string{lineSnap, recentSnap, live, newLive.URI}; !slices.Equal(got, want) {
 		t.Errorf("snapshot records after Collect = %v, want %v", got, want)
 	}
 	if got := indexed(t, c, catalog+"/items"); !slices.Equal(got, []string{nestedDelta}) {
@@ -217,9 +223,9 @@ func TestCollect_Redis(t *testing.T) {
 }
 
 // TestCollect_KeepsTheNewestSnapshotsWhateverTheirAge: a catalog nobody has
-// written for a month is far outside the days kept, and still its newest
-// snapshots stay, with every delta after the oldest of them. What goes is
-// what lies before that snapshot. A catalog with fewer snapshots than are to
+// written for a month is far outside the window, and still its newest
+// snapshots stay, with every delta after the oldest of them. That snapshot
+// is the line, and what goes is what lies before it. A catalog with fewer snapshots than are to
 // be kept has nothing dead.
 func TestCollect_KeepsTheNewestSnapshotsWhateverTheirAge(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
@@ -231,7 +237,7 @@ func TestCollect_KeepsTheNewestSnapshotsWhateverTheirAge(t *testing.T) {
 	s2 := h.snap("users", 31*day, 2, `{"k1":1,"k2":2}`, true)
 	s3 := h.snap("users", 30*day, 3, `{"k1":1,"k2":2,"k3":3}`, true)
 
-	dead := func(keep Keep) (cut int64, deltas, snaps []string) {
+	dead := func(keep Keep) (line TimeSeqID, deltas, snaps []string) {
 		t.Helper()
 		list, err := c.Collectable(ctx, "users", keep)
 		if err != nil || list.Snap == nil || list.Snap.URI != s3 {
@@ -243,25 +249,25 @@ func TestCollect_KeepsTheNewestSnapshotsWhateverTheirAge(t *testing.T) {
 		for _, s := range list.Snaps {
 			snaps = append(snaps, s.URI)
 		}
-		return list.Cut, deltas, snaps
+		return list.Line, deltas, snaps
 	}
 	for _, tc := range []struct {
 		keep   int
-		cutAgo time.Duration // the stop of the oldest snapshot kept
+		line   TimeSeqID // the stop of the oldest snapshot kept
 		deltas []string
 		snaps  []string
 	}{
-		{1, 30 * day, []string{d1, d2, d3}, []string{s1, s2}},
-		{2, 31 * day, []string{d1, d2}, []string{s1}},
-		{3, 40 * day, []string{d1}, nil},
+		{1, h.at(30*day, 3), []string{d1, d2, d3}, []string{s1, s2}},
+		{2, h.at(31*day, 2), []string{d1, d2}, []string{s1}},
+		{3, h.at(40*day, 1), []string{d1}, nil},
 	} {
-		cut, deltas, snaps := dead(Keep{Snaps: tc.keep, Window: 7 * day})
-		if cut != h.now-int64(tc.cutAgo/time.Second) || !slices.Equal(deltas, tc.deltas) || !slices.Equal(snaps, tc.snaps) {
-			t.Errorf("keeping %d: cut %d, deltas %v, snaps %v;\nwant the cut %v back, deltas %v, snaps %v", tc.keep, cut, deltas, snaps, tc.cutAgo, tc.deltas, tc.snaps)
+		line, deltas, snaps := dead(Keep{Snaps: tc.keep, Window: 7 * day})
+		if line != tc.line || !slices.Equal(deltas, tc.deltas) || !slices.Equal(snaps, tc.snaps) {
+			t.Errorf("keeping %d: line %v, deltas %v, snaps %v;\nwant the line %v, deltas %v, snaps %v", tc.keep, line, deltas, snaps, tc.line, tc.deltas, tc.snaps)
 		}
 	}
-	if cut, deltas, snaps := dead(Keep{Snaps: 4, Window: 7 * day}); cut != 0 || len(deltas)+len(snaps) != 0 {
-		t.Errorf("keeping 4 of 3 snapshots: cut %d, deltas %v, snaps %v; want nothing dead", cut, deltas, snaps)
+	if line, deltas, snaps := dead(Keep{Snaps: 4, Window: 7 * day}); line != (TimeSeqID{}) || len(deltas)+len(snaps) != 0 {
+		t.Errorf("keeping 4 of 3 snapshots: line %v, deltas %v, snaps %v; want nothing dead", line, deltas, snaps)
 	}
 
 	// The default keeps two.
@@ -276,43 +282,66 @@ func TestCollect_KeepsTheNewestSnapshotsWhateverTheirAge(t *testing.T) {
 	}
 }
 
-// TestCollect_TheCutIsExact: the cut is a whole second, the earlier of two.
-// Where the oldest kept snapshot sets it, an entry of the second before is
-// dead whatever its seq and an entry of the snapshot's own second is kept.
-// Where the days set it, it is that many days before now. The zero Keep is
-// two snapshots and seven days.
-func TestCollect_TheCutIsExact(t *testing.T) {
+// TestCollect_TheLineIsATsSeq: the line is the stop of a snapshot, and what
+// is dead is what lies before it by tsSeq — not by second.
+//
+// Where the count of snapshots sets the line, an entry of the snapshot's own
+// second with a lower seq is dead, and the entry at the stop and the one
+// after it are kept. Where the window sets it, the line is the newest
+// snapshot from before the window: one that stops just inside the window is
+// no line, and the deltas between the line and the window stay too. Without
+// a snapshot from before the window nothing is dead. The zero Keep is two
+// snapshots and seven days.
+func TestCollect_TheLineIsATsSeq(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 	h := newHistory(t, c, store)
 
-	// Set by the snapshot: the second-newest stops ten days back.
+	// Set by the count: the second-newest snapshot stops ten days back, at
+	// seq 5 of its second.
 	h.n = 999998
-	before := h.delta("bysnap", "data", 10*day+time.Second) // the second before, seq 999999
-	h.n = 0
-	h.delta("bysnap", "data", 10*day) // the snapshot's own second, seq 1
-	h.snap("bysnap", 10*day, 5, `{}`, true)
-	h.snap("bysnap", 9*day, 5, `{}`, true)
+	before := h.delta("bycount", "data", 10*day+time.Second) // the second before, seq 999999
+	h.n = 3
+	below := h.delta("bycount", "data", 10*day)  // the snapshot's own second, seq 4
+	atStop := h.delta("bycount", "data", 10*day) // seq 5: the write the snapshot stops at
+	above := h.delta("bycount", "data", 10*day)  // seq 6
+	h.snap("bycount", 10*day, 5, `{}`, true)
+	h.snap("bycount", 9*day, 5, `{}`, true)
 
-	// Set by the days: both snapshots are from today.
+	// Set by the window: one snapshot from just before the seven days, one
+	// from just inside them, one from now.
 	h.n = 10
-	old := h.delta("bydays", "data", 7*day+10*time.Second)
-	h.delta("bydays", "data", 7*day-10*time.Second)
-	h.snap("bydays", time.Hour, 5, `{}`, true)
-	h.snap("bydays", 0, 5, `{}`, true)
+	old := h.delta("bywindow", "data", 7*day+20*time.Second)
+	between := h.delta("bywindow", "data", 7*day+5*time.Second) // before the window, after the line
+	h.snap("bywindow", 7*day+10*time.Second, 5, `{}`, true)
+	h.snap("bywindow", 7*day-10*time.Second, 5, `{}`, true)
+	h.snap("bywindow", 0, 5, `{}`, true)
 
+	uris := func(list *Collectable) (out []string) {
+		for _, d := range list.Deltas {
+			out = append(out, d.URI)
+		}
+		return out
+	}
 	for _, keep := range []Keep{{}, {Snaps: 2, Window: 7 * day}, {Snaps: -3, Window: -time.Hour}} {
-		list, err := c.Collectable(ctx, "bysnap", keep)
-		if err != nil || list.Cut != h.now-10*86400 || len(list.Deltas) != 1 || list.Deltas[0].URI != before || len(list.Snaps) != 0 {
-			t.Fatalf("bysnap, %+v: %+v, %v; want the cut at the second-newest snapshot and only %s dead", keep, list, err, before)
+		list, err := c.Collectable(ctx, "bycount", keep)
+		if err != nil || list.Line != h.at(10*day, 5) || !slices.Equal(uris(list), []string{before, below}) || len(list.Snaps) != 0 {
+			t.Fatalf("bycount, %+v: %+v, %v; want the line at the second-newest snapshot and dead what is before it: %s, %s", keep, list, err, before, below)
 		}
-		list, err = c.Collectable(ctx, "bydays", keep)
-		if err != nil || list.Cut < h.now-7*86400 || list.Cut > time.Now().Unix()-7*86400 || len(list.Deltas) != 1 || list.Deltas[0].URI != old {
-			t.Fatalf("bydays, %+v: %+v, %v; want the cut seven days back and only %s dead", keep, list, err, old)
+		list, err = c.Collectable(ctx, "bywindow", keep)
+		if err != nil || list.Line != h.at(7*day+10*time.Second, 5) || !slices.Equal(uris(list), []string{old}) || len(list.Snaps) != 0 {
+			t.Fatalf("bywindow, %+v: %+v, %v; want the line at the snapshot from before the window and only %s dead", keep, list, err, old)
 		}
 	}
-	if list, err := c.Collectable(ctx, "bydays", Keep{Window: 8 * day}); err != nil || len(list.Deltas) != 0 {
-		t.Fatalf("bydays, with eight days kept: %+v, %v; want nothing dead", list, err)
+	if list, err := c.Collectable(ctx, "bywindow", Keep{Window: 8 * day}); err != nil || list.Line != (TimeSeqID{}) || len(list.Deltas) != 0 {
+		t.Fatalf("bywindow, with eight days kept: %+v, %v; want no line and nothing dead", list, err)
 	}
+	if res, err := c.Collect(ctx, "bycount", Keep{}); err != nil || res != (Collected{Deltas: 2}) {
+		t.Fatalf("Collect = %+v, %v; want the two deltas before the line", res, err)
+	}
+	if got := indexed(t, c, "bycount"); !slices.Equal(got, []string{atStop, above}) {
+		t.Fatalf("index = %v; want the write at the stop and the one after it", got)
+	}
+	_ = between
 
 	// The window is any length from a second up. Below that it is the
 	// default: the zero value, a negative one, and a bare number, which Go
@@ -334,39 +363,41 @@ func TestCollect_TheCutIsExact(t *testing.T) {
 }
 
 // TestCollect_AWindowOfAMinute: the window is how far back from now nothing
-// is collected, by the clock of Redis, and it may be short. What lies more
-// than a minute back and before the live snapshot goes; what is inside the
-// minute stays, and so does the live snapshot, whatever the window.
+// is collected, by the clock of Redis, and it may be short. The line is the
+// newest snapshot that stops more than a minute back; what lies before it
+// goes, and it stays with everything after it.
 func TestCollect_AWindowOfAMinute(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 	h := newHistory(t, c, store)
 	old := h.delta("users", "data", 10*time.Minute)
+	mid := h.delta("users", "data", 3*time.Minute)
 	recent := h.delta("users", "data", 30*time.Second)
 	oldSnap := h.snap("users", 10*time.Minute, 1, `{"k1":1}`, true)
-	live := h.snap("users", 30*time.Second, 2, `{"k1":1,"k2":2}`, true)
+	midSnap := h.snap("users", 3*time.Minute, 2, `{"k1":1,"k2":2}`, true)
+	live := h.snap("users", 30*time.Second, 3, `{"k1":1,"k2":2,"k3":3}`, true)
 
-	// With an hour kept, nothing is old enough.
+	// With an hour kept, no snapshot is from before the window.
 	if res, err := c.Collect(ctx, "users", Keep{Snaps: 1, Window: time.Hour}); err != nil || res != (Collected{}) {
 		t.Fatalf("Collect with an hour kept = %+v, %v; want nothing collected", res, err)
 	}
 
 	list, err := c.Collectable(ctx, "users", Keep{Snaps: 1, Window: time.Minute})
-	if err != nil || list.Cut < h.now-60 || list.Cut > time.Now().Unix()-60 {
-		t.Fatalf("Collectable = %+v, %v; want the cut a minute back", list, err)
+	if err != nil || list.Line != h.at(3*time.Minute, 2) {
+		t.Fatalf("Collectable = %+v, %v; want the line at the snapshot of three minutes back", list, err)
 	}
 	if res, err := c.Collect(ctx, "users", Keep{Snaps: 1, Window: time.Minute}); err != nil || res != (Collected{Deltas: 1, Snaps: 1}) {
 		t.Fatalf("Collect with a minute kept = %+v, %v; want the delta and the snapshot from ten minutes back", res, err)
 	}
-	if exists(store, old) || exists(store, oldSnap) || !exists(store, recent) || !exists(store, live) {
-		t.Fatal("the objects from ten minutes back must be gone, and those from inside the minute still there")
+	if exists(store, old) || exists(store, oldSnap) || !exists(store, mid) || !exists(store, midSnap) || !exists(store, recent) || !exists(store, live) {
+		t.Fatal("the objects from before the line must be gone, and those from the line on still there")
 	}
-	if got := indexed(t, c, "users"); !slices.Equal(got, []string{recent}) {
-		t.Fatalf("delta entries = %v, want %v", got, []string{recent})
+	if got := indexed(t, c, "users"); !slices.Equal(got, []string{mid, recent}) {
+		t.Fatalf("delta entries = %v, want %v", got, []string{mid, recent})
 	}
-	if got := snapshots(t, c, "users"); !slices.Equal(got, []string{live}) {
-		t.Fatalf("snapshot records = %v, want %v", got, []string{live})
+	if got := snapshots(t, c, "users"); !slices.Equal(got, []string{midSnap, live}) {
+		t.Fatalf("snapshot records = %v, want %v", got, []string{midSnap, live})
 	}
-	if doc, err := ReadString(ctx, c.List(ctx, "users")); err != nil || doc != `{"k1":1,"k2":2}` {
+	if doc, err := ReadString(ctx, c.List(ctx, "users")); err != nil || doc != `{"k1":1,"k2":2,"k3":3}` {
 		t.Fatalf("read after the Collect = %q, %v", doc, err)
 	}
 
@@ -421,7 +452,7 @@ func TestCollect_AReadInFlight(t *testing.T) {
 	t.Run("one snapshot kept", func(t *testing.T) {
 		c, ctx, early, live := setup(t)
 		if res, err := c.Collect(ctx, "users", Keep{Snaps: 1, Window: day}); err != nil || res != (Collected{Deltas: 2}) {
-			t.Fatalf("Collect = %+v, %v; want the two deltas before the snapshot's second", res, err)
+			t.Fatalf("Collect = %+v, %v; want the two deltas before the snapshot", res, err)
 		}
 		got, err := ReadString(ctx, early)
 		if err == nil || !strings.Contains(err.Error(), "load deltas") {
@@ -478,8 +509,9 @@ func (g guarded) Delete(ctx context.Context, path string) error {
 	return g.Bucket.Delete(ctx, path)
 }
 
-// The tests of the deleting itself keep one snapshot and one day: with the
-// live snapshot stopping now, everything older than a day is dead.
+// The tests of the deleting itself keep one snapshot and one day, and their
+// live snapshot stops two days back: it is the line, and everything before
+// it is dead.
 var keepLeast = Keep{Snaps: 1, Window: day}
 
 // TestCollect_AnIndexEntryGoesOnlyAfterItsObject: the object first, the
@@ -514,7 +546,7 @@ func TestCollect_AnIndexEntryGoesOnlyAfterItsObject(t *testing.T) {
 	missing := h.delta("users", "data", 4*day)
 	plain := h.delta("users", "data", 3*day)
 	blockedSnap := h.snap("users", 5*day, 1, `{"k1":1}`, true)
-	h.snap("users", 0, 9, `{"k1":1,"k2":2,"k3":3}`, true)
+	h.snap("users", 2*day, 9, `{"k1":1,"k2":2,"k3":3}`, true)
 
 	for _, uri := range []string{blocked, blockedSnap} {
 		_, _, path, _ := objkey.ParseURI(uri)
@@ -569,7 +601,7 @@ func TestCollect_ABackendThatCannotDelete(t *testing.T) {
 	h := newHistory(t, c, store)
 	dead := h.delta("users", "data", 5*day)
 	deadSnap := h.snap("users", 5*day, 1, `{"k1":1}`, true)
-	h.snap("users", 0, 9, `{"k1":1}`, true)
+	h.snap("users", 2*day, 9, `{"k1":1}`, true)
 
 	res, err := c.Collect(ctx, "users", keepLeast)
 	if !errors.Is(err, storage.ErrDeleteNotSupported) || res != (Collected{Failed: 2}) {
@@ -626,7 +658,7 @@ func TestCollect_ManyEntriesAndFailuresInBetween(t *testing.T) {
 	if _, err := pipe.Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	newHistory(t, c, store).snap("users", 0, 9, `{"a":1}`, true)
+	newHistory(t, c, store).snap("users", 2*day, 9, `{"a":1}`, true)
 
 	list, err := c.Collectable(ctx, "users", keepLeast)
 	if err != nil || len(list.Deltas) != total || len(list.Snaps) != totalSnaps {
@@ -651,11 +683,13 @@ func TestCollect_ManyEntriesAndFailuresInBetween(t *testing.T) {
 // catalog with nothing planted: writes through WriteNotify, snapshots saved
 // by reads, a Collect, more writes, another Collect. After every step the
 // catalog reads as the sum of all its writes, and each Collect removes
-// exactly what lay behind the live snapshot and outside the window — the
-// second one including the first round's snapshot.
+// exactly what lies before the live snapshot — the second one including the
+// first round's snapshot.
 //
-// Real writes cannot lie a day apart in a test, so this goes through
-// collect, which takes the window as a duration: one snapshot, one second.
+// One snapshot and one second are kept. A Collect right after the read finds
+// nothing: the snapshot stops inside the window. Once it has aged past the
+// second it is the line, and the writes before it go, to the tsSeq: they
+// were all made within the same moment as the write it stops at.
 func TestCollect_RealWritesStayReadable_Redis(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 	const catalog = "acme/c42/orders"
@@ -690,12 +724,15 @@ func TestCollect_RealWritesStayReadable_Redis(t *testing.T) {
 		write()
 		write()
 		write()
-		time.Sleep(2100 * time.Millisecond) // the next write lands two seconds later
 		write()
 		snap := readAndSnapshot()
 		if round == 0 {
 			firstSnap = snap
+			if res, err := c.Collect(ctx, catalog, Keep{Snaps: 1, Window: time.Second}); err != nil || res != (Collected{}) {
+				t.Fatalf("Collect while the snapshot is inside the window = %+v, %v; want nothing collected", res, err)
+			}
 		}
+		time.Sleep(2100 * time.Millisecond) // the snapshot ages past the window
 
 		res, err := c.Collect(ctx, catalog, Keep{Snaps: 1, Window: time.Second})
 		if err != nil || res != wantRes {
