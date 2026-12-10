@@ -3,85 +3,99 @@ package index
 import (
 	"context"
 	"fmt"
-	"os"
-	"strings"
+	"slices"
 	"testing"
-	"time"
 
 	"github.com/redis/go-redis/v9"
 )
 
-// indexTestRedis returns a real Redis client (db 13 — index data, not cache)
-// and a unique key prefix, or skips when Redis is unreachable. Shared by every
-// index Redis test (snapshots, notify). It never flushes the DB: cleanup
-// deletes only this test's "<prefix>:*" keys, so any other data is untouched.
-// The address defaults to 127.0.0.1:6379; LAKE_TEST_REDIS_ADDR overrides it
-// (same variable the root package's helper honours).
-func indexTestRedis(t *testing.T) (*redis.Client, string) {
-	t.Helper()
-	addr := os.Getenv("LAKE_TEST_REDIS_ADDR")
-	if addr == "" {
-		addr = "127.0.0.1:6379"
-	}
-	// MaxRetries -1 / DialerRetries 1: fail the skip probe fast when Redis is
-	// absent instead of burning the ping context in go-redis retry loops.
-	rdb := redis.NewClient(&redis.Options{Addr: addr, DB: 13, DialTimeout: 200 * time.Millisecond, MaxRetries: -1, DialerRetries: 1})
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
-	if err := rdb.Ping(ctx).Err(); err != nil {
-		t.Skipf("redis not reachable, skipping integration test: %v", err)
-	}
-	prefix := fmt.Sprintf("laketest_%d_%s", os.Getpid(), strings.ReplaceAll(t.Name(), "/", "_"))
-	t.Cleanup(func() {
-		c := context.Background()
-		var cursor uint64
-		for {
-			keys, next, err := rdb.Scan(c, cursor, prefix+":*", 256).Result()
-			if err != nil {
-				break
-			}
-			if len(keys) > 0 {
-				rdb.Del(c, keys...)
-			}
-			if next == 0 {
-				break
-			}
-			cursor = next
+// TestNotifyScoreConsistency pins the Lua↔Go contract: the notify
+// script stores the uri as the member, untouched, at the score
+// ts + seq/1e6, and TimeSeqIDOfScore takes the tsSeq back out of it. Only a
+// real Redis catches a drift between the two.
+func TestNotifyScoreConsistency(t *testing.T) {
+	rdb, prefix := indexTestRedis(t)
+	x := New(rdb, prefix)
+	ctx := context.Background()
+	const catalog = "users"
+
+	uris := []string{"oss://bucket/users/a.dat", "oss://bucket/users/b.dat"}
+	var issued []TimeSeqID
+	for i, uri := range uris {
+		id, err := x.Notify(ctx, catalog, uri)
+		if err != nil {
+			t.Fatalf("Notify #%d: %v", i+1, err)
 		}
-		_ = rdb.Close()
-	})
-	return rdb, prefix
+		issued = append(issued, id)
+	}
+
+	zs, err := rdb.ZRangeByScoreWithScores(ctx, x.deltaKey(catalog), &redis.ZRangeBy{Min: "-inf", Max: "+inf"}).Result()
+	if err != nil || len(zs) != 2 {
+		t.Fatalf("zset = %v, %v; want the two writes", zs, err)
+	}
+	for i, z := range zs {
+		got, err := decodeEntry(z.Member.(string), z.Score)
+		if err != nil || z.Member != uris[i] || got != issued[i] || got.Score() != z.Score {
+			t.Fatalf("entry %d is %q at %v, read as %v (%v); want %q at %v — the Lua score drifted from the Go decoder",
+				i, z.Member, z.Score, got, err, uris[i], issued[i])
+		}
+	}
+	if l := x.List(ctx, catalog); l.Err != nil || len(l.Deltas) != 2 || l.Deltas[0].URI != uris[0] || l.Deltas[1].TsSeq != issued[1] {
+		t.Fatalf("List = %+v; want the two writes in order", l)
+	}
 }
 
-// liveSnap is the catalog's live snapshot as a read sees it: what List
-// returns with the deltas.
-func liveSnap(ctx context.Context, x *Index, catalog string) (*SnapInfo, error) {
-	l := x.List(ctx, catalog)
-	return l.Snap, l.Err
-}
+// TestNotifyCommitsAHandleOnce: notifying a write again finds its entry in
+// the log and returns the tsSeq it has, without appending and without a
+// record of its own anywhere else — whatever was written in between, and
+// whether or not a snapshot has absorbed it since. What makes two calls the
+// same write is the uri. Once the entry is gone from the log, the same call
+// is a new write.
+func TestNotifyCommitsAHandleOnce(t *testing.T) {
+	rdb, prefix := indexTestRedis(t)
+	x := New(rdb, prefix)
+	ctx := context.Background()
+	notify := func(uri string) TimeSeqID {
+		t.Helper()
+		id, err := x.Notify(ctx, "users", uri)
+		if err != nil {
+			t.Fatalf("Notify: %v", err)
+		}
+		return id
+	}
+	entries := func() int64 { return rdb.ZCard(ctx, x.deltaKey("users")).Val() }
 
-// record puts a snapshot record straight into the catalog's zset, as AddSnap
-// writes it and without AddSnap's condition, for tests that are about
-// reading records.
-func record(t *testing.T, x *Index, catalog string, stop TimeSeqID, uri string) {
-	t.Helper()
-	if err := x.rdb.ZAdd(context.Background(), x.snapKey(catalog), redis.Z{Score: stop.Score(), Member: uri}).Err(); err != nil {
+	a := notify("oss://bucket/users/a.dat")
+	b := notify("oss://bucket/users/b.dat")
+	if again := notify("oss://bucket/users/a.dat"); again != a || entries() != 2 {
+		t.Fatalf("the repeat got %v with %d entries; want the original %v and still 2", again, entries(), a)
+	}
+
+	// A snapshot absorbs both; the entries stay in the log until a Collect.
+	if err := x.AddSnap(ctx, "users", b, "oss://bucket/users/"+b.String()+".snap"); err != nil {
 		t.Fatal(err)
 	}
-}
-
-// write commits one delta and returns its tsSeq.
-func write(t *testing.T, x *Index, catalog string, n int) TimeSeqID {
-	t.Helper()
-	id, err := x.Notify(context.Background(), catalog, fmt.Sprintf("oss://b/%s/%032x.dat", catalog, n))
-	if err != nil {
-		t.Fatalf("Notify: %v", err)
+	if again := notify("oss://bucket/users/a.dat"); again != a || entries() != 2 {
+		t.Fatalf("the repeat after a snapshot got %v with %d entries; want the original %v and still 2", again, entries(), a)
 	}
-	return id
-}
+	if l := x.List(ctx, "users"); l.Err != nil || len(l.Deltas) != 0 {
+		t.Fatalf("List = %+v; want nothing past the snapshot", l)
+	}
 
-func snapURI(catalog string, stop TimeSeqID) string {
-	return "oss://b/" + catalog + "/" + stop.String() + ".snap"
+	// The index holds the log, the snapshots and the allocator: nothing else.
+	keys, _ := rdb.Keys(ctx, prefix+":*").Result()
+	slices.Sort(keys)
+	if want := []string{x.deltaKey("users"), x.snapKey("users"), x.allocKey("users")}; !slices.Equal(keys, want) {
+		t.Fatalf("keys = %v, want %v", keys, want)
+	}
+
+	// Removed from the log, the handle commits again, as the newest write.
+	if removed, err := x.RemoveDelta(ctx, "users", a); err != nil || !removed {
+		t.Fatalf("RemoveDelta = %v, %v", removed, err)
+	}
+	if again := notify("oss://bucket/users/a.dat"); again.Score() <= b.Score() || entries() != 2 {
+		t.Fatalf("the repeat after the removal got %v with %d entries; want a new write after %v", again, entries(), b)
+	}
 }
 
 // TestSnapRoundTrip: AddSnap records a snapshot as a member of the catalog's
@@ -147,40 +161,6 @@ func TestSnapLiveIsTheHighestStop(t *testing.T) {
 		if want := snapURI("users", stop); members[i] != want {
 			t.Errorf("record %d = %s, want %s", i, members[i], want)
 		}
-	}
-}
-
-// TestARecordThatIsNotAURIFailsTheRead: a snapshot record is a URI. One that
-// is not — the [tsSeq, uri] array an earlier version stored, say — makes
-// the read of its catalog fail with an error that names it. It is not taken
-// for "no snapshot", which would replay a log that may have been trimmed,
-// and nothing replaces it: a snapshot is saved only after a read succeeded.
-// Removing the record is the repair.
-func TestARecordThatIsNotAURIFailsTheRead(t *testing.T) {
-	rdb, prefix := indexTestRedis(t)
-	x := New(rdb, prefix)
-	ctx := context.Background()
-
-	stop := write(t, x, "users", 1)
-	old := `["` + stop.String() + `","` + snapURI("users", stop) + `"]`
-	if err := rdb.ZAdd(ctx, x.snapKey("users"), redis.Z{Score: stop.Score(), Member: old}).Err(); err != nil {
-		t.Fatal(err)
-	}
-	for range 2 {
-		if l := x.List(ctx, "users"); l.Err == nil || !strings.Contains(l.Err.Error(), "invalid index entry") {
-			t.Fatalf("List = %+v; want the record reported as invalid", l)
-		}
-	}
-	if _, err := x.DeadSnaps(ctx, "users", 1, 24*time.Hour, 0, 10); err == nil {
-		t.Fatal("a Collect over the invalid record reported no error")
-	}
-	if members := rdb.ZRange(ctx, x.snapKey("users"), 0, -1).Val(); len(members) != 1 || members[0] != old {
-		t.Fatalf("records = %v; the invalid one must be left as it is", members)
-	}
-
-	rdb.ZRem(ctx, x.snapKey("users"), old)
-	if l := x.List(ctx, "users"); l.Err != nil || l.Snap != nil || len(l.Deltas) != 1 {
-		t.Fatalf("List after removing the record = %+v; want the log from its start", l)
 	}
 }
 
@@ -288,87 +268,50 @@ func TestSnapScoresLikeTheDeltaItStopsAt(t *testing.T) {
 	}
 }
 
-// TestIterateSnapsBatchBackup is the headline use-case test: IterateSnaps
-// yields every catalog's live snapshot — and only the live one of a catalog
-// that has several — so backup tooling can enumerate the full set of live
-// snap objects without listing a bucket. Catalog names with "/" come back
-// whole.
-func TestIterateSnapsBatchBackup(t *testing.T) {
+// TestRemoveDelta pins the surgical-removal contract against live Redis:
+// exactly the entry with the given tsSeq goes away, neighbours at other
+// scores survive, and a second call (or a bogus tsSeq) removes nothing.
+func TestRemoveDelta(t *testing.T) {
 	rdb, prefix := indexTestRedis(t)
 	x := New(rdb, prefix)
 
 	ctx := context.Background()
-	stops := map[string]TimeSeqID{
-		"users":           {1700000100, 500},
-		"acme/c42/orders": {1700000110, 999},
-		"acme/.common":    {1700000050, 7},
-	}
+	const catalog = "users"
+	const uri = "oss://bucket/users/abc.dat"
 
-	for catalog, stop := range stops {
-		older := TimeSeqID{Timestamp: stop.Timestamp - 60, SeqID: 1}
-		for _, s := range []TimeSeqID{stop, older} {
-			record(t, x, catalog, s, snapURI(catalog, s))
+	var stops []TimeSeqID
+	for i := 0; i < 3; i++ {
+		ts, err := x.Notify(ctx, catalog, fmt.Sprintf("%s%d", uri, i))
+		if err != nil {
+			t.Fatalf("Notify #%d: %v", i, err)
 		}
-	}
-	// Other keys of the same catalogs are not snapshots.
-	write(t, x, "users", 1)
-
-	all := make(map[string]SnapInfo)
-	if err := x.IterateSnaps(ctx, func(catalog string, snap SnapInfo) bool {
-		all[catalog] = snap
-		return true
-	}); err != nil {
-		t.Fatalf("IterateSnaps: %v", err)
-	}
-	if got := len(all); got != len(stops) {
-		t.Fatalf("IterateSnaps yielded %v, want the %d catalogs", all, len(stops))
-	}
-	for catalog, want := range stops {
-		got, ok := all[catalog]
-		if !ok {
-			t.Errorf("missing catalog %q from IterateSnaps", catalog)
-			continue
-		}
-		if got.StopTsSeq != want || got.URI != snapURI(catalog, want) {
-			t.Errorf("catalog %q: got %+v, want the live snapshot at %v", catalog, got, want)
-		}
-	}
-}
-
-// TestListOfACatalogThatHasNothing covers the "no snapshot, no write" path.
-func TestListOfACatalogThatHasNothing(t *testing.T) {
-	rdb, prefix := indexTestRedis(t)
-	x := New(rdb, prefix)
-
-	if l := x.List(context.Background(), "never-written"); l.Err != nil || l.Snap != nil || len(l.Deltas) != 0 {
-		t.Fatalf("List = %+v; want nothing and no error", l)
-	}
-}
-
-// TestIterateSnapsEarlyStop confirms IterateSnaps honours fn returning
-// false (caller stops iteration mid-stream) without going through every
-// catalog — the property backup tools rely on for budgeted scans.
-func TestIterateSnapsEarlyStop(t *testing.T) {
-	rdb, prefix := indexTestRedis(t)
-	x := New(rdb, prefix)
-
-	ctx := context.Background()
-	for i := 0; i < 50; i++ {
-		cat := fmt.Sprintf("c%02d", i)
-		ts := TimeSeqID{Timestamp: 1700000000 + int64(i), SeqID: 1}
-		record(t, x, cat, ts, snapURI(cat, ts))
+		stops = append(stops, ts)
 	}
 
-	var seen int
-	err := x.IterateSnaps(ctx, func(string, SnapInfo) bool {
-		seen++
-		return seen < 3 // request stop after the 3rd item
-	})
-	if err != nil {
-		t.Fatalf("IterateSnaps: %v", err)
+	// Nonexistent tsSeq → false, nothing touched.
+	removed, err := x.RemoveDelta(ctx, catalog, TimeSeqID{Timestamp: stops[0].Timestamp + 1000, SeqID: 1})
+	if err != nil || removed {
+		t.Fatalf("bogus tsSeq: removed=%v err=%v, want false/nil", removed, err)
 	}
-	if seen != 3 {
-		t.Fatalf("early-stop: callback ran %d times, want 3", seen)
+
+	// Remove the middle entry.
+	removed, err = x.RemoveDelta(ctx, catalog, stops[1])
+	if err != nil || !removed {
+		t.Fatalf("RemoveDelta: removed=%v err=%v, want true/nil", removed, err)
+	}
+	// Second call: already gone.
+	removed, err = x.RemoveDelta(ctx, catalog, stops[1])
+	if err != nil || removed {
+		t.Fatalf("second RemoveDelta: removed=%v err=%v, want false/nil", removed, err)
+	}
+
+	// Neighbours survive, in order.
+	rr := x.List(ctx, catalog)
+	if rr.Err != nil {
+		t.Fatalf("List: %v", rr.Err)
+	}
+	if len(rr.Deltas) != 2 || rr.Deltas[0].TsSeq != stops[0] || rr.Deltas[1].TsSeq != stops[2] {
+		t.Fatalf("survivors = %+v, want [%v %v]", rr.Deltas, stops[0], stops[2])
 	}
 }
 

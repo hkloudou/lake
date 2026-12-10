@@ -1,81 +1,8 @@
 package lake
 
 import (
-	"context"
-	"sync/atomic"
 	"testing"
 )
-
-// What RemoveDelta does to derived state — snapshots and cached samples —
-// pinned end to end against Redis. It is exact when the removed write is the
-// catalog's newest, which is also what a poison delta amounts to: nothing
-// could be computed past it. It is not exact for an older write that reads
-// fine, and these tests say so.
-
-// TestSampleAfterRemoval: a cached sample is served while the newest
-// tsSeq of its inputs is unchanged. Removing the newest write changes it,
-// and the sample recomputes. Removing an older write does not: the sample
-// computed with that write is served until the catalog's next write.
-func TestSampleAfterRemoval(t *testing.T) {
-	c, store, ctx := newMemClient(t)
-	writeDelta(t, c, store, "users", "/", MergeTypeReplace, `{"a":1}`)
-	writeDelta(t, c, store, "users", "/", MergeTypeReplace, `{"b":2}`)
-
-	var runs atomic.Int64
-	sampler := NewSampler("views", oneCatalog,
-		func(context.Context, string, []*ListResult) (int, error) { return int(runs.Add(1)), nil })
-	sample := func(want int, when string) {
-		t.Helper()
-		if v, err := sampler.Sample(ctx, c, "users"); err != nil || v != want {
-			t.Fatalf("Sample %s: v=%d err=%v, want %d", when, v, err, want)
-		}
-	}
-	remove := func(i int) {
-		t.Helper()
-		list := c.List(ctx, "users")
-		if removed, err := c.RemoveDelta(ctx, "users", list.Entries[i].TsSeq.String()); err != nil || !removed {
-			t.Fatalf("RemoveDelta: removed=%v err=%v", removed, err)
-		}
-	}
-	sample(1, "first")
-
-	remove(1) // the newest
-	sample(2, "after the newest write was removed (recompute)")
-	sample(2, "again (cached)")
-
-	writeDelta(t, c, store, "users", "/", MergeTypeReplace, `{"c":3}`)
-	sample(3, "after a write (recompute)")
-
-	remove(0) // an older one: the newest tsSeq stays
-	sample(3, "after an older write was removed (still the cached value)")
-	writeDelta(t, c, store, "users", "/", MergeTypeReplace, `{"d":4}`)
-	sample(4, "after the next write (recompute)")
-}
-
-// TestSampleForeignEntryRejected: whatever sits in the memo field — an
-// entry for another version, or something that is not an entry at all — is
-// recomputed over, never served.
-func TestSampleForeignEntryRejected(t *testing.T) {
-	c, store, ctx := newMemClient(t)
-	writeDelta(t, c, store, "users", "/", MergeTypeReplace, `{"n":1}`)
-
-	for name, planted := range map[string]string{
-		"other version": `{"v":"users@1_1","d":111}`,
-		"no version":    `{"d":111}`,
-		"not an entry":  `[12.5,1700,"0",111]`,
-		"not json":      `garbage`,
-	} {
-		if err := c.sampleRdb.HSet(ctx, c.idx.SampleKey("views"), `"users"`, planted).Err(); err != nil {
-			t.Fatalf("%s: plant entry: %v", name, err)
-		}
-		var runs atomic.Int64
-		sampler := NewSampler("views", oneCatalog,
-			func(context.Context, string, []*ListResult) (int, error) { runs.Add(1); return 222, nil })
-		if v, err := sampler.Sample(ctx, c, "users"); err != nil || v != 222 || runs.Load() != 1 {
-			t.Fatalf("%s: Sample: v=%d err=%v runs=%d, want recomputed 222", name, v, err, runs.Load())
-		}
-	}
-}
 
 // TestRemoveDeltaBlocksStaleSnapshot: a snapshot computed from a read
 // that listed the since-removed newest delta must not land — it stops at a
@@ -134,5 +61,34 @@ func TestRemoveDeltaOfAnOlderWriteDoesNotStopAReadInFlight(t *testing.T) {
 	}
 	if got, err := ReadString(ctx, c.List(ctx, "users")); err != nil || got != `{"a":1,"b":2}` {
 		t.Fatalf("read after that snapshot = %s, %v; the removed write is expected back", got, err)
+	}
+}
+
+// TestRemoveDeltaOfWhatIsNotThere: removing from a catalog that does not
+// exist, or a tsSeq no write has, removes nothing, says so, and leaves no
+// key behind — a mistyped call changes nothing.
+func TestRemoveDeltaOfWhatIsNotThere(t *testing.T) {
+	c, store, ctx := newMemClient(t)
+
+	if removed, err := c.RemoveDelta(ctx, "no-such-catalog", "1700000000_1"); err != nil || removed {
+		t.Fatalf("RemoveDelta(missing) = %v, %v; want false, nil", removed, err)
+	}
+	if keys, err := c.rdb.Keys(ctx, c.idx.Prefix()+":*").Result(); err != nil || len(keys) != 0 {
+		t.Fatalf("a removal from a nonexistent catalog left keys: %v (err=%v)", keys, err)
+	}
+
+	// A real catalog with the WRONG tsSeq must also stay state-free.
+	writeDelta(t, c, store, "users", "/", MergeTypeReplace, `{"a":1}`)
+	if removed, err := c.RemoveDelta(ctx, "users", "1600000000_1"); err != nil || removed {
+		t.Fatalf("RemoveDelta(wrong tsSeq) = %v, %v; want false, nil", removed, err)
+	}
+	if n := len(c.List(ctx, "users").Entries); n != 1 {
+		t.Fatalf("a removal with the wrong tsSeq changed the log: %d entries, want 1", n)
+	}
+
+	// And the real removal still works end to end.
+	list := c.List(ctx, "users")
+	if removed, err := c.RemoveDelta(ctx, "users", list.Entries[0].TsSeq.String()); err != nil || !removed {
+		t.Fatalf("real RemoveDelta = %v, %v; want true, nil", removed, err)
 	}
 }

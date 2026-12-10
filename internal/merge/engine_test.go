@@ -28,3 +28,7 @@ func TestMerge_ErrorIdentifiesOffendingDelta(t *testing.T) {
 		}
 	}
 }
+
+func delta(mt index.MergeType, path, body string) index.DeltaInfo {
+	return index.DeltaInfo{MergeType: mt, Path: path, Body: []byte(body)}
+}

@@ -3,6 +3,8 @@ package merge
 import (
 	"encoding/json"
 	"testing"
+
+	"github.com/hkloudou/lake/v3/internal/index"
 )
 
 func TestReplace(t *testing.T) {
@@ -110,5 +112,24 @@ func TestReplace_RejectsInvalidFieldJSON(t *testing.T) {
 		if err == nil {
 			t.Fatalf("field replace accepted invalid body %q → %q", bad, res)
 		}
+	}
+}
+
+// TestMergeRootReplaceDoesNotAliasBody: the merged document a caller may
+// mutate must never share backing with the delta Body retained on the
+// ListResult.
+func TestMergeRootReplaceDoesNotAliasBody(t *testing.T) {
+	body := []byte(`{"a":1}`)
+	entries := []index.DeltaInfo{{MergeType: index.MergeTypeReplace, Path: "/", Body: body}}
+	out, err := Merge([]byte(`{}`), entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if &out[0] == &body[0] {
+		t.Fatal("root Replace returned the delta Body slice itself")
+	}
+	out[1] = 'X'
+	if string(body) != `{"a":1}` {
+		t.Fatalf("mutating the merged doc corrupted the delta Body: %s", body)
 	}
 }

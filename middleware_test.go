@@ -2,7 +2,6 @@ package lake
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"testing"
 )
@@ -82,5 +81,3 @@ func TestEmit_SampleFiresWhenTheListingFails(t *testing.T) {
 		t.Fatal("Sample event must be emitted even when the listing fails")
 	}
 }
-
-var errIntentional = errors.New("intentional")
