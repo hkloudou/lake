@@ -7,7 +7,6 @@ import "github.com/hkloudou/lake/v3/internal/index"
 type MergeType = index.MergeType
 
 const (
-	MergeTypeUnknown = index.MergeTypeUnknown // = 0: placeholder for "not set"; a write with it is rejected
 	MergeTypeReplace = index.MergeTypeReplace // = 1: simple field set
 	MergeTypeRFC7396 = index.MergeTypeRFC7396 // = 2: JSON Merge Patch
 )

@@ -35,14 +35,20 @@ func (x *Index) Notify(ctx context.Context, catalog, fieldPath string, mergeType
 // one with an older stop is recorded and never read. A refusal is a silent
 // no-op, and the snapshot object just written is then named nowhere.
 func (x *Index) AddSnap(ctx context.Context, catalog string, stop TimeSeqID, uri string) error {
-	return luaAddSnap.Run(ctx, x.rdb, []string{x.snapKey(catalog), x.deltaKey(catalog)}, uri, stop.String()).Err()
+	return luaAddSnap.Run(ctx, x.rdb, []string{x.snapKey(catalog), x.deltaKey(catalog)}, uri, scoreArg(stop)).Err()
+}
+
+// scoreArg is a tsSeq's score as a Redis argument: the shortest text that
+// reads back as the same double.
+func scoreArg(t TimeSeqID) string {
+	return strconv.FormatFloat(t.Score(), 'f', -1, 64)
 }
 
 // RemoveDelta deletes the delta entry with the given tsSeq: the one entry at
 // its score, since no two writes of a catalog share a tsSeq. The body object
 // in storage is untouched. Returns whether an entry was removed.
 func (x *Index) RemoveDelta(ctx context.Context, catalog string, tsSeq TimeSeqID) (bool, error) {
-	at := strconv.FormatFloat(tsSeq.Score(), 'f', -1, 64)
+	at := scoreArg(tsSeq)
 	n, err := x.rdb.ZRemRangeByScore(ctx, x.deltaKey(catalog), at, at).Result()
 	if err != nil {
 		return false, fmt.Errorf("remove delta: %w", err)

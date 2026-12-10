@@ -628,7 +628,6 @@ handle's URI (the handle is untrusted input).
 **MergeType constants**:
 
 ```go
-lake.MergeTypeUnknown  // = 0: placeholder for "not set"; a write with it is rejected
 lake.MergeTypeReplace  // = 1: simple field replacement
 lake.MergeTypeRFC7396  // = 2: RFC 7396 JSON Merge Patch (null removes)
 ```

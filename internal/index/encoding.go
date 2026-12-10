@@ -15,7 +15,6 @@ import (
 type MergeType int
 
 const (
-	MergeTypeUnknown MergeType = 0 // placeholder: the zero value of a request that set no type; never stored
 	MergeTypeReplace MergeType = 1 // simple field set
 	MergeTypeRFC7396 MergeType = 2 // JSON Merge Patch
 )
@@ -65,22 +64,3 @@ func decodeSnap(member string, score float64) (SnapInfo, error) {
 	}
 	return SnapInfo{StopTsSeq: TimeSeqIDOfScore(score), URI: member}, nil
 }
-
-// tsSeqLua is what the index scripts share to go between a tsSeq, as text
-// or as a score, and its two numbers. parse_tsseq must accept exactly what
-// ParseTimeSeqID accepts: ts without a leading zero within MaxTimestamp, seq
-// 1..999999. tsseq_of_score is the Lua mirror of TimeSeqIDOfScore.
-const tsSeqLua = `
-local function parse_tsseq(s)
-  local a, b = string.match(s, "^([1-9]%d*)_([1-9]%d?%d?%d?%d?%d?)$")
-  if a and tonumber(a) <= 8589934591 then
-    return tonumber(a), tonumber(b)
-  end
-  return nil
-end
-local function tsseq_of_score(s)
-  local score = tonumber(s)
-  local ts = math.floor(score)
-  return ts, math.floor((score - ts) * 1000000 + 0.5)
-end
-`

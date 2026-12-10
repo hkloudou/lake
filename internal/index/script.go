@@ -5,7 +5,6 @@ import "github.com/redis/go-redis/v9"
 // The index steps that must see and change several keys at once are Lua
 // scripts, dispatched by go-redis's Script.Run (EVALSHA with EVAL fallback
 // on a cold script cache).
-// The two that work with a tsSeq share tsSeqLua (encoding.go).
 
 // notifyScript commits a write: it allocates a TimeSeqID and appends the
 // delta member, in one step.
@@ -28,7 +27,14 @@ import "github.com/redis/go-redis/v9"
 //
 // KEYS[1] = delta zset, KEYS[2] = snap zset, KEYS[3] = allocator key;
 // ARGV[1] = fieldPath, ARGV[2] = mergeType, ARGV[3] = uri. Returns {ts, seq}.
-const notifyScript = tsSeqLua + `
+const notifyScript = `
+-- The Lua mirror of TimeSeqIDOfScore.
+local function tsseq_of_score(s)
+  local score = tonumber(s)
+  local ts = math.floor(score)
+  return ts, math.floor((score - ts) * 1000000 + 0.5)
+end
+
 local zsetKey, snapsKey, allocKey = KEYS[1], KEYS[2], KEYS[3]
 local member = cjson.encode({tonumber(ARGV[2]), ARGV[1], ARGV[3]})
 
@@ -47,7 +53,8 @@ end
 
 local last = redis.call("GET", allocKey)
 if last then
-  bump(parse_tsseq(last))
+  local lts, lseq = string.match(last, "^(%d+)_(%d+)$")
+  bump(tonumber(lts), tonumber(lseq))
 end
 for _, key in ipairs({snapsKey, zsetKey}) do
   local top = redis.call("ZREVRANGE", key, 0, 0, "WITHSCORES")
@@ -135,21 +142,16 @@ return {newest[1], newest[2], cut, redis.call("ZRANGEBYSCORE", KEYS[2], ARGV[3],
 // issues a tsSeq twice.
 //
 // The live snapshot is whichever record scores highest, so a save that lands
-// late with an older stop is recorded and never read. The score is computed
-// here, by the expression notifyScript scores a delta with, so a snapshot
-// and the delta it stops at score bit-identically.
+// late with an older stop is recorded and never read. The score is the
+// stop's TimeSeqID.Score, the same double notifyScript gave the delta it
+// stops at, so the two score bit-identically.
 // KEYS[1] = snap zset, KEYS[2] = delta zset; ARGV[1] = uri, ARGV[2] = the
-// stop as "ts_seq". Returns 1 if recorded.
-const addSnapScript = tsSeqLua + `
-local ts, seq = parse_tsseq(ARGV[2])
-if not ts then
-  return redis.error_reply("invalid snapshot stop " .. ARGV[2])
-end
-local score = ts + seq / 1000000.0
-if redis.call("ZCOUNT", KEYS[2], score, score) == 0 then
+// stop's score. Returns 1 if recorded.
+const addSnapScript = `
+if redis.call("ZCOUNT", KEYS[2], ARGV[2], ARGV[2]) == 0 then
   return 0
 end
-redis.call("ZADD", KEYS[1], score, ARGV[1])
+redis.call("ZADD", KEYS[1], ARGV[2], ARGV[1])
 return 1
 `
 

@@ -23,7 +23,7 @@ func TestTimeSeqIDParsing(t *testing.T) {
 		{
 			name:    "underscore zero seqid - invalid",
 			input:   "1700000000_0",
-			wantErr: true, // seqid "0" starts with 0, only "0_0" is allowed
+			wantErr: true, // no write has seqid 0
 		},
 		{
 			name:      "underscore max seqid",
@@ -107,11 +107,29 @@ func TestTimeSeqIDParsing(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:      "0_0 is valid - initial snapshot marker",
-			input:     "0_0",
-			expectTS:  0,
-			expectSeq: 0,
-			wantErr:   false,
+			name:    "0_0 names no write",
+			input:   "0_0",
+			wantErr: true,
+		},
+		{
+			name:    "explicit plus sign",
+			input:   "+1700000000_1",
+			wantErr: true,
+		},
+		{
+			name:    "surrounding space",
+			input:   " 1700000000_1",
+			wantErr: true,
+		},
+		{
+			name:    "a third part",
+			input:   "1700000000_1_1",
+			wantErr: true,
+		},
+		{
+			name:    "empty",
+			input:   "",
+			wantErr: true,
 		},
 		{
 			name:    "timestamp too large - beyond score-safe cap",

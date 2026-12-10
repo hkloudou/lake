@@ -15,7 +15,7 @@ func TestWriteNotify_RejectsInvalidMergeTypeBeforeRedis(t *testing.T) {
 	err := c.WriteNotify(context.Background(), &WriteHandle{
 		Catalog:   "users",
 		Path:      "/",
-		MergeType: MergeTypeUnknown,
+		MergeType: 0, // the zero value: a request that set no type
 		URI:       "mem://data/object.dat",
 	})
 	if err == nil {

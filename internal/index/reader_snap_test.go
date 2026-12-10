@@ -148,16 +148,6 @@ func TestSnapLiveIsTheHighestStop(t *testing.T) {
 			t.Errorf("record %d = %s, want %s", i, members[i], want)
 		}
 	}
-
-	// A stop that is not a tsSeq is refused.
-	for _, bad := range []string{"1700000300_0", "1700000300", ""} {
-		if err := luaAddSnap.Run(ctx, rdb, []string{x.snapKey("users"), x.deltaKey("users")}, "oss://b/users/x.snap", bad).Err(); err == nil {
-			t.Errorf("a snapshot with the stop %q was accepted", bad)
-		}
-	}
-	if n := rdb.ZCard(ctx, x.snapKey("users")).Val(); n != 3 {
-		t.Fatalf("%d records after the refused stops, want 3", n)
-	}
 }
 
 // TestARecordThatIsNotAURIFailsTheRead: a snapshot record is a URI. One that
