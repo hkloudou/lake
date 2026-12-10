@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -266,8 +267,15 @@ func TestCollect_KeepsTheNewestSnapshotsWhateverTheirAge(t *testing.T) {
 			t.Errorf("keeping %d: line %v, deltas %v, snaps %v;\nwant the line %v, deltas %v, snaps %v", tc.keep, line, deltas, snaps, tc.line, tc.deltas, tc.snaps)
 		}
 	}
-	if line, deltas, snaps := dead(Keep{Snaps: 4, Window: 7 * day}); line != (TimeSeqID{}) || len(deltas)+len(snaps) != 0 {
-		t.Errorf("keeping 4 of 3 snapshots: line %v, deltas %v, snaps %v; want nothing dead", line, deltas, snaps)
+	// More snapshots to keep than there are: nothing is dead, however many
+	// were asked for. "All of them" is a number too.
+	for _, keep := range []int{4, 1 << 40, math.MaxInt} {
+		if line, deltas, snaps := dead(Keep{Snaps: keep, Window: 7 * day}); line != (TimeSeqID{}) || len(deltas)+len(snaps) != 0 {
+			t.Errorf("keeping %d of 3 snapshots: line %v, deltas %v, snaps %v; want nothing dead", keep, line, deltas, snaps)
+		}
+	}
+	if res, err := c.Collect(ctx, "users", Keep{Snaps: math.MaxInt}); err != nil || res != (Collected{}) {
+		t.Errorf("Collect keeping every snapshot = %+v, %v; want nothing collected", res, err)
 	}
 
 	// The default keeps two.

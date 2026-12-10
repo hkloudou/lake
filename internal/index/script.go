@@ -111,8 +111,8 @@ return {top[1] or false, top[2] or false, redis.call("ZRANGEBYSCORE", KEYS[2], m
 // Dead is what scores below the line's own score, so the comparison is by
 // tsSeq, not by second. The line's snapshot stays, and with it every delta
 // after it: each kept snapshot can still be brought up to date. A catalog
-// with fewer snapshots than keep, or with none from before the window, has
-// nothing dead. Reading the snapshots and the page together is what makes
+// with fewer snapshots than keep — however large keep is — or with none from
+// before the window, has nothing dead. Reading the snapshots and the page together is what makes
 // this true of every entry returned, whatever happens to the catalog a
 // moment later; and the line only ever moves forward.
 // KEYS[1] = snap zset, KEYS[2] = the zset to page; ARGV[1] = keep,
@@ -122,27 +122,27 @@ return {top[1] or false, top[2] or false, redis.call("ZRANGEBYSCORE", KEYS[2], m
 // [member, score, ...]}; the line's score is the string Redis gave, so no
 // Lua number formatting touches it.
 const deadScript = `
-local keep = tonumber(ARGV[1])
-local newest = redis.call("ZREVRANGE", KEYS[1], 0, keep - 1, "WITHSCORES")
-if not newest[1] then
+local live = redis.call("ZREVRANGE", KEYS[1], 0, 0, "WITHSCORES")
+if not live[1] then
   return {false, false, false, {}}
 end
+local keep = tonumber(ARGV[1])
 local line = false
-if #newest == 2 * keep then
+if redis.call("ZCARD", KEYS[1]) >= keep then
   local begins = tonumber(redis.call("TIME")[1]) - tonumber(ARGV[2])
   local aged = redis.call("ZREVRANGEBYSCORE", KEYS[1], "(" .. string.format("%d", begins), "-inf",
     "WITHSCORES", "LIMIT", 0, 1)
   if aged[2] then
-    line = newest[#newest]
+    line = redis.call("ZREVRANGE", KEYS[1], keep - 1, keep - 1, "WITHSCORES")[2]
     if tonumber(aged[2]) < tonumber(line) then
       line = aged[2]
     end
   end
 end
 if not line then
-  return {newest[1], newest[2], false, {}}
+  return {live[1], live[2], false, {}}
 end
-return {newest[1], newest[2], line, redis.call("ZRANGEBYSCORE", KEYS[2], ARGV[3], "(" .. line,
+return {live[1], live[2], line, redis.call("ZRANGEBYSCORE", KEYS[2], ARGV[3], "(" .. line,
   "WITHSCORES", "LIMIT", 0, tonumber(ARGV[4]))}
 `
 
