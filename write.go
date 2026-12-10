@@ -36,6 +36,17 @@ type WriteRequest struct {
 	MergeType MergeType `json:"mergeType"` // Replace or RFC7396
 	Provider  string    `json:"provider"`
 	Bucket    string    `json:"bucket"`
+
+	// Shard spreads a bucket's load. When set, the write's object is stored
+	// under a prefix of four hex digits made from it — the first of its MD5,
+	// then "~" — in front of the catalog: "e853~/acme/c42/orders/….dat" for
+	// the shard "c42". Object stores partition a bucket by key order, and a
+	// short hash at the front of the key is their advice for heavy load.
+	// The catalog's name does not change, and a snapshot is stored under the
+	// prefix of the write it stops at, so readers need to know nothing.
+	// Give every write of a catalog the same shard, or its objects end up
+	// under several prefixes. Empty means no prefix.
+	Shard string `json:"shard,omitempty"`
 }
 
 // WriteHandle is what NewWriteHandle returns and WriteNotify consumes: the
@@ -124,7 +135,7 @@ func NewWriteHandle(ctx context.Context, req WriteRequest, resolve storage.Resol
 	if err != nil {
 		return nil, fmt.Errorf("generate uuid: %w", err)
 	}
-	key := objkey.DeltaPath(req.Catalog, uuid)
+	key := objkey.ShardPrefix(req.Shard) + objkey.DeltaPath(req.Catalog, uuid)
 	upload, err := presigner.PresignPut(ctx, key, storage.PresignOptions{
 		TTL:         o.ttl,
 		ContentType: o.contentType,

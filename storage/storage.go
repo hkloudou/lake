@@ -17,7 +17,8 @@ import (
 // within the bucket. It fully locates the object and is exactly what Lake
 // records in the index as a URI (provider://bucket/path), so the URI is a
 // portable locator. Every path is the owning catalog's name, "/", and a file
-// name.
+// name — behind a shard prefix of four hex digits and "~/" when the write
+// asked for one.
 //
 // Get and Put are all a backend needs to hold snapshots. One that holds
 // deltas is also a Presigner and a MetaGetter.

@@ -17,7 +17,7 @@ func TestRemoveDeltaBlocksStaleSnapshot(t *testing.T) {
 	if removed, err := c.RemoveDelta(ctx, "users", stop.String()); err != nil || !removed {
 		t.Fatalf("RemoveDelta: removed=%v err=%v", removed, err)
 	}
-	if _, err := c.saveSnapshot(ctx, "users", stop, []byte(`{"secret":true}`)); err != nil {
+	if _, err := c.saveSnapshot(ctx, "users", "", stop, []byte(`{"secret":true}`)); err != nil {
 		t.Fatalf("stale saveSnapshot: %v", err)
 	}
 	if snap, _ := liveSnap(ctx, c, "users"); snap != nil {
@@ -29,7 +29,7 @@ func TestRemoveDeltaBlocksStaleSnapshot(t *testing.T) {
 	if list.Entries[0].TsSeq.Score() <= stop.Score() {
 		t.Fatalf("the write after the removal got %v, not later than the removed %v", list.Entries[0].TsSeq, stop)
 	}
-	if _, err := c.saveSnapshot(ctx, "users", list.Entries[0].TsSeq, []byte(`{"clean":true}`)); err != nil {
+	if _, err := c.saveSnapshot(ctx, "users", "", list.Entries[0].TsSeq, []byte(`{"clean":true}`)); err != nil {
 		t.Fatalf("fresh saveSnapshot: %v", err)
 	}
 	snap, err := liveSnap(ctx, c, "users")
@@ -56,7 +56,7 @@ func TestRemoveDeltaOfAnOlderWriteDoesNotStopAReadInFlight(t *testing.T) {
 		t.Fatalf("the log after the removal = %+v; want the second write only", after.Entries)
 	}
 
-	if _, err := c.saveSnapshot(ctx, "users", inFlight.Entries[1].TsSeq, []byte(`{"a":1,"b":2}`)); err != nil {
+	if _, err := c.saveSnapshot(ctx, "users", "", inFlight.Entries[1].TsSeq, []byte(`{"a":1,"b":2}`)); err != nil {
 		t.Fatalf("saveSnapshot of the read in flight: %v", err)
 	}
 	if got, err := ReadString(ctx, c.List(ctx, "users")); err != nil || got != `{"a":1,"b":2}` {

@@ -25,7 +25,7 @@ func TestSaveSnapshot_EmitsSnapshotErrorEvent(t *testing.T) {
 	spy := &spyHandler{}
 	c.Use(spy.handler())
 
-	_, err := c.saveSnapshot(context.Background(), "users",
+	_, err := c.saveSnapshot(context.Background(), "users", "",
 		TimeSeqID{Timestamp: 1700000000, SeqID: 1}, []byte("{}"))
 	if err == nil {
 		t.Fatal("expected saveSnapshot error, got nil")
@@ -50,7 +50,7 @@ func TestSaveSnapshotAsync_PanicIsContainedAndObservable(t *testing.T) {
 	c.Use(spy.handler())
 
 	// Must not panic the caller (stands in for the detached goroutine).
-	c.saveSnapshotAsync("users", TimeSeqID{Timestamp: 1700000000, SeqID: 1}, []byte("{}"))
+	c.saveSnapshotAsync("users", "", TimeSeqID{Timestamp: 1700000000, SeqID: 1}, []byte("{}"))
 
 	if !spy.seen("SnapshotError") {
 		t.Fatal("SnapshotError event must be emitted when the snapshot save panics")
@@ -74,7 +74,7 @@ func TestSaveSnapshotAsync_SurvivesAHandlerThatPanics(t *testing.T) {
 		}
 	})
 
-	c.saveSnapshotAsync("users", TimeSeqID{Timestamp: 1700000000, SeqID: 1}, []byte("{}"))
+	c.saveSnapshotAsync("users", "", TimeSeqID{Timestamp: 1700000000, SeqID: 1}, []byte("{}"))
 
 	if calls != 2 {
 		t.Fatalf("handler saw %d SnapshotError events, want 2", calls)

@@ -27,7 +27,7 @@ func (c *Client) IterateSnaps(ctx context.Context, fn func(catalog string, snap 
 // bounded by snapSaveTimeout, and a panic in a storage backend or event
 // handler is reported instead of killing the process (there is no caller
 // stack to recover on).
-func (c *Client) saveSnapshotAsync(catalog string, stop index.TimeSeqID, data []byte) {
+func (c *Client) saveSnapshotAsync(catalog, shard string, stop index.TimeSeqID, data []byte) {
 	defer func() {
 		if r := recover(); r != nil {
 			defer func() { _ = recover() }() // a handler that panics on this event too
@@ -36,7 +36,7 @@ func (c *Client) saveSnapshotAsync(catalog string, stop index.TimeSeqID, data []
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), snapSaveTimeout)
 	defer cancel()
-	_, _ = c.saveSnapshot(ctx, catalog, stop, data)
+	_, _ = c.saveSnapshot(ctx, catalog, shard, stop, data)
 }
 
 // saveSnapshot uploads the snap object and records it in the index — only
@@ -46,13 +46,17 @@ func (c *Client) saveSnapshotAsync(catalog string, stop index.TimeSeqID, data []
 // the live one, so a save that lands late does not replace a newer snapshot.
 // A failure is user-invisible by design (the next read regenerates); a
 // "SnapshotError" event reports it.
-func (c *Client) saveSnapshot(ctx context.Context, catalog string, stop index.TimeSeqID, data []byte) (uri string, err error) {
+//
+// shard is the shard prefix of the write the snapshot stops at, "" for none:
+// the snapshot is stored under the same prefix, so a catalog whose writes
+// are spread has its snapshots spread with them.
+func (c *Client) saveSnapshot(ctx context.Context, catalog, shard string, stop index.TimeSeqID, data []byte) (uri string, err error) {
 	defer func() {
 		if err != nil {
 			c.emitEvent(catalog, "SnapshotError", map[string]any{"stop": stop.String(), "err": err.Error()})
 		}
 	}()
-	path := objkey.SnapPath(catalog, stop.String())
+	path := shard + objkey.SnapPath(catalog, stop.String())
 	st, err := c.storageFor(storage.Snap, c.snapProvider, c.snapBucket)
 	if err != nil {
 		return "", fmt.Errorf("resolve snap target: %w", err)

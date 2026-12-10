@@ -47,7 +47,7 @@ func TestDeleteCatalog(t *testing.T) {
 	if existed, err := c.DeleteCatalog(ctx, "users"); err != nil || !existed {
 		t.Fatalf("DeleteCatalog: existed=%v err=%v, want true/nil", existed, err)
 	}
-	if _, err := c.saveSnapshot(ctx, "users", stale2.Entries[len(stale2.Entries)-1].TsSeq, []byte(`{"a":2}`)); err != nil {
+	if _, err := c.saveSnapshot(ctx, "users", "", stale2.Entries[len(stale2.Entries)-1].TsSeq, []byte(`{"a":2}`)); err != nil {
 		t.Fatalf("stale saveSnapshot: %v", err)
 	}
 	_ = stale
@@ -66,7 +66,7 @@ func TestDeleteCatalog(t *testing.T) {
 	// Writable again from empty, and the stale snapshot still cannot land:
 	// the new write has a tsSeq of its own, later than any from before.
 	write(`{"b":3}`)
-	if _, err := c.saveSnapshot(ctx, "users", stale2.Entries[len(stale2.Entries)-1].TsSeq, []byte(`{"a":2}`)); err != nil {
+	if _, err := c.saveSnapshot(ctx, "users", "", stale2.Entries[len(stale2.Entries)-1].TsSeq, []byte(`{"a":2}`)); err != nil {
 		t.Fatalf("stale saveSnapshot: %v", err)
 	}
 	again := c.List(ctx, "users")

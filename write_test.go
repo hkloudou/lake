@@ -349,7 +349,7 @@ func TestWriteNotify_IdempotentRetry(t *testing.T) {
 
 	// A read snapshots the catalog; the entries stay in the log, and a retry
 	// that comes after is still the same write.
-	if _, err := c.saveSnapshot(ctx, "acct", list.Entries[1].TsSeq, []byte(got)); err != nil {
+	if _, err := c.saveSnapshot(ctx, "acct", "", list.Entries[1].TsSeq, []byte(got)); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.WriteNotify(ctx, hA); err != nil {
@@ -435,5 +435,68 @@ func TestNotifyMonotonicAcrossClockRegression(t *testing.T) {
 	}
 	if s := list2.Entries[0].TsSeq; !(s.Timestamp > stop.Timestamp || (s.Timestamp == stop.Timestamp && s.SeqID > stop.SeqID)) {
 		t.Fatalf("tsSeq %s does not sort after snap stop %s", s, stop)
+	}
+}
+
+// TestShard: a write that names a shard has its object stored under the
+// shard's prefix, and the snapshot that stops at it is stored there too,
+// without the reader being told anything. The catalog is named, read and
+// committed to as before; a write without a shard goes where it always did,
+// and so does the snapshot that stops at that one.
+func TestShard(t *testing.T) {
+	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
+	const catalog = "acme/c42/orders"
+	write := func(shard, body string) *WriteHandle {
+		t.Helper()
+		h, err := beginWrite(c, WriteRequest{
+			Catalog: catalog, Path: "/", MergeType: MergeTypeRFC7396, Provider: "mem", Bucket: "data", Shard: shard,
+		})
+		if err != nil {
+			t.Fatalf("NewWriteHandle: %v", err)
+		}
+		if err := upload(store, h, body); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.WriteNotify(ctx, h); err != nil {
+			t.Fatalf("WriteNotify: %v", err)
+		}
+		return h
+	}
+	// readAndSnapshot reads the catalog and returns the snapshot that read saves.
+	readAndSnapshot := func(want string) *SnapInfo {
+		t.Helper()
+		list := c.List(ctx, catalog)
+		if got, err := ReadString(ctx, list); err != nil || got != want {
+			t.Fatalf("read = %s, %v; want %s", got, err, want)
+		}
+		stop := list.Entries[len(list.Entries)-1].TsSeq
+		var snap *SnapInfo
+		if !waitFor(func() bool { snap, _ = liveSnap(ctx, c, catalog); return snap != nil && snap.StopTsSeq == stop }) {
+			t.Fatal("the read's snapshot was not published")
+		}
+		return snap
+	}
+
+	h := write("c42", `{"a":1}`)
+	if !strings.HasPrefix(h.URI, "mem://data/e853~/"+catalog+"/") {
+		t.Fatalf("URI = %s; want the object under the shard of c42, in front of the catalog", h.URI)
+	}
+	if snap := readAndSnapshot(`{"a":1}`); !strings.HasPrefix(snap.URI, "mem://snaps/e853~/"+catalog+"/") || !exists(store, snap.URI) {
+		t.Fatalf("snapshot = %s; want it under the shard of the write it stops at", snap.URI)
+	}
+
+	plain := write("", `{"b":2}`)
+	if !strings.HasPrefix(plain.URI, "mem://data/"+catalog+"/") {
+		t.Fatalf("URI = %s; want no prefix without a shard", plain.URI)
+	}
+	if snap := readAndSnapshot(`{"a":1,"b":2}`); !strings.HasPrefix(snap.URI, "mem://snaps/"+catalog+"/") {
+		t.Fatalf("snapshot = %s; want no prefix when the write it stops at has none", snap.URI)
+	}
+
+	// A shard does not loosen what a handle may name: this catalog's objects.
+	stolen := *h
+	stolen.Catalog = "acme/c43/orders"
+	if err := c.WriteNotify(ctx, &stolen); err == nil || !strings.Contains(err.Error(), "is not a delta object") {
+		t.Fatalf("a sharded object of another catalog was committed: %v", err)
 	}
 }

@@ -3,6 +3,7 @@ package objkey
 import (
 	"path"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/hkloudou/lake/v3/internal/utils"
@@ -140,6 +141,63 @@ func TestSnapOrder(t *testing.T) {
 	} {
 		if _, ok := SnapOrder(other); ok {
 			t.Errorf("SnapOrder(%q) was recognised as a snapshot", other)
+		}
+	}
+}
+
+// TestShardPrefix: four lower-case hex digits — the first of the key's MD5 —
+// then "~/", the same for the same key every time, and nothing for no key.
+func TestShardPrefix(t *testing.T) {
+	if got := ShardPrefix("c42"); got != "e853~/" { // md5("c42") = e853...
+		t.Fatalf(`ShardPrefix("c42") = %q, want "e853~/"`, got)
+	}
+	if got := ShardPrefix(""); got != "" {
+		t.Fatalf(`ShardPrefix("") = %q, want no prefix`, got)
+	}
+	for _, key := range []string{"a", "A/c42", "c42 ", strings.Repeat("x", 1000)} {
+		prefix := ShardPrefix(key)
+		if len(prefix) != 6 || ShardOf(prefix+"users/x.dat") != prefix || prefix != ShardPrefix(key) {
+			t.Errorf("ShardPrefix(%q) = %q", key, prefix)
+		}
+	}
+}
+
+// TestAShardIsNeverTakenForACatalog: "2024" is a catalog segment, and it is
+// four hex digits. The "~" after a shard's digits is what keeps
+// "2024/report" the catalog and "2024~/report" the catalog "report" under a
+// shard, so that a handle of one can never name an object of the other.
+func TestAShardIsNeverTakenForACatalog(t *testing.T) {
+	uuid := strings.Repeat("a", 32)
+	plain := DeltaPath("2024/report", uuid)
+	sharded := "2024~/" + DeltaPath("report", uuid)
+
+	if ShardOf(plain) != "" || ShardOf(sharded) != "2024~/" {
+		t.Fatalf("ShardOf = %q and %q; want none and the shard", ShardOf(plain), ShardOf(sharded))
+	}
+	if !IsDeltaPath("2024/report", plain) || IsDeltaPath("report", plain) {
+		t.Errorf("%s must be an object of the catalog 2024/report only", plain)
+	}
+	if !IsDeltaPath("report", sharded) || IsDeltaPath("2024/report", sharded) || IsDeltaPath("2024~/report", sharded) {
+		t.Errorf("%s must be an object of the catalog report only", sharded)
+	}
+	// A shard in front of another catalog's object does not make it this one's.
+	if IsDeltaPath("users", ShardPrefix("c42")+DeltaPath("other", uuid)) {
+		t.Error("a sharded object of another catalog was accepted")
+	}
+	// Two shards are not one, and neither is anything that only resembles it.
+	for _, path := range []string{
+		"2024~/beef~/report/" + uuid + ".dat",
+		"202~/report/" + uuid + ".dat", "20245~/report/" + uuid + ".dat",
+		"ABCD~/report/" + uuid + ".dat", "2024~report/" + uuid + ".dat", "~/report/" + uuid + ".dat",
+	} {
+		if IsDeltaPath("report", path) {
+			t.Errorf("%s was accepted as an object of the catalog report", path)
+		}
+	}
+	// No object path is a catalog name, with a shard or without one.
+	for _, path := range []string{plain, sharded, "2024~/" + SnapPath("report", "1700000000_1")} {
+		if !strings.ContainsAny(path, ".~") {
+			t.Errorf("%s could be a catalog name", path)
 		}
 	}
 }
