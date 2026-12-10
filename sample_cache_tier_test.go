@@ -9,7 +9,7 @@ import (
 	"github.com/hkloudou/lake/v3/storage/mem"
 )
 
-// TestCacheTier_Redis models the intended split deployment and pins the eviction
+// TestCacheTier models the intended split deployment and pins the eviction
 // characteristics that decide whether an allkeys-lru cache tier can bound itself:
 //
 //   - index Redis (DB 13): authoritative, must persist.
@@ -23,7 +23,7 @@ import (
 //     resists LRU and grows one field per sample key forever; bound it another way.
 //
 // Non-destructive: a unique prefix + targeted cleanup, never FlushDB.
-func TestCacheTier_Redis(t *testing.T) {
+func TestCacheTier(t *testing.T) {
 	idx := redisTestDB(t, 13)   // index tier
 	cache := redisTestDB(t, 14) // cache tier
 	prefix := testPrefix(t)

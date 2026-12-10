@@ -30,13 +30,13 @@ func TestSaveSnapshot_EmitsSnapshotErrorEvent(t *testing.T) {
 	}
 }
 
-// TestSaveSnapshotGuarded_PanicIsContainedAndObservable: a snap backend that
+// TestSaveSnapshotAsync_PanicIsContainedAndObservable: a snap backend that
 // PANICS (rather than returning an error) unwinds past saveSnapshot's
 // error-emit (named err is nil during unwinding). The guarded wrapper must
 // both contain the panic — it runs on a goroutine nothing can recover — and
 // still emit SnapshotError, or a panicking snap target would fail forever
 // with zero signal.
-func TestSaveSnapshotGuarded_PanicIsContainedAndObservable(t *testing.T) {
+func TestSaveSnapshotAsync_PanicIsContainedAndObservable(t *testing.T) {
 	resolve := func(_ storage.Kind, _, _ string) (storage.Storage, error) {
 		panic("resolver boom")
 	}
@@ -52,11 +52,11 @@ func TestSaveSnapshotGuarded_PanicIsContainedAndObservable(t *testing.T) {
 	}
 }
 
-// TestSaveSnapshotGuarded_SurvivesAHandlerThatPanics: a handler that panics
+// TestSaveSnapshotAsync_SurvivesAHandlerThatPanics: a handler that panics
 // on SnapshotError panics twice here — once on the event for the failed save,
 // and again on the event that reports that first panic. Neither may leave the
 // detached goroutine.
-func TestSaveSnapshotGuarded_SurvivesAHandlerThatPanics(t *testing.T) {
+func TestSaveSnapshotAsync_SurvivesAHandlerThatPanics(t *testing.T) {
 	resolve := func(_ storage.Kind, _, _ string) (storage.Storage, error) {
 		return nil, errors.New("no such bucket")
 	}

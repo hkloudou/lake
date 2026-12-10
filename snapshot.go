@@ -47,9 +47,6 @@ func (c *Client) saveSnapshotAsync(catalog string, stop index.TimeSeqID, data []
 // A failure is user-invisible by design (the next read regenerates); a
 // "SnapshotError" event reports it.
 func (c *Client) saveSnapshot(ctx context.Context, catalog string, stop index.TimeSeqID, data []byte) (uri string, err error) {
-	if c.snapProvider == "" {
-		return "", nil
-	}
 	defer func() {
 		if err != nil {
 			c.emitEvent(catalog, "SnapshotError", map[string]any{"stop": stop.String(), "err": err.Error()})

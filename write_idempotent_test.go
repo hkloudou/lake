@@ -6,14 +6,14 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// TestWriteNotify_IdempotentRetry_Redis pins the retry contract: a handle
+// TestWriteNotify_IdempotentRetry pins the retry contract: a handle
 // whose Notify succeeded but whose response was lost is retried by the
 // client, possibly after other writes landed. The retry must return success
 // WITHOUT appending a second delta — otherwise the retried body gets a newer
 // tsSeq than the writes in between and silently overwrites them. That holds
 // while the write is in the log, snapshotted or not. Once an operator has
 // removed it, the handle commits again, as a new write.
-func TestWriteNotify_IdempotentRetry_Redis(t *testing.T) {
+func TestWriteNotify_IdempotentRetry(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 
 	begin := func(body string) *WriteHandle {

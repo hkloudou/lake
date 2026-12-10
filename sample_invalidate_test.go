@@ -12,11 +12,11 @@ import (
 // could be computed past it. It is not exact for an older write that reads
 // fine, and these tests say so.
 
-// TestSampleAfterRemoval_Redis: a cached sample is served while the newest
+// TestSampleAfterRemoval: a cached sample is served while the newest
 // tsSeq of its inputs is unchanged. Removing the newest write changes it,
 // and the sample recomputes. Removing an older write does not: the sample
 // computed with that write is served until the catalog's next write.
-func TestSampleAfterRemoval_Redis(t *testing.T) {
+func TestSampleAfterRemoval(t *testing.T) {
 	c, store, ctx := newMemClient(t)
 	writeDelta(t, c, store, "users", "/", MergeTypeReplace, `{"a":1}`)
 	writeDelta(t, c, store, "users", "/", MergeTypeReplace, `{"b":2}`)
@@ -52,10 +52,10 @@ func TestSampleAfterRemoval_Redis(t *testing.T) {
 	sample(4, "after the next write (recompute)")
 }
 
-// TestSampleForeignEntryRejected_Redis: whatever sits in the memo field — an
+// TestSampleForeignEntryRejected: whatever sits in the memo field — an
 // entry for another version, or something that is not an entry at all — is
 // recomputed over, never served.
-func TestSampleForeignEntryRejected_Redis(t *testing.T) {
+func TestSampleForeignEntryRejected(t *testing.T) {
 	c, store, ctx := newMemClient(t)
 	writeDelta(t, c, store, "users", "/", MergeTypeReplace, `{"n":1}`)
 
@@ -77,11 +77,11 @@ func TestSampleForeignEntryRejected_Redis(t *testing.T) {
 	}
 }
 
-// TestRemoveDeltaBlocksStaleSnapshot_Redis: a snapshot computed from a read
+// TestRemoveDeltaBlocksStaleSnapshot: a snapshot computed from a read
 // that listed the since-removed newest delta must not land — it stops at a
 // write that is no longer in the log. One from a post-removal read lands
 // normally.
-func TestRemoveDeltaBlocksStaleSnapshot_Redis(t *testing.T) {
+func TestRemoveDeltaBlocksStaleSnapshot(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 	writeDelta(t, c, store, "users", "/", MergeTypeReplace, `{"secret":true}`)
 
@@ -111,12 +111,12 @@ func TestRemoveDeltaBlocksStaleSnapshot_Redis(t *testing.T) {
 	}
 }
 
-// TestRemoveDeltaOfAnOlderWriteDoesNotStopAReadInFlight_Redis is the limit
+// TestRemoveDeltaOfAnOlderWriteDoesNotStopAReadInFlight is the limit
 // of RemoveDelta, stated as a test. Removing a write that is not the newest
 // leaves the stop of a read in flight in the log, so the snapshot that read
 // saves is recorded, with the removed write in it. A delta that fails every
 // read cannot be in this position: no read gets as far as a snapshot.
-func TestRemoveDeltaOfAnOlderWriteDoesNotStopAReadInFlight_Redis(t *testing.T) {
+func TestRemoveDeltaOfAnOlderWriteDoesNotStopAReadInFlight(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 	writeDelta(t, c, store, "users", "/", MergeTypeRFC7396, `{"a":1}`)
 	writeDelta(t, c, store, "users", "/", MergeTypeRFC7396, `{"b":2}`)

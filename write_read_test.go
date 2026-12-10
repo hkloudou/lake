@@ -8,10 +8,10 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// TestWriteReadRoundTrip_Redis exercises the full new-model flow against a real
+// TestWriteReadRoundTrip exercises the full new-model flow against a real
 // Redis: NewWriteHandle (presign) → direct upload → WriteNotify (URI in the delta)
 // → List → Read (resolve URI → fetch → merge). Skips when Redis is unreachable.
-func TestWriteReadRoundTrip_Redis(t *testing.T) {
+func TestWriteReadRoundTrip(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 	write := func(path string, mt MergeType, body string) {
 		t.Helper()

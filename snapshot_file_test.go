@@ -11,12 +11,12 @@ import (
 	"github.com/hkloudou/lake/v3/storage/mem"
 )
 
-// TestSnapshotOnFileBackend_Redis: deltas in an object store, snapshots in a
+// TestSnapshotOnFileBackend: deltas in an object store, snapshots in a
 // directory tree — the split a filesystem snap target implies, since it
 // cannot presign an upload. The recorded URI names the bucket and the path
 // only, so a second process whose tree is mounted somewhere else reads the
 // same snapshot.
-func TestSnapshotOnFileBackend_Redis(t *testing.T) {
+func TestSnapshotOnFileBackend(t *testing.T) {
 	rdb := redisTestDB(t, 13)
 	prefix := testPrefix(t)
 	cleanupKeys(t, rdb, prefix+":*")

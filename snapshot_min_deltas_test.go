@@ -19,9 +19,9 @@ func (s countingStore) Put(ctx context.Context, path string, data []byte) error 
 	return s.Storage.Put(ctx, path, data)
 }
 
-// TestWithSnapMinDeltas_Redis: with a threshold of 3, reads that see 1 or 2
+// TestWithSnapMinDeltas: with a threshold of 3, reads that see 1 or 2
 // deltas past the snap upload nothing; the read that sees 3 snapshots.
-func TestWithSnapMinDeltas_Redis(t *testing.T) {
+func TestWithSnapMinDeltas(t *testing.T) {
 	rdb := redisTestDB(t, 13)
 	prefix := testPrefix(t)
 	cleanupKeys(t, rdb, prefix+":*")

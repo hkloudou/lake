@@ -5,12 +5,12 @@ import (
 	"testing"
 )
 
-// TestDeleteCatalog_Redis pins the delete contract: index state is gone, a
+// TestDeleteCatalog pins the delete contract: index state is gone, a
 // cached sample from before the delete is not served (its version no longer
 // matches, and it is recomputed), a snapshot computed before the delete
 // cannot land after it, and the catalog is immediately writable again from
 // empty.
-func TestDeleteCatalog_Redis(t *testing.T) {
+func TestDeleteCatalog(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 	write := func(body string) { writeDelta(t, c, store, "users", "/", MergeTypeReplace, body) }
 

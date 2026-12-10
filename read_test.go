@@ -9,7 +9,7 @@ import (
 	"github.com/hkloudou/lake/v3/internal/index"
 )
 
-func TestFillDeltasBody_CanceledContextDoesNotHang(t *testing.T) {
+func TestFillBodies_CanceledContextDoesNotHang(t *testing.T) {
 	c := newDeadClient(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

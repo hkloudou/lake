@@ -8,13 +8,13 @@ import (
 	"github.com/hkloudou/lake/v3/storage"
 )
 
-// TestPoisonBodyFailsLoudly_Redis pins the contract for a body Lake never
+// TestPoisonBodyFailsLoudly pins the contract for a body Lake never
 // inspects: a client uploads garbage to its presigned location, Notify
 // records the delta, and the read must FAIL with the offending delta
 // identified — not silently splice the garbage into the merged document and
 // then persist that corruption as the catalog's snapshot (which would poison
 // every later read).
-func TestPoisonBodyFailsLoudly_Redis(t *testing.T) {
+func TestPoisonBodyFailsLoudly(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 	// The "upload": invalid JSON, exactly what a buggy or malicious client
 	// can put at the presigned URL.
@@ -64,10 +64,10 @@ func (panickingStore) GetWithMeta(context.Context, string) ([]byte, map[string]s
 	panic("backend boom")
 }
 
-// TestReadStoragePanicIsReturned_Redis: bodies are fetched on goroutines the
+// TestReadStoragePanicIsReturned: bodies are fetched on goroutines the
 // read started, where the caller's recover cannot reach them. A panic in a
 // storage backend must come back as the read's error, not end the process.
-func TestReadStoragePanicIsReturned_Redis(t *testing.T) {
+func TestReadStoragePanicIsReturned(t *testing.T) {
 	c, store, ctx := newMemClient(t)
 	writeDelta(t, c, store, "users", "/", MergeTypeReplace, `{"a":1}`)
 	c.resolve = func(storage.Kind, string, string) (storage.Storage, error) { return panickingStore{}, nil }
@@ -78,13 +78,13 @@ func TestReadStoragePanicIsReturned_Redis(t *testing.T) {
 	}
 }
 
-// TestAnObjectWithoutItsMetadataFailsLoudly_Redis: where a write goes and
+// TestAnObjectWithoutItsMetadataFailsLoudly: where a write goes and
 // how it merges is in the metadata of its object and nowhere else. An object
 // that does not carry it — put there some other way than through the
 // presigned URL, or copied by a tool that dropped it — must fail the read
 // with the delta named. It is never merged at a guessed place: a body with a
 // merge type and no path would otherwise replace the whole document.
-func TestAnObjectWithoutItsMetadataFailsLoudly_Redis(t *testing.T) {
+func TestAnObjectWithoutItsMetadataFailsLoudly(t *testing.T) {
 	for name, meta := range map[string]map[string]string{
 		"no metadata":        nil,
 		"no path":            {metaMergeType: "1"},

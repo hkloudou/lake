@@ -8,11 +8,11 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// TestNotifyScoreConsistency_Redis pins the Lua↔Go contract: the notify
+// TestNotifyScoreConsistency pins the Lua↔Go contract: the notify
 // script stores the uri as the member, untouched, at the score
 // ts + seq/1e6, and TimeSeqIDOfScore takes the tsSeq back out of it. Only a
 // real Redis catches a drift between the two.
-func TestNotifyScoreConsistency_Redis(t *testing.T) {
+func TestNotifyScoreConsistency(t *testing.T) {
 	rdb, prefix := indexTestRedis(t)
 	x := New(rdb, prefix)
 	ctx := context.Background()

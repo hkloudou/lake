@@ -104,14 +104,14 @@ func indexed(t *testing.T, c *Client, catalog string) []string {
 
 const day = 24 * time.Hour
 
-// TestCollect_Redis is the rule end to end, with two snapshots and one day
+// TestCollect is the rule end to end, with two snapshots and one day
 // kept. The line is the newest snapshot from before the day: what lies
 // before it is listed and then deleted — objects and index entries — and
 // nothing else is: not that snapshot or the delta it stops at, not an
 // absorbed delta or a superseded snapshot after it, not a write after the
 // newest, nothing of the catalog one level down, and no file that the index
 // has no record of.
-func TestCollect_Redis(t *testing.T) {
+func TestCollect(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 	h := newHistory(t, c, store)
 	const catalog = "acme/.common/orders"
@@ -679,7 +679,7 @@ func TestCollect_ManyEntriesAndFailuresInBetween(t *testing.T) {
 	}
 }
 
-// TestCollect_RealWritesStayReadable_Redis goes through the whole life of a
+// TestCollect_RealWritesStayReadable goes through the whole life of a
 // catalog with nothing planted: writes through WriteNotify, snapshots saved
 // by reads, a Collect, more writes, another Collect. After every step the
 // catalog reads as the sum of all its writes, and each Collect removes
@@ -690,7 +690,7 @@ func TestCollect_ManyEntriesAndFailuresInBetween(t *testing.T) {
 // nothing: the snapshot stops inside the window. Once it has aged past the
 // second it is the line, and the writes before it go, to the tsSeq: they
 // were all made within the same moment as the write it stops at.
-func TestCollect_RealWritesStayReadable_Redis(t *testing.T) {
+func TestCollect_RealWritesStayReadable(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 	const catalog = "acme/c42/orders"
 	want := map[string]any{}

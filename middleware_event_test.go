@@ -46,19 +46,19 @@ func newClientWithSpy(t *testing.T) (*Client, *spyHandler) {
 	return c, spy
 }
 
-func TestEmit_ListFiresOnInitFailure(t *testing.T) {
+func TestEmit_ListFiresWhenRedisFails(t *testing.T) {
 	c, spy := newClientWithSpy(t)
 
 	res := c.List(context.Background(), "users")
 	if res.Err == nil {
-		t.Fatalf("expected init failure, got nil error")
+		t.Fatalf("expected the Redis error, got nil")
 	}
 	if !spy.seen("List") {
 		t.Fatal("List event must be emitted even when the Redis read fails")
 	}
 }
 
-func TestEmit_BatchListFiresOnInitFailure(t *testing.T) {
+func TestEmit_BatchListFiresWhenRedisFails(t *testing.T) {
 	c, spy := newClientWithSpy(t)
 
 	c.BatchList(context.Background(), []string{"a", "b"})
@@ -67,7 +67,7 @@ func TestEmit_BatchListFiresOnInitFailure(t *testing.T) {
 	}
 }
 
-func TestEmit_SampleFiresOnListErr(t *testing.T) {
+func TestEmit_SampleFiresWhenTheListingFails(t *testing.T) {
 	c, spy := newClientWithSpy(t)
 
 	// The index Redis is unreachable, so the listing fails and the loader

@@ -90,7 +90,7 @@ func TestNewWriteHandle_RejectsAmbiguousProviderBucket(t *testing.T) {
 		{"oss:x", "data"},   // ":" in provider (would nest into "://")
 		{"oss", "data/sub"}, // "/" in bucket → ParseURI eats it as path
 		{"oss", "data:1"},   // ":" in bucket
-		{"oss", "da|ta"},    // delta-member delimiter
+		{"oss", "da|ta"},    // outside the charset
 		{".oss", "data"},    // leading dot
 		{"oss", "-data"},    // leading dash
 	} {

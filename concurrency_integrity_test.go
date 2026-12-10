@@ -13,7 +13,7 @@ import (
 	"github.com/hkloudou/lake/v3/storage/mem"
 )
 
-// TestConcurrentReadsSeeWholeWritesAndNeverGoBack_Redis runs everything at
+// TestConcurrentReadsSeeWholeWritesAndNeverGoBack runs everything at
 // once: several writers, several readers, snapshots being saved by every
 // read, two instances with a snapshot cache directory each, and a sweep
 // deleting cache files in a loop. Whatever interleaving that produces, a
@@ -24,7 +24,7 @@ import (
 //   - never an older state than it has already seen: a writer's number only
 //     grows, so no reader may see it shrink;
 //   - and once the writers have stopped, exactly the last write of each.
-func TestConcurrentReadsSeeWholeWritesAndNeverGoBack_Redis(t *testing.T) {
+func TestConcurrentReadsSeeWholeWritesAndNeverGoBack(t *testing.T) {
 	rdb := redisTestDB(t, 13)
 	prefix := testPrefix(t)
 	cleanupKeys(t, rdb, prefix+":*")

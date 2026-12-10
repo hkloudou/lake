@@ -41,11 +41,11 @@ func ownAndCommon(k [2]string) []string {
 	return []string{k[0] + "/" + k[1] + "/orders", "_common/" + k[1] + "/profile"}
 }
 
-// TestSampleRecomputesWhenAnyInputChanges_Redis is the Sampler's contract in
+// TestSampleRecomputesWhenAnyInputChanges is the Sampler's contract in
 // one test: the value is cached while every catalog it reads is unchanged,
 // and a write to ANY of them — the tenant's own or the shared one —
 // recomputes it.
-func TestSampleRecomputesWhenAnyInputChanges_Redis(t *testing.T) {
+func TestSampleRecomputesWhenAnyInputChanges(t *testing.T) {
 	c, store, ctx := newMemClient(t)
 	const cc = "c42"
 	writeDelta(t, c, store, "A/"+cc+"/orders", "/", MergeTypeReplace, `{"n":1}`)
@@ -85,10 +85,10 @@ func TestSampleRecomputesWhenAnyInputChanges_Redis(t *testing.T) {
 	expect("tenant A is untouched by tenant B's write", 22, 4)
 }
 
-// TestSampleSurvivesSnapshot_Redis: a read that turns the deltas into a
+// TestSampleSurvivesSnapshot: a read that turns the deltas into a
 // snapshot changes how the document is stored, not what it says — the cached
 // value stays valid.
-func TestSampleSurvivesSnapshot_Redis(t *testing.T) {
+func TestSampleSurvivesSnapshot(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 	writeDelta(t, c, store, "users", "/", MergeTypeReplace, `{"n":7}`)
 
@@ -115,11 +115,11 @@ func TestSampleSurvivesSnapshot_Redis(t *testing.T) {
 	}
 }
 
-// TestSampleNamesArePartOfTheVersion_Redis: two Samplers sharing an
+// TestSampleNamesArePartOfTheVersion: two Samplers sharing an
 // indicator and a key but reading different catalogs never serve each
 // other's entry — which is also what happens when a names function is
 // edited and redeployed.
-func TestSampleNamesArePartOfTheVersion_Redis(t *testing.T) {
+func TestSampleNamesArePartOfTheVersion(t *testing.T) {
 	c, _, ctx := newMemClient(t)
 	loader := func(v int) func(context.Context, string, []*ListResult) (int, error) {
 		return func(context.Context, string, []*ListResult) (int, error) { return v, nil }
@@ -135,10 +135,10 @@ func TestSampleNamesArePartOfTheVersion_Redis(t *testing.T) {
 	}
 }
 
-// TestBatchSample_HitsMissesAndSharedInput_Redis: many keys in one call —
+// TestBatchSample_HitsMissesAndSharedInput: many keys in one call —
 // results come back by key, cached keys do not run the loader, and a write
 // to a catalog several keys share recomputes exactly those keys.
-func TestBatchSample_HitsMissesAndSharedInput_Redis(t *testing.T) {
+func TestBatchSample_HitsMissesAndSharedInput(t *testing.T) {
 	c, store, ctx := newMemClient(t)
 	writeDelta(t, c, store, "A/c1/orders", "/", MergeTypeReplace, `{"n":1}`)
 	writeDelta(t, c, store, "B/c1/orders", "/", MergeTypeReplace, `{"n":2}`)
@@ -182,12 +182,12 @@ func TestBatchSample_HitsMissesAndSharedInput_Redis(t *testing.T) {
 	}
 }
 
-// TestBatchSample_SharedInputReadConcurrently_Redis: one listing feeds every
+// TestBatchSample_SharedInputReadConcurrently: one listing feeds every
 // key that reads it, and their loaders run at the same time. A Read* stores
 // the bodies it fetches on the ListResult it is given, so each loader must
 // get a copy of its own. Run with -race: without the copies this test is a
 // data race on the shared Entries.
-func TestBatchSample_SharedInputReadConcurrently_Redis(t *testing.T) {
+func TestBatchSample_SharedInputReadConcurrently(t *testing.T) {
 	c, store, ctx := newMemClient(t)
 	for i := 0; i < 5; i++ {
 		writeDelta(t, c, store, "_common/c1/profile", "/", MergeTypeRFC7396, fmt.Sprintf(`{"k%d":%d}`, i, i))
@@ -224,14 +224,11 @@ func TestBatchSample_SharedInputReadConcurrently_Redis(t *testing.T) {
 	}
 }
 
-// TestSampleLoaderErrorIsReturnedAndNotCached_Redis: the caller gets the
-// loader's own error (errors.Is works), nothing is written to the memo, and
-// the next call runs the loader again.
-// TestBatchSample_LoaderPanicIsThatKeysError_Redis: the loader runs on a
+// TestBatchSample_LoaderPanicIsThatKeysError: the loader runs on a
 // goroutine Batch started, where the caller's recover cannot reach it. A
 // panic there must come back as that key's error: it does not end the
 // process, does not fail the other keys, and is never cached.
-func TestBatchSample_LoaderPanicIsThatKeysError_Redis(t *testing.T) {
+func TestBatchSample_LoaderPanicIsThatKeysError(t *testing.T) {
 	c, _, ctx := newMemClient(t)
 	var runs atomic.Int32
 	s := NewSampler("panics", oneCatalog, func(_ context.Context, key string, _ []*ListResult) (string, error) {
@@ -259,9 +256,9 @@ type explosive struct{}
 
 func (explosive) MarshalJSON() ([]byte, error) { panic("marshal boom") }
 
-// TestSamplePanicOutsideTheLoaderIsAnError_Redis: the worker goroutine also
+// TestSamplePanicOutsideTheLoaderIsAnError: the worker goroutine also
 // runs the value's own JSON methods; a panic there is the key's error too.
-func TestSamplePanicOutsideTheLoaderIsAnError_Redis(t *testing.T) {
+func TestSamplePanicOutsideTheLoaderIsAnError(t *testing.T) {
 	c, _, ctx := newMemClient(t)
 	s := NewSampler("explosive", oneCatalog, func(context.Context, string, []*ListResult) (explosive, error) {
 		return explosive{}, nil
@@ -271,10 +268,10 @@ func TestSamplePanicOutsideTheLoaderIsAnError_Redis(t *testing.T) {
 	}
 }
 
-// TestSampleWaiterSurvivesLeadersCancellation_Redis: concurrent callers of
+// TestSampleWaiterSurvivesLeadersCancellation: concurrent callers of
 // one key share one loader run, which uses the first caller's context. When
 // that caller goes away, the others must still get the value.
-func TestSampleWaiterSurvivesLeadersCancellation_Redis(t *testing.T) {
+func TestSampleWaiterSurvivesLeadersCancellation(t *testing.T) {
 	c, _, ctx := newMemClient(t)
 	entered := make(chan struct{})
 	var once sync.Once
@@ -304,7 +301,10 @@ func TestSampleWaiterSurvivesLeadersCancellation_Redis(t *testing.T) {
 	}
 }
 
-func TestSampleLoaderErrorIsReturnedAndNotCached_Redis(t *testing.T) {
+// TestSampleLoaderErrorIsReturnedAndNotCached: the caller gets the
+// loader's own error (errors.Is works), nothing is written to the memo, and
+// the next call runs the loader again.
+func TestSampleLoaderErrorIsReturnedAndNotCached(t *testing.T) {
 	c, _, ctx := newMemClient(t)
 	sentinel := errors.New("db down")
 	var runs atomic.Int64
@@ -330,9 +330,9 @@ func TestSampleLoaderErrorIsReturnedAndNotCached_Redis(t *testing.T) {
 	}
 }
 
-// TestBatchSample_ErrorsArePerKey_Redis: one key failing — here its loader —
+// TestBatchSample_ErrorsArePerKey: one key failing — here its loader —
 // leaves the other keys' results intact.
-func TestBatchSample_ErrorsArePerKey_Redis(t *testing.T) {
+func TestBatchSample_ErrorsArePerKey(t *testing.T) {
 	c, _, ctx := newMemClient(t)
 	sentinel := errors.New("bad company")
 	s := NewSampler("per-key", oneCatalog, func(_ context.Context, key string, _ []*ListResult) (string, error) {

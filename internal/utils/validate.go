@@ -66,7 +66,7 @@ func validateStoragePart(kind, s string) error {
 		return fmt.Errorf("invalid storage %s: %d bytes exceeds the %d-byte limit", kind, len(s), MaxStoragePartLen)
 	}
 	if !storagePartRegex.MatchString(s) {
-		return fmt.Errorf(`invalid storage %s %q: ASCII [a-zA-Z0-9][a-zA-Z0-9._\-]* required ("/" ":" "|" forbidden)`, kind, s)
+		return fmt.Errorf(`invalid storage %s %q: ASCII [a-zA-Z0-9][a-zA-Z0-9._\-]* required`, kind, s)
 	}
 	return nil
 }

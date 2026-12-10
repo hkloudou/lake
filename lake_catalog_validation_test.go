@@ -6,8 +6,8 @@ import (
 	"testing"
 )
 
-// V3: each public API that takes a catalog must reject invalid names *before*
-// touching Redis or OSS. Tests use newDeadClient (unreachable Redis): a valid
+// Each public API that takes a catalog must reject invalid names *before*
+// touching Redis or storage. Tests use newDeadClient (unreachable Redis): a valid
 // catalog surfaces a connection error, an invalid catalog must surface a
 // validation error first.
 
@@ -46,7 +46,7 @@ func TestCatalogValidation_BatchListMixesGoodAndBad(t *testing.T) {
 		t.Fatalf("expected validation error for bad name, got %v", out["bad|name"].Err)
 	}
 	if out["good"].Err == nil {
-		t.Fatalf("expected init/connection error for good name (Redis unreachable), got nil")
+		t.Fatalf("expected a connection error for the good name (Redis unreachable), got nil")
 	}
 	if isValidationErr(out["good"].Err) {
 		t.Fatalf("good name should not get a validation error, got %v", out["good"].Err)

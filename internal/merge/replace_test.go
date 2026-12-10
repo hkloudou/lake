@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-func TestReplaceMerger(t *testing.T) {
+func TestReplace(t *testing.T) {
 	tests := []struct {
 		name     string
 		original string
@@ -93,18 +93,18 @@ func TestReplaceMerger(t *testing.T) {
 	}
 }
 
-func TestReplaceMerger_RejectsInvalidRootJSON(t *testing.T) {
+func TestReplace_RejectsInvalidRootJSON(t *testing.T) {
 	if _, err := replace([]byte(`{"old":"data"}`), []byte(`not json`), ""); err == nil {
 		t.Fatal("root replace must reject invalid JSON")
 	}
 }
 
-// TestReplaceMerger_RejectsInvalidFieldJSON pins the guard on the FIELD
+// TestReplace_RejectsInvalidFieldJSON pins the guard on the FIELD
 // replace path: bodies are client uploads Lake never inspected, and
 // sjson.SetRawBytes splices raw bytes verbatim — without the validation an
 // invalid body silently corrupts the merged document (err == nil, doc no
 // longer JSON) instead of failing with the offending delta identified.
-func TestReplaceMerger_RejectsInvalidFieldJSON(t *testing.T) {
+func TestReplace_RejectsInvalidFieldJSON(t *testing.T) {
 	for _, bad := range []string{`{invalid`, `not json`, ``, `{"a":1}garbage`} {
 		res, err := replace([]byte(`{"x":1}`), []byte(bad), "f")
 		if err == nil {

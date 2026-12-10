@@ -9,13 +9,13 @@ import (
 	"github.com/hkloudou/lake/v3/internal/index"
 )
 
-// TestNotifyMonotonicAcrossClockRegression_Redis pins the allocator floor: a
+// TestNotifyMonotonicAcrossClockRegression pins the allocator floor: a
 // Redis clock that steps BACKWARDS (failover to a lagging replica, NTP step)
 // must not mint a tsSeq at-or-below anything already issued — duplicates
 // would break RemoveDelta targeting and merge order, and a score below the
 // snap stop would make an acknowledged write invisible to every read (and
 // to any operator trim up to the snapshot).
-func TestNotifyMonotonicAcrossClockRegression_Redis(t *testing.T) {
+func TestNotifyMonotonicAcrossClockRegression(t *testing.T) {
 	c, store, ctx := newMemClient(t)
 
 	// Simulate "the clock used to be 1h ahead": plant an allocator value in
@@ -73,11 +73,10 @@ func TestNotifyMonotonicAcrossClockRegression_Redis(t *testing.T) {
 	}
 }
 
-// TestRemoveDeltaNoStateForMissingTarget_Redis: RemoveDelta on a nonexistent
-// catalog/tsSeq must be a pure no-op — a failed attempt must not leave
-// anything in Redis for a name that holds nothing (a mistyped ops call must
-// not grow Redis state per attempt).
-func TestRemoveDeltaNoStateForMissingTarget_Redis(t *testing.T) {
+// TestRemoveDeltaOfWhatIsNotThere: removing from a catalog that does not
+// exist, or a tsSeq no write has, removes nothing, says so, and leaves no
+// key behind — a mistyped call changes nothing.
+func TestRemoveDeltaOfWhatIsNotThere(t *testing.T) {
 	c, store, ctx := newMemClient(t)
 
 	if removed, err := c.RemoveDelta(ctx, "no-such-catalog", "1700000000_1"); err != nil || removed {
@@ -105,7 +104,7 @@ func TestRemoveDeltaNoStateForMissingTarget_Redis(t *testing.T) {
 
 // TestSampleEmptyCatalogCachesOnce: the sample of a still-empty catalog is a
 // legitimate cacheable value — the loader must run once, not on every call.
-func TestSampleEmptyCatalogCachesOnce_Redis(t *testing.T) {
+func TestSampleEmptyCatalogCachesOnce(t *testing.T) {
 	c, _, ctx := newMemClient(t)
 
 	var runs atomic.Int32
