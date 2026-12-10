@@ -110,7 +110,7 @@ func TestCollect_Redis(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 	h := newHistory(t, c, store)
 	const catalog = "acme/.common/orders"
-	keep := Keep{Snaps: 2, Days: 1}
+	keep := Keep{Snaps: 2, Window: day}
 
 	dead1 := h.delta(catalog, "data", 3*day)
 	dead2 := h.delta(catalog, "data2", 2*day) // a second bucket: every entry names its own
@@ -255,12 +255,12 @@ func TestCollect_KeepsTheNewestSnapshotsWhateverTheirAge(t *testing.T) {
 		{2, 31 * day, []string{d1, d2}, []string{s1}},
 		{3, 40 * day, []string{d1}, nil},
 	} {
-		cut, deltas, snaps := dead(Keep{Snaps: tc.keep, Days: 7})
+		cut, deltas, snaps := dead(Keep{Snaps: tc.keep, Window: 7 * day})
 		if cut != h.now-int64(tc.cutAgo/time.Second) || !slices.Equal(deltas, tc.deltas) || !slices.Equal(snaps, tc.snaps) {
 			t.Errorf("keeping %d: cut %d, deltas %v, snaps %v;\nwant the cut %v back, deltas %v, snaps %v", tc.keep, cut, deltas, snaps, tc.cutAgo, tc.deltas, tc.snaps)
 		}
 	}
-	if cut, deltas, snaps := dead(Keep{Snaps: 4, Days: 7}); cut != 0 || len(deltas)+len(snaps) != 0 {
+	if cut, deltas, snaps := dead(Keep{Snaps: 4, Window: 7 * day}); cut != 0 || len(deltas)+len(snaps) != 0 {
 		t.Errorf("keeping 4 of 3 snapshots: cut %d, deltas %v, snaps %v; want nothing dead", cut, deltas, snaps)
 	}
 
@@ -300,7 +300,7 @@ func TestCollect_TheCutIsExact(t *testing.T) {
 	h.snap("bydays", time.Hour, 5, `{}`, true)
 	h.snap("bydays", 0, 5, `{}`, true)
 
-	for _, keep := range []Keep{{}, {Snaps: 2, Days: 7}, {Snaps: -3, Days: -1}} {
+	for _, keep := range []Keep{{}, {Snaps: 2, Window: 7 * day}, {Snaps: -3, Window: -time.Hour}} {
 		list, err := c.Collectable(ctx, "bysnap", keep)
 		if err != nil || list.Cut != h.now-10*86400 || len(list.Deltas) != 1 || list.Deltas[0].URI != before || len(list.Snaps) != 0 {
 			t.Fatalf("bysnap, %+v: %+v, %v; want the cut at the second-newest snapshot and only %s dead", keep, list, err, before)
@@ -310,19 +310,75 @@ func TestCollect_TheCutIsExact(t *testing.T) {
 			t.Fatalf("bydays, %+v: %+v, %v; want the cut seven days back and only %s dead", keep, list, err, old)
 		}
 	}
-	if list, err := c.Collectable(ctx, "bydays", Keep{Days: 8}); err != nil || len(list.Deltas) != 0 {
+	if list, err := c.Collectable(ctx, "bydays", Keep{Window: 8 * day}); err != nil || len(list.Deltas) != 0 {
 		t.Fatalf("bydays, with eight days kept: %+v, %v; want nothing dead", list, err)
 	}
 
-	for keep, want := range map[Keep][2]int64{
-		{}:                    {DefaultKeepSnaps, DefaultKeepDays},
-		{Snaps: 0, Days: -5}:  {DefaultKeepSnaps, DefaultKeepDays},
-		{Snaps: 1, Days: 1}:   {1, 1},
-		{Snaps: 5, Days: 365}: {5, 365},
+	// The window is any length from a second up. Below that it is the
+	// default: the zero value, a negative one, and a bare number, which Go
+	// reads as nanoseconds.
+	for keep, want := range map[Keep]Keep{
+		{}:                                  {DefaultKeepSnaps, DefaultKeepWindow},
+		{Snaps: 0, Window: -5 * day}:        {DefaultKeepSnaps, DefaultKeepWindow},
+		{Snaps: 1, Window: 60}:              {1, DefaultKeepWindow},
+		{Snaps: 1, Window: time.Second - 1}: {1, DefaultKeepWindow},
+		{Snaps: 1, Window: time.Second}:     {1, time.Second},
+		{Snaps: 1, Window: time.Minute}:     {1, time.Minute},
+		{Snaps: 3, Window: time.Hour}:       {3, time.Hour},
+		{Snaps: 5, Window: 365 * day}:       {5, 365 * day},
 	} {
-		if snaps, window := keep.rule(); int64(snaps) != want[0] || window != time.Duration(want[1])*day {
-			t.Errorf("%+v.rule() = %d snapshots, %v; want %d and %d days", keep, snaps, window, want[0], want[1])
+		if snaps, window := keep.rule(); snaps != want.Snaps || window != want.Window {
+			t.Errorf("%+v.rule() = %d snapshots, %v; want %d and %v", keep, snaps, window, want.Snaps, want.Window)
 		}
+	}
+}
+
+// TestCollect_AWindowOfAMinute: the window is how far back from now nothing
+// is collected, by the clock of Redis, and it may be short. What lies more
+// than a minute back and before the live snapshot goes; what is inside the
+// minute stays, and so does the live snapshot, whatever the window.
+func TestCollect_AWindowOfAMinute(t *testing.T) {
+	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
+	h := newHistory(t, c, store)
+	old := h.delta("users", "data", 10*time.Minute)
+	recent := h.delta("users", "data", 30*time.Second)
+	oldSnap := h.snap("users", 10*time.Minute, 1, `{"k1":1}`, true)
+	live := h.snap("users", 30*time.Second, 2, `{"k1":1,"k2":2}`, true)
+
+	// With an hour kept, nothing is old enough.
+	if res, err := c.Collect(ctx, "users", Keep{Snaps: 1, Window: time.Hour}); err != nil || res != (Collected{}) {
+		t.Fatalf("Collect with an hour kept = %+v, %v; want nothing collected", res, err)
+	}
+
+	list, err := c.Collectable(ctx, "users", Keep{Snaps: 1, Window: time.Minute})
+	if err != nil || list.Cut < h.now-60 || list.Cut > time.Now().Unix()-60 {
+		t.Fatalf("Collectable = %+v, %v; want the cut a minute back", list, err)
+	}
+	if res, err := c.Collect(ctx, "users", Keep{Snaps: 1, Window: time.Minute}); err != nil || res != (Collected{Deltas: 1, Snaps: 1}) {
+		t.Fatalf("Collect with a minute kept = %+v, %v; want the delta and the snapshot from ten minutes back", res, err)
+	}
+	if exists(store, old) || exists(store, oldSnap) || !exists(store, recent) || !exists(store, live) {
+		t.Fatal("the objects from ten minutes back must be gone, and those from inside the minute still there")
+	}
+	if got := indexed(t, c, "users"); !slices.Equal(got, []string{recent}) {
+		t.Fatalf("delta entries = %v, want %v", got, []string{recent})
+	}
+	if got := snapshots(t, c, "users"); !slices.Equal(got, []string{live}) {
+		t.Fatalf("snapshot records = %v, want %v", got, []string{live})
+	}
+	if doc, err := ReadString(ctx, c.List(ctx, "users")); err != nil || doc != `{"k1":1,"k2":2}` {
+		t.Fatalf("read after the Collect = %q, %v", doc, err)
+	}
+
+	// Two snapshots kept: however short the window, both stay, with the
+	// deltas after the older one.
+	h2 := newHistory(t, c, store)
+	h2.delta("orders", "data", 10*time.Minute)
+	h2.snap("orders", 10*time.Minute, 1, `{"k1":1}`, true)
+	h2.delta("orders", "data", 5*time.Minute)
+	h2.snap("orders", 5*time.Minute, 2, `{"k1":1,"k2":2}`, true)
+	if res, err := c.Collect(ctx, "orders", Keep{Snaps: 2, Window: time.Second}); err != nil || res != (Collected{}) {
+		t.Fatalf("Collect with two snapshots and a second kept = %+v, %v; want nothing collected", res, err)
 	}
 }
 
@@ -355,7 +411,7 @@ func TestCollect_AReadInFlight(t *testing.T) {
 
 	t.Run("two snapshots kept", func(t *testing.T) {
 		c, ctx, early, _ := setup(t)
-		if res, err := c.Collect(ctx, "users", Keep{Snaps: 2, Days: 1}); err != nil || res != (Collected{}) {
+		if res, err := c.Collect(ctx, "users", Keep{Snaps: 2, Window: day}); err != nil || res != (Collected{}) {
 			t.Fatalf("Collect = %+v, %v; want nothing deleted", res, err)
 		}
 		if got, err := ReadString(ctx, early); err != nil || got != doc {
@@ -364,7 +420,7 @@ func TestCollect_AReadInFlight(t *testing.T) {
 	})
 	t.Run("one snapshot kept", func(t *testing.T) {
 		c, ctx, early, live := setup(t)
-		if res, err := c.Collect(ctx, "users", Keep{Snaps: 1, Days: 1}); err != nil || res != (Collected{Deltas: 2}) {
+		if res, err := c.Collect(ctx, "users", Keep{Snaps: 1, Window: day}); err != nil || res != (Collected{Deltas: 2}) {
 			t.Fatalf("Collect = %+v, %v; want the two deltas before the snapshot's second", res, err)
 		}
 		got, err := ReadString(ctx, early)
@@ -388,11 +444,11 @@ func TestCollect_NothingWithoutASnapshot(t *testing.T) {
 	h := newHistory(t, c, store)
 	uri := h.delta("users", "data", 100*day)
 	for _, catalog := range []string{"users", "nobody"} {
-		list, err := c.Collectable(ctx, catalog, Keep{Snaps: 1, Days: 1})
+		list, err := c.Collectable(ctx, catalog, Keep{Snaps: 1, Window: day})
 		if err != nil || list.Snap != nil || len(list.Deltas)+len(list.Snaps) != 0 {
 			t.Fatalf("Collectable(%s) = %+v, %v", catalog, list, err)
 		}
-		if res, err := c.Collect(ctx, catalog, Keep{Snaps: 1, Days: 1}); err != nil || res != (Collected{}) {
+		if res, err := c.Collect(ctx, catalog, Keep{Snaps: 1, Window: day}); err != nil || res != (Collected{}) {
 			t.Fatalf("Collect(%s) = %+v, %v", catalog, res, err)
 		}
 	}
@@ -424,7 +480,7 @@ func (g guarded) Delete(ctx context.Context, path string) error {
 
 // The tests of the deleting itself keep one snapshot and one day: with the
 // live snapshot stopping now, everything older than a day is dead.
-var keepLeast = Keep{Snaps: 1, Days: 1}
+var keepLeast = Keep{Snaps: 1, Window: day}
 
 // TestCollect_AnIndexEntryGoesOnlyAfterItsObject: the object first, the
 // index entry after it and only if the delete succeeded.
@@ -641,7 +697,7 @@ func TestCollect_RealWritesStayReadable_Redis(t *testing.T) {
 			firstSnap = snap
 		}
 
-		res, err := c.collect(ctx, catalog, 1, time.Second)
+		res, err := c.Collect(ctx, catalog, Keep{Snaps: 1, Window: time.Second})
 		if err != nil || res != wantRes {
 			t.Fatalf("round %d: Collect = %+v, %v; want %+v", round, res, err, wantRes)
 		}

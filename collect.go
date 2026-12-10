@@ -17,26 +17,32 @@ type Keep struct {
 	// their age, together with every delta after the oldest of them. Below
 	// 1 means DefaultKeepSnaps.
 	Snaps int
-	// Days is how far back from now nothing is collected. Below 1 means
-	// DefaultKeepDays.
-	Days int
+	// Window is how far back from now nothing is collected, now being the
+	// clock of Redis: a minute, an hour, a month. Below one second means
+	// DefaultKeepWindow, which covers the zero value and a bare number
+	// (Window: 60 is sixty nanoseconds, not sixty seconds).
+	//
+	// The window is also how long a write's handle may still be notified
+	// again: a retry that arrives after its entry was collected is committed
+	// as a new write whose object is gone. Keep it longer than any client
+	// retries.
+	Window time.Duration
 }
 
 const (
-	DefaultKeepSnaps = 2
-	DefaultKeepDays  = 7
+	DefaultKeepSnaps  = 2
+	DefaultKeepWindow = 7 * 24 * time.Hour
 )
 
-// rule is k with the defaults filled in, the days as a duration.
+// rule is k with the defaults filled in.
 func (k Keep) rule() (snaps int, window time.Duration) {
 	if snaps = k.Snaps; snaps < 1 {
 		snaps = DefaultKeepSnaps
 	}
-	days := k.Days
-	if days < 1 {
-		days = DefaultKeepDays
+	if window = k.Window; window < time.Second {
+		window = DefaultKeepWindow
 	}
-	return snaps, time.Duration(days) * 24 * time.Hour
+	return snaps, window
 }
 
 // collectPage is how many index entries one round reads, deletes and trims.
@@ -45,8 +51,8 @@ const collectPage = 1000
 // Collectable is what a catalog no longer needs.
 //
 // Two things are kept: the newest Keep.Snaps snapshots, and everything from
-// the last Keep.Days days. So the cut is the earlier of two moments: the
-// stop of the oldest snapshot to keep, and now less the days. Dead are the
+// inside Keep.Window. So the cut is the earlier of two moments: the stop of
+// the oldest snapshot to keep, and now less the window. Dead are the
 // delta entries and the snapshot records from before the cut, each with the
 // object it names.
 //
@@ -150,16 +156,17 @@ func eachDeadPage(ctx context.Context, catalog string, keep int, window time.Dur
 //     of the kept snapshots is touched, whatever happens to the catalog
 //     meanwhile.
 //   - A read in flight keeps everything it listed if the snapshot it listed
-//     is one of the kept ones or stops inside the days kept. With two
+//     is one of the kept ones or stops inside the window. With two
 //     snapshots kept, a read that listed the catalog just before its
 //     current snapshot was published is covered: it listed the one before.
 //
 // What it does not guard against: a read still fetching under a snapshot
 // that is neither. With one snapshot kept, that is a read of a catalog that
-// went unread for longer than the days kept, overtaken by one new snapshot
-// and a Collect; with two, by two new snapshots and a Collect. That read
+// went unread for longer than the window, overtaken by one new snapshot and
+// a Collect — with a window of minutes, an ordinary pair of overlapping
+// reads; with two kept, it takes two new snapshots and a Collect. That read
 // fails with an error, never with part of the catalog, and the next one
-// succeeds.
+// succeeds. A short window wants at least two snapshots kept.
 //
 // What it changes: the history from before the oldest kept snapshot exists
 // only in the kept snapshots from then on. It can no longer be rebuilt from
@@ -168,17 +175,11 @@ func eachDeadPage(ctx context.Context, catalog string, keep int, window time.Dur
 // Collect runs in the caller's goroutine, one object at a time. Catalogs are
 // independent: collect several at once from goroutines of your own. Run it
 // from one place at a time per catalog.
-func (c *Client) Collect(ctx context.Context, catalog string, keep Keep) (res Collected, err error) {
+func (c *Client) Collect(ctx context.Context, catalog string, k Keep) (res Collected, err error) {
 	if err := utils.ValidateCatalog(catalog); err != nil {
 		return res, err
 	}
-	snaps, window := keep.rule()
-	return c.collect(ctx, catalog, snaps, window)
-}
-
-// collect is Collect with the rule spelled out: how many snapshots to keep,
-// and the window as a duration.
-func (c *Client) collect(ctx context.Context, catalog string, keep int, window time.Duration) (res Collected, err error) {
+	keep, window := k.rule()
 	var (
 		cut          int64
 		firstFailure error

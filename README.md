@@ -550,7 +550,7 @@ the bucket grow with history: correct, since a read touches only the live
 snapshot and the deltas after it, but not free.
 
 ```go
-keep := lake.Keep{Snaps: 2, Days: 7} // what lake.Keep{} means
+keep := lake.Keep{Snaps: 2, Window: 7 * 24 * time.Hour} // what lake.Keep{} means
 
 list, err := client.Collectable(ctx, "acme/c42/orders", keep) // lists, deletes nothing
 // list.Cut, list.Deltas (TsSeq, URI), list.Snaps (StopTsSeq, URI)
@@ -563,15 +563,17 @@ res, err := client.Collect(ctx, "acme/c42/orders", keep) // deletes what Collect
 
 - `Snaps`: the catalog's newest snapshots, whatever their age, with every
   delta after the oldest of them. At least 1; the default is 2.
-- `Days`: how far back from now nothing is collected. At least 1; the
-  default is 7.
+- `Window`: how far back from now nothing is collected, a `time.Duration` of
+  any length from a second up: `time.Minute`, `time.Hour`, thirty days. The
+  default is seven days, and anything below a second means the default — a
+  bare `60` is sixty nanoseconds in Go, not sixty seconds.
 
 Everything else is dead: the delta entries and snapshot records from before
 the cut, and the objects they name.
 
 ```
 cut = the earlier of   the stop of the oldest snapshot kept
-                       now − Days
+                       now − Window
 ```
 
 A delta is dead only when a kept snapshot holds it, so no write is lost. A
@@ -587,9 +589,10 @@ deltas after S2                  kept
 ```
 
 On a catalog in daily use the two newest snapshots are from today, so the
-days decide: everything from the last seven is kept, superseded snapshots
+window decides: everything from inside it is kept, superseded snapshots
 included. That is a record of how the catalog changed, and it costs only
-object storage.
+object storage. With `lake.Keep{Snaps: 2, Window: time.Hour}` the same
+catalog keeps an hour of it.
 
 Times are those of tsSeqs, and now is the clock of Redis, which issues them.
 Both lists come from the index alone: no bucket is listed, and a file the
@@ -608,13 +611,18 @@ credentials need permission to delete.
   before them. Keep snapshots in storage as durable as the bodies. With two
   kept, losing the live one's file costs a replay, not the catalog.
 - *A read in flight can fail once.* A read that listed the catalog under a
-  snapshot that is neither kept nor inside the days kept may find its deltas
+  snapshot that is neither kept nor inside the window may find its deltas
   gone. It returns an error — never the document without those writes — and
   the next read succeeds. With two snapshots kept this takes two new
-  snapshots within one read.
-- *A handle replayed after its entry was collected is a poison delta:* it is
-  committed as a new write whose object is gone. Remove it with
-  `RemoveDelta`.
+  snapshots within one read. With one kept and a window of minutes it takes
+  only two overlapping reads of a catalog that sat unread for longer than
+  the window: **with a short window, keep at least two.**
+- *The window is also how long a handle may be notified again.* A retry that
+  arrives after its entry was collected is committed as a new write whose
+  object is gone: a poison delta, which fails every read of the catalog
+  until it is removed with `RemoveDelta`. Keep the window longer than any
+  client retries a notify — minutes are not enough for a queue that
+  redelivers after an hour.
 - *Not collected:* the object of a delta removed with `RemoveDelta`, the
   objects of a catalog removed with `DeleteCatalog`, uploads that were never
   notified, and a snapshot object whose save was never recorded. Nothing in
