@@ -671,6 +671,24 @@ Segments mean whatever the application decides. A common layout is
 splits one entity across catalogs that are written, snapshotted and sampled
 independently. There is no relation between `a` and `a/b`.
 
+A segment can also spread a bucket's load. Object stores partition by key
+order, and OSS's guidance for more than 2,000 requests per second on one
+partition is a short hash at the front of the key. Lake adds none, but a
+name can carry it. With `e853`, the first four hex digits of the MD5 of
+`c42`, as the first segment, the catalog `e853/acme/c42/orders` keeps its
+deltas and its snapshots under `e853/`:
+
+```go
+func catalog(tenant, company, field string) string {
+    sum := md5.Sum([]byte(company))
+    return hex.EncodeToString(sum[:])[:4] + "/" + tenant + "/" + company + "/" + field
+}
+```
+
+The hash is then part of the catalog's identity. Every program must build
+names with the same function: a name built without it is another catalog,
+and an empty one. And the tenant is no longer the first segment.
+
 ### Field paths
 
 - Start with `/`, do not end with `/`; `/` alone is the whole document.
@@ -803,9 +821,9 @@ belong to the design as a whole.
   read; an upload that is never notified stays in the bucket.
 - **The directory cache has no size limit**, only a window per catalog and
   the `Sweep` you call.
-- **Object paths carry no hash shard.** All objects of a catalog share one
-  key prefix; for sustained, very high request rates object stores recommend
-  a randomised one.
+- **Lake adds no hash to object paths.** All objects of a catalog share its
+  name as their key prefix. Where the request rate calls for a hashed
+  prefix, put it in the name: see [Catalog names](#catalog-names).
 
 ## 🧪 Testing
 
