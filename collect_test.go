@@ -2,7 +2,6 @@ package lake
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -41,12 +40,11 @@ func (h *history) delta(catalog, bucket string, ago time.Duration) string {
 	ctx := context.Background()
 	id := TimeSeqID{Timestamp: h.now - int64(ago/time.Second), SeqID: int64(h.n)}
 	path := objkey.DeltaPath(catalog, fmt.Sprintf("%032x", h.n))
-	if err := h.store.Bucket(bucket).Put(ctx, path, fmt.Appendf(nil, `{"k%d":%d}`, h.n, h.n)); err != nil {
+	if err := putDelta(h.store, bucket, path, "/", MergeTypeRFC7396, fmt.Sprintf(`{"k%d":%d}`, h.n, h.n)); err != nil {
 		h.t.Fatal(err)
 	}
 	uri := objkey.BuildURI("mem", bucket, path)
-	member, _ := json.Marshal([]any{MergeTypeRFC7396, "/", uri})
-	if err := h.c.rdb.ZAdd(ctx, h.c.idx.Prefix()+":d:"+catalog, redis.Z{Score: id.Score(), Member: string(member)}).Err(); err != nil {
+	if err := h.c.rdb.ZAdd(ctx, h.c.idx.Prefix()+":d:"+catalog, redis.Z{Score: id.Score(), Member: uri}).Err(); err != nil {
 		h.t.Fatal(err)
 	}
 	return uri
@@ -92,15 +90,9 @@ func snapshots(t *testing.T, c *Client, catalog string) []string {
 // indexed returns the URIs of the catalog's delta entries, oldest first.
 func indexed(t *testing.T, c *Client, catalog string) []string {
 	t.Helper()
-	members, err := c.rdb.ZRange(context.Background(), c.idx.Prefix()+":d:"+catalog, 0, -1).Result()
+	uris, err := c.rdb.ZRange(context.Background(), c.idx.Prefix()+":d:"+catalog, 0, -1).Result()
 	if err != nil {
 		t.Fatal(err)
-	}
-	var uris []string
-	for _, m := range members {
-		var arr []any
-		_ = json.Unmarshal([]byte(m), &arr)
-		uris = append(uris, arr[2].(string))
 	}
 	return uris
 }
@@ -419,7 +411,7 @@ func TestCollect_NothingWithoutASnapshot(t *testing.T) {
 
 // guarded wraps a bucket so a test can decide what a delete does.
 type guarded struct {
-	storage.Storage
+	*mem.Bucket
 	deleteErr func(path string) error // nil result: delete for real
 }
 
@@ -427,7 +419,7 @@ func (g guarded) Delete(ctx context.Context, path string) error {
 	if err := g.deleteErr(path); err != nil {
 		return err
 	}
-	return g.Storage.(storage.Deleter).Delete(ctx, path)
+	return g.Bucket.Delete(ctx, path)
 }
 
 // The tests of the deleting itself keep one snapshot and one day: with the
@@ -451,7 +443,7 @@ func TestCollect_AnIndexEntryGoesOnlyAfterItsObject(t *testing.T) {
 		denied = map[string]bool{}
 	)
 	c := newClient(prefix, rdb, func(_ storage.Kind, _, bucket string) (storage.Storage, error) {
-		return guarded{Storage: store.Bucket(bucket), deleteErr: func(path string) error {
+		return guarded{Bucket: store.Bucket(bucket), deleteErr: func(path string) error {
 			mu.Lock()
 			defer mu.Unlock()
 			if denied[path] {
@@ -473,7 +465,7 @@ func TestCollect_AnIndexEntryGoesOnlyAfterItsObject(t *testing.T) {
 		denied[path] = true
 	}
 	_, bucket, path, _ := objkey.ParseURI(missing)
-	_ = store.Bucket(bucket).(storage.Deleter).Delete(ctx, path) // gone before Collect gets to it
+	_ = store.Bucket(bucket).Delete(ctx, path) // gone before Collect gets to it
 
 	res, err := c.Collect(ctx, "users", keepLeast)
 	if err == nil || !strings.Contains(err.Error(), "AccessDenied") || !strings.Contains(err.Error(), "2 objects") {
@@ -544,7 +536,7 @@ func TestCollect_ManyEntriesAndFailuresInBetween(t *testing.T) {
 	denied := map[string]bool{}
 	attempts := 0
 	c := newClient(prefix, rdb, func(_ storage.Kind, _, bucket string) (storage.Storage, error) {
-		return guarded{Storage: store.Bucket(bucket), deleteErr: func(path string) error {
+		return guarded{Bucket: store.Bucket(bucket), deleteErr: func(path string) error {
 			attempts++
 			if denied[path] {
 				return errors.New("AccessDenied")
@@ -559,9 +551,8 @@ func TestCollect_ManyEntriesAndFailuresInBetween(t *testing.T) {
 	for i := 1; i <= total; i++ {
 		id := TimeSeqID{Timestamp: start + int64(i/10), SeqID: int64(i%10 + 1)}
 		path := objkey.DeltaPath("users", fmt.Sprintf("%032x", i))
-		_ = store.Bucket("data").Put(ctx, path, []byte(`1`))
-		member, _ := json.Marshal([]any{MergeTypeReplace, "/a", objkey.BuildURI("mem", "data", path)})
-		pipe.ZAdd(ctx, prefix+":d:users", redis.Z{Score: id.Score(), Member: string(member)})
+		_ = putDelta(store, "data", path, "/a", MergeTypeReplace, `1`)
+		pipe.ZAdd(ctx, prefix+":d:users", redis.Z{Score: id.Score(), Member: objkey.BuildURI("mem", "data", path)})
 		if i == 3 || i == 4 || i == collectPage+7 {
 			denied[path] = true
 		}

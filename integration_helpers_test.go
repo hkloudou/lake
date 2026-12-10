@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -20,27 +21,35 @@ func beginWrite(c *Client, req WriteRequest, opts ...WriteOption) (*WriteHandle,
 	return NewWriteHandle(context.Background(), req, c.resolve, opts...)
 }
 
-// upload plays the client's part: PUT body at the handle's URI (tests have no
-// HTTP; the mem store is written directly at the key the URI names).
+// upload plays the client's part: PUT body at the handle's URI, with the
+// headers the handle carries (tests have no HTTP; the mem store is written
+// directly at the key the URI names). The headers are what gives the object
+// its metadata, as with a real presigned upload.
 func upload(store *mem.Store, h *WriteHandle, body string) error {
 	_, bucket, key, err := objkey.ParseURI(h.URI)
 	if err != nil {
 		return err
 	}
-	return store.Bucket(bucket).Put(context.Background(), key, []byte(body))
+	return store.Bucket(bucket).PutWithMeta(context.Background(), key, []byte(body), h.Upload.Headers)
 }
 
-// presignBucket wraps a mem bucket with a dummy presigner so NewWriteHandle works
-// against the in-memory backend in tests (the "upload" is a direct Put).
-type presignBucket struct{ storage.Storage }
-
-func (presignBucket) PresignPut(context.Context, string, storage.PresignOptions) (storage.PresignedUpload, error) {
-	return storage.PresignedUpload{URL: "mem://upload", Method: "PUT"}, nil
+// putDelta stores a delta object the way an upload would leave it: the body,
+// with the write's field path and merge type as its metadata.
+func putDelta(store *mem.Store, bucket, key, path string, mt MergeType, body string) error {
+	return store.Bucket(bucket).PutWithMeta(context.Background(), key, []byte(body), deltaMeta(path, mt))
 }
 
-// Like a real object store, it also deletes.
-func (b presignBucket) Delete(ctx context.Context, path string) error {
-	return b.Storage.(storage.Deleter).Delete(ctx, path)
+func deltaMeta(path string, mt MergeType) map[string]string {
+	return map[string]string{metaPath: path, metaMergeType: strconv.Itoa(int(mt))}
+}
+
+// presignBucket gives a mem bucket a presigner, so NewWriteHandle works
+// against the in-memory backend. The "headers" it hands out are the metadata
+// as they are, and upload stores them with the object.
+type presignBucket struct{ *mem.Bucket }
+
+func (presignBucket) PresignPut(_ context.Context, _ string, opts storage.PresignOptions) (storage.PresignedUpload, error) {
+	return storage.PresignedUpload{URL: "mem://upload", Method: "PUT", Headers: opts.UserMetadata}, nil
 }
 
 // liveSnap is the catalog's live snapshot as a read sees it: what List

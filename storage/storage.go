@@ -15,19 +15,34 @@ import (
 // Storage is a bucket-scoped object store. A Resolver has already bound it to
 // one (provider, bucket), so methods take only the path: the object key
 // within the bucket. It fully locates the object and is exactly what Lake
-// records in each delta's URI (provider://bucket/path), so the URI is a
+// records in the index as a URI (provider://bucket/path), so the URI is a
 // portable locator. Every path is the owning catalog's name, "/", and a file
 // name.
+//
+// Get and Put are all a backend needs to hold snapshots. One that holds
+// deltas is also a Presigner and a MetaGetter.
 type Storage interface {
 	Get(ctx context.Context, path string) ([]byte, error)
 	Put(ctx context.Context, path string, data []byte) error
 }
 
-// Presigner is an optional capability: a Storage that can mint an HTTP-signed
-// URL for a direct client upload. The OSS backend implements it; the memory
-// backend does not, and NewWriteHandle returns ErrPresignNotSupported for it.
+// Presigner is the write half of holding deltas: a Storage that can mint an
+// HTTP-signed URL for a direct client upload, with PresignOptions.UserMetadata
+// signed into it so that the object is stored with exactly that metadata.
+// The OSS backend implements it; NewWriteHandle returns
+// ErrPresignNotSupported for a backend that does not.
 type Presigner interface {
 	PresignPut(ctx context.Context, path string, opts PresignOptions) (PresignedUpload, error)
+}
+
+// MetaGetter is the read half of holding deltas: Get, with the user metadata
+// the object was uploaded with. A delta's field path and merge type are kept
+// there and nowhere else, so a read needs them back with the body, in the
+// same request.
+type MetaGetter interface {
+	// GetWithMeta returns the object and its user metadata under the keys it
+	// was given to PresignPut ("path", not "x-oss-meta-path"), in lower case.
+	GetWithMeta(ctx context.Context, path string) (data []byte, meta map[string]string, err error)
 }
 
 // Deleter is an optional capability: a Storage that can delete an object.
@@ -42,8 +57,8 @@ type Deleter interface {
 }
 
 // Kind tells a Resolver which class of object Lake is about to access, so it can
-// route by class — cache snapshots, pick a storage tier, tag metrics — without
-// inspecting the path or relying on bucket naming. Object storage only ever
+// route by class — pick a storage tier, tag metrics — without inspecting the
+// path or relying on bucket naming. Object storage only ever
 // holds these two.
 type Kind uint8
 
@@ -67,8 +82,8 @@ func (k Kind) String() string {
 
 // Resolver maps a (kind, provider, bucket) to a bucket-scoped Storage. It is the
 // single storage-injection point of a Lake client (passed to lake.New): kind
-// lets it route snapshots and deltas differently (e.g. cache only snapshots)
-// even when they share a bucket. The implementation owns all credential /
+// lets it route snapshots and deltas differently even when they share a
+// bucket. The implementation owns all credential /
 // endpoint / pooling / multi-account routing; Lake only ever calls the returned
 // Storage. A Client memoises the result per (kind, provider, bucket) on the
 // read path, but NewWriteHandle calls the Resolver for every handle it mints,
@@ -80,7 +95,7 @@ type Resolver func(kind Kind, provider, bucket string) (Storage, error)
 // PresignOptions tunes the signed PUT.
 type PresignOptions struct {
 	TTL          time.Duration     // signature validity
-	UserMetadata map[string]string // stored as object metadata (x-oss-meta-* on OSS)
+	UserMetadata map[string]string // signed, and stored as object metadata (x-oss-meta-* on OSS); keys of lower-case letters, digits and "-"
 	ContentType  string            // optional; if set, signed and required
 }
 
@@ -94,6 +109,10 @@ type PresignedUpload struct {
 // ErrDeleteNotSupported is returned when Client.Collect has an object to
 // delete in a backend that is not a Deleter.
 var ErrDeleteNotSupported = errors.New("storage: this backend cannot delete objects")
+
+// ErrMetaNotSupported is returned when a delta is read from a backend that is
+// not a MetaGetter.
+var ErrMetaNotSupported = errors.New("storage: this backend cannot return object metadata, so it cannot hold deltas")
 
 // ErrPresignNotSupported is returned by backends without presign capability.
 var ErrPresignNotSupported = errors.New("storage: presigned uploads not supported by this backend")

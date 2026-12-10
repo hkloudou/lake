@@ -6,9 +6,10 @@ import (
 )
 
 // Length caps, in bytes. A catalog is the folder part of every object path
-// it owns and of two Redis keys; the field path is recorded verbatim in every
-// delta member; provider / bucket are embedded in every URI (real object
-// stores impose tighter limits of their own and report them themselves).
+// it owns and of three Redis keys; the field path is stored in the metadata
+// of every delta object; provider / bucket are embedded in every URI (real
+// object stores impose tighter limits of their own and report them
+// themselves).
 const (
 	MaxCatalogLen     = 128
 	MaxFieldPathLen   = 512

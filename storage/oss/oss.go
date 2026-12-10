@@ -109,17 +109,38 @@ type bucket struct {
 }
 
 func (b *bucket) Get(ctx context.Context, path string) ([]byte, error) {
+	data, _, err := b.GetWithMeta(ctx, path)
+	return data, err
+}
+
+// GetWithMeta is one GetObject: OSS returns an object's user metadata as
+// x-oss-meta-* headers of the same response that carries its body.
+func (b *bucket) GetWithMeta(ctx context.Context, path string) ([]byte, map[string]string, error) {
 	h, err := b.c.handle(b.name)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	r, err := h.GetObject(path, alioss.WithContext(ctx))
+	res, err := h.DoGetObject(&alioss.GetObjectRequest{ObjectKey: path}, []alioss.Option{alioss.WithContext(ctx)})
 	if err != nil {
-		return nil, fmt.Errorf("oss: get %s: %w", path, err)
+		return nil, nil, fmt.Errorf("oss: get %s: %w", path, err)
 	}
-	defer r.Close()
-	return io.ReadAll(r)
+	defer res.Response.Close()
+	data, err := io.ReadAll(res.Response)
+	if err != nil {
+		return nil, nil, fmt.Errorf("oss: get %s: %w", path, err)
+	}
+	meta := map[string]string{}
+	for name, values := range res.Response.Headers {
+		if key, ok := strings.CutPrefix(strings.ToLower(name), metaPrefix); ok && len(values) > 0 {
+			meta[key] = values[0]
+		}
+	}
+	return data, meta, nil
 }
+
+// metaPrefix is what OSS puts in front of a user metadata key, in a request
+// header and in a response header alike.
+const metaPrefix = "x-oss-meta-"
 
 func (b *bucket) Put(ctx context.Context, path string, data []byte) error {
 	h, err := b.c.handle(b.name)
@@ -147,8 +168,9 @@ func (b *bucket) Delete(ctx context.Context, path string) error {
 }
 
 // PresignPut signs a PUT URL. UserMetadata is baked into the signature, so the
-// client MUST send the listed headers verbatim — this keeps the OSS object
-// self-describing.
+// client MUST send the listed headers verbatim, and the object is stored
+// with exactly that metadata: it is where a delta's field path and merge
+// type live.
 //
 // The URL is signed with x-oss-forbid-overwrite, so the object can be created
 // exactly once: the URL stays valid for its TTL, and without this a second
@@ -178,7 +200,7 @@ func (b *bucket) PresignPut(_ context.Context, path string, opts storage.Presign
 	}
 	for k, v := range opts.UserMetadata {
 		signOpts = append(signOpts, alioss.Meta(k, v))
-		headers["x-oss-meta-"+strings.ToLower(k)] = v
+		headers[metaPrefix+strings.ToLower(k)] = v
 	}
 	url, err := h.SignURL(path, alioss.HTTPPut, expireSecs, signOpts...)
 	if err != nil {

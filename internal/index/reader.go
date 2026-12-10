@@ -17,15 +17,16 @@ type SnapInfo struct {
 	URI       string
 }
 
-// DeltaInfo is one decoded entry of the catalog's delta log.
+// DeltaInfo is one write of a catalog. The index holds its order and where
+// its object is: TsSeq and URI. What the write does — Path, MergeType, Body —
+// is in the object, and is filled in when a read fetches it.
 type DeltaInfo struct {
-	Member    string
-	Score     float64
-	TsSeq     TimeSeqID
-	MergeType MergeType
+	TsSeq TimeSeqID
+	URI   string
+
 	Path      string
-	URI       string
-	Body      []byte // populated lazily by readers
+	MergeType MergeType
+	Body      []byte
 }
 
 // Listing is one atomic observation of a catalog: the live snapshot and the
@@ -85,16 +86,13 @@ func replySnap(member, score any) (*SnapInfo, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid snap score %q", scoreStr)
 	}
-	snap, err := decodeSnap(uri, at)
+	stop, err := decodeEntry(uri, at)
 	if err != nil {
 		return nil, err
 	}
-	return &snap, nil
+	return &SnapInfo{StopTsSeq: stop, URI: uri}, nil
 }
 
-// parseListing decodes a listScript reply. An undecodable snap record is an
-// error, not a silent nil: the read path must not replay the whole log as if
-// no snapshot existed (the log may have been trimmed up to that snapshot).
 func parseListing(cmd *redis.Cmd) Listing {
 	arr, err := cmd.Slice()
 	if err != nil {
@@ -107,13 +105,10 @@ func parseListing(cmd *redis.Cmd) Listing {
 	if l.Snap, err = replySnap(arr[0], arr[1]); err != nil {
 		return Listing{Err: fmt.Errorf("list: %w", err)}
 	}
-	if err := eachScored(arr[2], func(member string, score float64) error {
-		d, err := DecodeDeltaMember(member, score)
-		if err != nil {
-			return fmt.Errorf("decode delta: %w", err)
-		}
-		l.Deltas = append(l.Deltas, *d)
-		return nil
+	if err := eachScored(arr[2], func(uri string, score float64) error {
+		tsSeq, err := decodeEntry(uri, score)
+		l.Deltas = append(l.Deltas, DeltaInfo{TsSeq: tsSeq, URI: uri})
+		return err
 	}); err != nil {
 		return Listing{Err: fmt.Errorf("list: %w", err)}
 	}
@@ -128,14 +123,13 @@ type Dead struct {
 	Entries []DeadEntry // oldest first
 }
 
-// DeadEntry is one member of a catalog's delta log or of its snapshots, as
-// the zset holds it: Member and Score are what a Trim and the next page
-// need, TsSeq is the write's tsSeq or the snapshot's stop, URI the object.
+// DeadEntry is one member of a catalog's delta log or of its snapshots: the
+// object's URI, which is the member itself, at the write's tsSeq or the
+// snapshot's stop. Score is what the next page starts after.
 type DeadEntry struct {
-	Member string
-	Score  float64
-	TsSeq  TimeSeqID
-	URI    string
+	Score float64
+	TsSeq TimeSeqID
+	URI   string
 }
 
 // DeadDeltas reads the live snapshot and up to limit delta entries from
@@ -144,25 +138,15 @@ type DeadEntry struct {
 // dead. after is the score of the last entry of the previous page, 0 for
 // the first.
 func (x *Index) DeadDeltas(ctx context.Context, catalog string, keep int, window time.Duration, after float64, limit int) (Dead, error) {
-	return x.dead(ctx, catalog, x.deltaKey(catalog), keep, window, after, limit, func(member string, score float64) (TimeSeqID, string, error) {
-		d, err := DecodeDeltaMember(member, score)
-		if err != nil {
-			return TimeSeqID{}, "", fmt.Errorf("decode delta: %w", err)
-		}
-		return d.TsSeq, d.URI, nil
-	})
+	return x.dead(ctx, catalog, x.deltaKey(catalog), keep, window, after, limit)
 }
 
 // DeadSnaps is DeadDeltas for the catalog's snapshot records.
 func (x *Index) DeadSnaps(ctx context.Context, catalog string, keep int, window time.Duration, after float64, limit int) (Dead, error) {
-	return x.dead(ctx, catalog, x.snapKey(catalog), keep, window, after, limit, func(member string, score float64) (TimeSeqID, string, error) {
-		snap, err := decodeSnap(member, score)
-		return snap.StopTsSeq, snap.URI, err
-	})
+	return x.dead(ctx, catalog, x.snapKey(catalog), keep, window, after, limit)
 }
 
-func (x *Index) dead(ctx context.Context, catalog, pageKey string, keep int, window time.Duration, after float64, limit int,
-	decode func(member string, score float64) (TimeSeqID, string, error)) (Dead, error) {
+func (x *Index) dead(ctx context.Context, catalog, pageKey string, keep int, window time.Duration, after float64, limit int) (Dead, error) {
 	min := "-inf"
 	if after > 0 {
 		min = "(" + strconv.FormatFloat(after, 'f', -1, 64)
@@ -182,9 +166,9 @@ func (x *Index) dead(ctx context.Context, catalog, pageKey string, keep int, win
 		return Dead{}, nil
 	}
 	d.Cut, _ = arr[2].(int64)
-	err = eachScored(arr[3], func(member string, score float64) error {
-		tsSeq, uri, err := decode(member, score)
-		d.Entries = append(d.Entries, DeadEntry{Member: member, Score: score, TsSeq: tsSeq, URI: uri})
+	err = eachScored(arr[3], func(uri string, score float64) error {
+		tsSeq, err := decodeEntry(uri, score)
+		d.Entries = append(d.Entries, DeadEntry{Score: score, TsSeq: tsSeq, URI: uri})
 		return err
 	})
 	if err != nil {
@@ -213,29 +197,27 @@ func eachScored(reply any, fn func(member string, score float64) error) error {
 	return nil
 }
 
-// TrimDeltas removes exactly these entries from the catalog's delta log and
-// returns how many were there. Only entries that Dead returned may be given:
-// a member holds the tsSeq and the URI of one write, so it can never be the
-// entry of another, and an entry that was dead stays dead.
-func (x *Index) TrimDeltas(ctx context.Context, catalog string, members []string) (int64, error) {
-	return x.trim(ctx, x.deltaKey(catalog), members)
+// TrimDeltas removes the entries of these objects from the catalog's delta
+// log and returns how many were there. Only what Dead returned may be given,
+// after the object is deleted: an entry names its object and nothing else,
+// so one whose object is gone has nothing left to say.
+func (x *Index) TrimDeltas(ctx context.Context, catalog string, uris []string) (int64, error) {
+	return x.trim(ctx, x.deltaKey(catalog), uris)
 }
 
-// TrimSnaps removes exactly these records from the catalog's snapshots and
-// returns how many were there. Only records that Dead returned may be given:
-// the live snapshot is never among them, and a snapshot that was dead stays
-// dead.
-func (x *Index) TrimSnaps(ctx context.Context, catalog string, members []string) (int64, error) {
-	return x.trim(ctx, x.snapKey(catalog), members)
+// TrimSnaps is TrimDeltas for the catalog's snapshot records. The live
+// snapshot is never among what Dead returned.
+func (x *Index) TrimSnaps(ctx context.Context, catalog string, uris []string) (int64, error) {
+	return x.trim(ctx, x.snapKey(catalog), uris)
 }
 
-func (x *Index) trim(ctx context.Context, key string, members []string) (int64, error) {
-	if len(members) == 0 {
+func (x *Index) trim(ctx context.Context, key string, uris []string) (int64, error) {
+	if len(uris) == 0 {
 		return 0, nil
 	}
-	args := make([]any, len(members))
-	for i, m := range members {
-		args[i] = m
+	args := make([]any, len(uris))
+	for i, u := range uris {
+		args[i] = u
 	}
 	return x.rdb.ZRem(ctx, key, args...).Result()
 }
@@ -271,11 +253,11 @@ func (x *Index) IterateSnaps(ctx context.Context, fn func(catalog string, snap S
 				continue // deleted since the scan saw it
 			}
 			uri, _ := top[0].Member.(string)
-			snap, err := decodeSnap(uri, top[0].Score)
+			stop, err := decodeEntry(uri, top[0].Score)
 			if err != nil {
 				continue
 			}
-			if !fn(strings.TrimPrefix(key, prefix), snap) {
+			if !fn(strings.TrimPrefix(key, prefix), SnapInfo{StopTsSeq: stop, URI: uri}) {
 				return nil
 			}
 		}

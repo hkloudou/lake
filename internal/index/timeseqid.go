@@ -20,7 +20,7 @@ type TimeSeqID struct {
 //
 // It is the Go mirror of the score notifyScript computes (ts + seq/1e6).
 // The two MUST stay bit-identical: a snapshot is recorded and a delta is
-// removed at the score computed here. TestNotifyMemberConsistency_Redis pins
+// removed at the score computed here. TestNotifyScoreConsistency_Redis pins
 // the agreement against a live Redis.
 func (t TimeSeqID) Score() float64 {
 	return float64(t.Timestamp) + float64(t.SeqID)/1000000.0

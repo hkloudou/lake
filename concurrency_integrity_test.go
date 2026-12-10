@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hkloudou/lake/v3/storage"
 	"github.com/hkloudou/lake/v3/storage/cached"
 	"github.com/hkloudou/lake/v3/storage/file"
 	"github.com/hkloudou/lake/v3/storage/mem"
@@ -39,12 +38,7 @@ func TestConcurrentReadsSeeWholeWritesAndNeverGoBack_Redis(t *testing.T) {
 	)
 	for range 2 {
 		dirCache := file.NewCache(t.TempDir(), time.Second)
-		resolve := cached.Resolver(presignResolver(store), func(kind storage.Kind, _, _ string) cached.Cache {
-			if kind == storage.Snap {
-				return dirCache
-			}
-			return nil
-		})
+		resolve := cached.Resolver(presignResolver(store), func(_, _ string) cached.Cache { return dirCache })
 		clients = append(clients, newClient(prefix, rdb, resolve, WithSnapTarget("mem", "snaps")))
 		caches = append(caches, dirCache)
 	}

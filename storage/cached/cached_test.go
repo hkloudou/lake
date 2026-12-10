@@ -47,13 +47,6 @@ func (s *countingStore) Put(_ context.Context, path string, data []byte) error {
 	return nil
 }
 
-// presignStore adds presign capability to countingStore.
-type presignStore struct{ *countingStore }
-
-func (presignStore) PresignPut(context.Context, string, storage.PresignOptions) (storage.PresignedUpload, error) {
-	return storage.PresignedUpload{URL: "x://upload", Method: "PUT"}, nil
-}
-
 // mapCache is the simplest possible Cache, for exercising Wrap / Resolver
 // without a Redis.
 type mapCache struct {
@@ -125,28 +118,18 @@ func TestWrap_ReadThroughCachesMiss(t *testing.T) {
 	}
 }
 
-// TestWrap_PresignPassthrough: the wrapper is a storage.Presigner iff the
-// wrapped backend is. NewWriteHandle relies on this type assertion.
-func TestWrap_PresignPassthrough(t *testing.T) {
-	if _, ok := Wrap("p/b", presignStore{newCountingStore()}, newMapCache()).(storage.Presigner); !ok {
-		t.Fatal("wrapped presign-capable backend must expose storage.Presigner")
-	}
-	if _, ok := Wrap("p/b", newCountingStore(), newMapCache()).(storage.Presigner); ok {
-		t.Fatal("wrapped non-presign backend must NOT expose storage.Presigner")
-	}
-}
-
-// TestResolver_PolicyRoutesCache: the combinator wraps only when policy
-// returns a non-nil cache, and a nil policy returns inner unchanged.
+// TestResolver_PolicyRoutesCache: the combinator wraps a snapshot backend
+// only when policy returns a non-nil cache, and a nil policy returns inner
+// unchanged.
 func TestResolver_PolicyRoutesCache(t *testing.T) {
 	inner := func(_ storage.Kind, _, _ string) (storage.Storage, error) { return newCountingStore(), nil }
-	resolve := Resolver(inner, func(_ storage.Kind, _, bucket string) Cache {
+	resolve := Resolver(inner, func(_, bucket string) Cache {
 		if bucket == "cached" {
 			return newMapCache()
 		}
 		return nil
 	})
-	if raw, err := resolve(storage.Delta, "oss", "raw"); err != nil {
+	if raw, err := resolve(storage.Snap, "oss", "raw"); err != nil {
 		t.Fatalf("resolve raw: %v", err)
 	} else if _, ok := raw.(*countingStore); !ok {
 		t.Fatalf("uncached bucket should return the base unwrapped, got %T", raw)
@@ -163,6 +146,29 @@ func TestResolver_PolicyRoutesCache(t *testing.T) {
 	}
 }
 
+// TestResolver_DeltasAreNeverCached: a delta is read with the metadata its
+// upload was signed with, and is uploaded through a presigned URL; a cache of
+// bytes offers neither. So the backend of deltas comes back as inner made
+// it, whatever the policy says of its bucket, and the policy is not asked.
+func TestResolver_DeltasAreNeverCached(t *testing.T) {
+	base := newCountingStore()
+	asked := 0
+	resolve := Resolver(
+		func(storage.Kind, string, string) (storage.Storage, error) { return base, nil },
+		func(_, _ string) Cache { asked++; return newMapCache() },
+	)
+	got, err := resolve(storage.Delta, "oss", "data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != storage.Storage(base) || asked != 0 {
+		t.Fatalf("resolve(Delta) = %T after asking the policy %d times; want the backend itself, unasked", got, asked)
+	}
+	if snaps, _ := resolve(storage.Snap, "oss", "data"); snaps == storage.Storage(base) || asked != 1 {
+		t.Fatalf("resolve(Snap) = %T after asking the policy %d times; want it wrapped", snaps, asked)
+	}
+}
+
 // TestResolver_DirectoryCacheInFrontOfABucket: the cache is whatever the
 // program hands the policy. With file.NewCache a snapshot stays in its
 // bucket and a directory answers the reads: a Put lands in both, at
@@ -176,12 +182,7 @@ func TestResolver_DirectoryCacheInFrontOfABucket(t *testing.T) {
 	dirCache := file.NewCache(root, time.Hour)
 	resolve := Resolver(
 		func(storage.Kind, string, string) (storage.Storage, error) { return base, nil },
-		func(kind storage.Kind, _, _ string) Cache {
-			if kind == storage.Snap {
-				return dirCache
-			}
-			return nil
-		},
+		func(_, _ string) Cache { return dirCache },
 	)
 	snaps, err := resolve(storage.Snap, "oss", "my-bucket")
 	if err != nil {

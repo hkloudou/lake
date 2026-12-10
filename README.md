@@ -22,21 +22,25 @@ checkpoints); a read merges the live snapshot with the deltas after it.
 
 Two stores, with distinct jobs:
 
-- **Redis — the index.** Per catalog, the delta log and the snapshot records
-  (a ZSet each): locations, never bodies. It owns the *order* of writes, which
+- **Redis — the index.** Per catalog, the delta log and the snapshot records,
+  a ZSet each, and in both an entry is one thing: the URI of an object, at a
+  score that is its place in the order. It owns the *order* of writes, which
   object storage alone cannot reconstruct, so it is authoritative and **must
   persist**.
-- **Object storage — the bodies.** Every delta and every snapshot is an object
-  named by a URI `provider://bucket/path`. Lake core imports no cloud SDK: you
-  pass a **Resolver**, `func(kind, provider, bucket) (Storage, error)`, and
-  Lake calls `Get` / `Put` on what it returns.
+- **Object storage — everything else.** Every delta and every snapshot is an
+  object named by a URI `provider://bucket/path`. A delta's object holds the
+  whole write: the body, and as metadata where in the document it goes and
+  how it merges. Lake core imports no cloud SDK: you pass a **Resolver**,
+  `func(kind, provider, bucket) (Storage, error)`, and Lake calls what it
+  returns.
 
 **A write is three steps, and the bytes never pass through Lake:**
 
 ```
-NewWriteHandle → a UUID object path + a presigned PUT URL        (no Redis, no Client)
+NewWriteHandle → a UUID object path + a presigned PUT URL, with the
+                 field path and merge type signed into it        (no Redis, no Client)
 your client    → PUT the body straight to object storage
-WriteNotify    → one Lua call: next tsSeq, append the entry      (no storage)
+WriteNotify    → one Lua call: next tsSeq, append the URI        (no storage)
 ```
 
 The entry exists only from `WriteNotify`, after the upload. An aborted upload
@@ -46,7 +50,7 @@ retried notify finds its entry and returns success — so a retried body can
 never overtake the writes that landed in between.
 
 **A read** is one atomic Lua call (the live snapshot and the entries after
-it), a fetch of the bodies through the resolver, and a merge. With a snapshot
+it), a fetch of the objects through the resolver, and a merge. With a snapshot
 target set, the merged document is saved as the next snapshot, asynchronously.
 
 **A derived value** (`Sampler`) is cached in Redis together with the version
@@ -121,13 +125,10 @@ func main() {
     }
 
     // Recommended: a local directory in front of the bucket answers snapshot
-    // reads; deltas go straight to the bucket (see Caching).
+    // reads. Deltas are never cached (see Caching).
     snapCache := lakefile.NewCache("/var/cache/lake", 5*time.Minute)
-    resolve := cached.Resolver(backends, func(kind storage.Kind, provider, bucket string) cached.Cache {
-        if kind == storage.Snap {
-            return snapCache
-        }
-        return nil
+    resolve := cached.Resolver(backends, func(provider, bucket string) cached.Cache {
+        return snapCache
     })
 
     client := lake.New(rdb, resolve, lake.WithSnapTarget("oss", "my-bucket"))
@@ -211,8 +212,12 @@ type Storage interface {
     Get(ctx context.Context, path string) ([]byte, error)
     Put(ctx context.Context, path string, data []byte) error
 }
-type Presigner interface { // optional: needed where deltas are uploaded
+// A backend that holds deltas is also these two.
+type Presigner interface { // an upload URL with opts.UserMetadata signed into it
     PresignPut(ctx context.Context, path string, opts PresignOptions) (PresignedUpload, error)
+}
+type MetaGetter interface { // Get, with that metadata: keys as given, in lower case
+    GetWithMeta(ctx context.Context, path string) (data []byte, meta map[string]string, err error)
 }
 type Deleter interface { // optional: needed by Collect
     // nil when the object is deleted or was not there; an error for anything else
@@ -222,12 +227,16 @@ type Kind uint8 // Delta | Snap: which class of object is being resolved
 type Resolver func(kind Kind, provider, bucket string) (Storage, error)
 ```
 
-| Package | Use | Presign | Delete |
-|---------|-----|---------|--------|
+| Package | Use | Holds deltas | Delete |
+|---------|-----|--------------|--------|
 | `storage/oss` | `oss.New(oss.Config{...})`, then `.Bucket(name)` | ✅ | ✅ |
 | `storage/file` | `file.New(root)`, then `.Bucket(name)`: snapshots only | ❌ | ✅ |
-| `storage/mem` | `mem.New()`, then `.Bucket(name)`: tests | ❌ | ✅ |
-| `storage/cached` | a decorator, not a backend (see [Caching](#caching)) | as wrapped | as wrapped |
+| `storage/mem` | `mem.New()`, then `.Bucket(name)`: tests; it returns metadata but does not presign | ❌ | ✅ |
+| `storage/cached` | a decorator for snapshot backends (see [Caching](#caching)) | ❌ | as wrapped |
+
+A store of your own holds deltas if a presigned upload can carry signed
+metadata and a GET returns it, as with `x-oss-meta-*` on OSS and
+`x-amz-meta-*` on S3. Keys are lower-case letters, digits and `-`.
 
 Keep the resolver cheap and safe for concurrent use. A Client remembers what
 it resolved, but `NewWriteHandle` calls the resolver for every handle. Build
@@ -242,15 +251,17 @@ the public host out (`oss-cn-hangzhou.aliyuncs.com`).
 
 #### Caching
 
-`cached.Resolver(inner, policy)` puts a cache in front of the backends your
-resolver returns; `policy(kind, provider, bucket)` picks the cache, or `nil`
-for none. `Get` reads through it and `Put` writes through it, so a snapshot
-that was just saved is already warm. `cached.Wrap(namespace, backend, cache)`
-does the same for one `Storage`.
+`cached.Resolver(inner, policy)` puts a cache in front of the snapshots of
+the backends your resolver returns; `policy(provider, bucket)` picks the
+cache, or `nil` for none. `Get` reads through it and `Put` writes through it,
+so a snapshot that was just saved is already warm.
+`cached.Wrap(namespace, backend, cache)` does the same for one `Storage`.
 
-**Cache snapshots, skip deltas.** A snapshot is read on every read of its
-catalog; a delta is read only until the next snapshot absorbs it. Routing is
-by Kind, so the two may share a bucket.
+**Snapshots are cached, deltas never.** A snapshot is read on every read of
+its catalog. A delta is read only until the next snapshot absorbs it, and it
+is read together with its metadata, which a cache of bytes does not keep: the
+resolver's own backend is used for deltas as it is. The two may share a
+bucket.
 
 Two caches ship:
 
@@ -332,9 +343,9 @@ store; on a local disk, use the cache instead.
 
 | Step | What happens |
 |------|--------------|
-| `NewWriteHandle(ctx, WriteRequest, resolve, opts...) (*WriteHandle, error)` | Picks a UUID object path and presigns a PUT on `resolve(Delta, Provider, Bucket)`, which must be a `storage.Presigner` (else `lake.ErrPresignNotSupported`). No Redis, no Client |
-| the caller's HTTP PUT | To `handle.Upload.URL`, with `handle.Upload.Method` and every header of `handle.Upload.Headers` exactly |
-| `(*Client) WriteNotify(ctx, *WriteHandle) error` | Assigns the tsSeq and appends the entry. No storage call. Safe to retry |
+| `NewWriteHandle(ctx, WriteRequest, resolve, opts...) (*WriteHandle, error)` | Picks a UUID object path and presigns a PUT on `resolve(Delta, Provider, Bucket)`, with `Path` and `MergeType` signed into it as the object's metadata. The backend must be a `storage.Presigner` and a `storage.MetaGetter`. No Redis, no Client |
+| the caller's HTTP PUT | To `handle.Upload.URL`, with `handle.Upload.Method` and every header of `handle.Upload.Headers` exactly: the object store refuses an upload that leaves one out or changes it |
+| `(*Client) WriteNotify(ctx, *WriteHandle) error` | Assigns the tsSeq and appends the URI. No storage call. Safe to retry |
 
 ```go
 type WriteRequest struct {
@@ -346,10 +357,8 @@ type WriteRequest struct {
 }
 
 type WriteHandle struct {
-    Catalog   string    `json:"catalog"`
-    Path      string    `json:"path"`
-    MergeType MergeType `json:"mergeType"`
-    URI       string    `json:"uri"` // provider://bucket/key, recorded in the entry
+    Catalog string `json:"catalog"`
+    URI     string `json:"uri"` // provider://bucket/key: the write's entry in the index
 
     Upload storage.PresignedUpload `json:"upload,omitzero"` // {url, method, headers}; not needed to notify
 }
@@ -362,7 +371,10 @@ lake.MergeTypeReplace // = 1: set the value at Path
 lake.MergeTypeRFC7396 // = 2: JSON Merge Patch at Path (null removes)
 ```
 
-The numbers are stored with every write and never change.
+The numbers are stored with every write and never change. `Path` and
+`MergeType` are not in the handle: they are in the upload's signed headers
+(`x-oss-meta-path`, `x-oss-meta-merge-type` on OSS), are stored with the
+object, and a read takes them from there.
 
 **Issuing and committing may be two processes.** `NewWriteHandle` takes a
 Resolver, not a Client. An API server with the storage credentials mints
@@ -373,11 +385,11 @@ handle back; a service with the index Redis decodes it and calls
 **What Lake checks, and what it leaves to you.** A handle comes back through
 a client Lake does not trust. `WriteNotify` requires its URI to be a delta
 object of its own `Catalog` — the catalog name, `/`, a 32-hex UUID, `.dat` —
-so a handle can never point one catalog at another's objects. That is
-integrity, not authorization: the client can still edit `Catalog`, `Path`,
-`MergeType` and the provider and bucket in the URI between the two calls, and
-`WriteNotify` commits what it is given. Whoever guards the two endpoints must
-authorize those at notify exactly as at begin.
+so a handle can never point one catalog at another's objects. What the write
+does is beyond the client's reach altogether: the field path and the merge
+type are fixed by the upload's signature, not carried in the handle. What is
+left to whoever guards the notify endpoint is the handle's `Catalog`, and the
+provider and bucket in its URI: authorize them there as at begin.
 
 - `Provider` and `Bucket` are ASCII `[a-zA-Z0-9][a-zA-Z0-9._-]*`, at most 128
   bytes each. The object store's own, tighter rules still apply.
@@ -412,11 +424,14 @@ profile, err := lake.Read[UserProfile](ctx, list)
 
 A `Read*` call:
 
-1. **Fetches** the snapshot and the delta bodies concurrently (at most 10
-   deltas in flight; the first failure cancels the rest). An empty object is
-   an error that names the delta's tsSeq. A panic in a Resolver or a backend
-   comes back as the read's error.
-2. **Keeps the delta bodies** on the `ListResult`, so reading it again
+1. **Fetches** the snapshot and the delta objects concurrently (at most 10
+   deltas in flight; the first failure cancels the rest). One GET returns a
+   delta's body and its metadata. An object that is empty, or does not carry
+   the field path and merge type it was signed with, is an error that names
+   the delta's tsSeq. A panic in a Resolver or a backend comes back as the
+   read's error.
+2. **Keeps what it fetched** on the `ListResult` — each entry's `Path`,
+   `MergeType` and `Body`, which are empty until then — so reading it again
    fetches no delta twice. That is also why a `ListResult` is not safe for
    concurrent `Read*` calls. The snapshot body is not kept.
 3. **Merges** in tsSeq order. The result shares no memory with a cached
@@ -518,7 +533,9 @@ again.
 read in flight cannot bring the catalog back with a late snapshot: the write
 it stops at is gone. The catalog may be written again at once, from an empty
 document; its tsSeq allocator stays, so the new writes sort after everything
-from before the delete.
+from before the delete. A handle from before the delete can still be
+notified, and its write then lands in the new catalog: the objects stay, and
+a handle does not expire.
 
 **`IterateSnaps`** is for backups: each `snap.URI` is a complete locator.
 No key lists the catalogs, so it walks the Redis keyspace with `SCAN`: the
@@ -660,13 +677,13 @@ providers.
 ```
 lake3:d:{catalog}    ZSet    the delta log
   score  = timestamp + seqid/1e6    (1700000000.000123 is tsSeq 1700000000_123)
-  member = [mergeType, path, uri]   (JSON)
-  The member is what the handle carries and not the tsSeq, so a handle
-  notified again builds the same member: finding it is how a retry is known.
+  member = uri                      (the delta's object, nothing else)
+  A handle notified again has the same uri: finding it in the log is how a
+  retry is known, and what makes two notifies the same write.
 
 lake3:s:{catalog}    ZSet    every snapshot saved for the catalog
   score  = that of the delta the snapshot stops at
-  member = uri
+  member = uri                      (the snapshot's object, nothing else)
   The highest score is the live snapshot. The others stay until Collect.
 
 lake3:seq:{catalog}  String  the tsSeq allocator: the last one issued (7-day TTL)
@@ -690,7 +707,7 @@ client.Use(func(catalog, event string, attrs map[string]any) {
 | Event | Attrs |
 |-------|-------|
 | `List` / `BatchList` / `Read` / `DeleteCatalog` | — |
-| `WriteNotify` | `path`, `uri` |
+| `WriteNotify` | `uri` |
 | `RemoveDelta` | `tsSeq` |
 | `Sample` | `indicator`, `key`; once per key, with an empty catalog |
 | `SampleCacheError` | `indicator`, `key`, `op`, `err`: the memo write failed; the value is still returned |
@@ -727,9 +744,9 @@ Chosen trade-offs, stated plainly: changing one is a design change, not a
 bug fix. The limits of a single call are stated with that call above; these
 belong to the design as a whole.
 
-- **The index cannot be rebuilt from object storage.** An object carries its
-  catalog in its path (and, on OSS, its field path and merge type as
-  metadata), but not its tsSeq, nor whether it was ever committed. Lose the
+- **The index cannot be rebuilt from object storage.** A delta's object
+  carries its catalog in its path, and its field path and merge type as
+  metadata, but not its tsSeq, nor whether it was ever committed. Lose the
   index and the order of the writes after each catalog's newest snapshot is
   gone; the snapshot itself is the whole document as of the stop in its file
   name. Persist the index and back it up like a database.
@@ -739,11 +756,17 @@ belong to the design as a whole.
   entity into several catalogs.
 - **Field paths address object members only.** No array element, and no key
   with a `.`, a `-` or a leading digit: write its parent instead.
-- **Bodies are not looked at when committed.** `WriteNotify` neither fetches
-  the object nor checks that it exists. An invalid, empty or missing body
-  fails every read of the catalog until `RemoveDelta`. So does a write under
-  an array (`/tags/x` where `/tags` is an array); under a string, a number
-  or `null`, the parent is silently replaced by an object.
+- **Objects are not looked at when committed.** `WriteNotify` neither
+  fetches the object nor checks that it exists. An invalid, empty or missing
+  body fails every read of the catalog until `RemoveDelta`. So does a write
+  under an array (`/tags/x` where `/tags` is an array); under a string, a
+  number or `null`, the parent is silently replaced by an object.
+- **A delta is its object's body and metadata together.** Where the write
+  goes and how it merges is in the metadata and nowhere else. An upload
+  through the presigned URL always has it; an object put there another way,
+  or copied by a tool that drops user metadata, fails every read of its
+  catalog like any other unusable delta. (A server-side copy keeps metadata
+  by default on OSS and S3; a download and re-upload does not.)
 - **An RFC 7396 write drops `null` members of objects inside arrays**
   (`{"a":[{"b":null,"c":1}]}` stores `{"a":[{"c":1}]}`): the behaviour of the
   merge-patch library. Write such an array with a Replace.
@@ -779,6 +802,17 @@ Integration tests need a Redis at `127.0.0.1:6379`
 their own key prefix and delete only their own keys, so a Redis that holds
 other data is safe. The one exception is opt-in: with
 `LAKE_TEST_SCRIPT_FLUSH=1` a test issues a server-wide `SCRIPT FLUSH`.
+
+No test reaches a real object store unless you point one at it. This one
+uploads through a presigned URL and reads the object back with its metadata,
+which is what a delta relies on; it writes one object under `lake-selftest/`
+and deletes it:
+
+```bash
+LAKE_TEST_OSS_ENDPOINT=oss-cn-hangzhou LAKE_TEST_OSS_BUCKET=my-bucket \
+LAKE_TEST_OSS_ACCESS_KEY=... LAKE_TEST_OSS_SECRET_KEY=... \
+go test ./storage/oss -run RealBucket -v
+```
 
 ## 🔄 Migrating from v2
 

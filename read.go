@@ -2,12 +2,15 @@ package lake
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strconv"
 	"sync"
 
 	"github.com/hkloudou/lake/v3/internal/index"
 	"github.com/hkloudou/lake/v3/internal/merge"
 	"github.com/hkloudou/lake/v3/internal/objkey"
+	"github.com/hkloudou/lake/v3/internal/utils"
 	"github.com/hkloudou/lake/v3/storage"
 )
 
@@ -26,7 +29,7 @@ func (c *Client) readData(ctx context.Context, list *ListResult) ([]byte, error)
 		wg      sync.WaitGroup
 	)
 	if list.LatestSnap != nil {
-		wg.Go(func() { base, baseErr = c.fetchURI(ctx, storage.Snap, list.LatestSnap.URI) })
+		wg.Go(func() { base, baseErr = c.fetchSnap(ctx, list.LatestSnap.URI) })
 	}
 	deltaErr := c.fillBodies(ctx, list.Entries)
 	wg.Wait()
@@ -57,8 +60,8 @@ func (c *Client) readData(ctx context.Context, list *ListResult) ([]byte, error)
 	return result, nil
 }
 
-// fillBodies loads every delta Body not yet loaded, up to 10 at a time,
-// stopping at the first failure.
+// fillBodies loads every delta not yet loaded, up to 10 at a time, stopping
+// at the first failure.
 func (c *Client) fillBodies(ctx context.Context, deltas []index.DeltaInfo) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -91,37 +94,70 @@ func (c *Client) fillBodies(ctx context.Context, deltas []index.DeltaInfo) error
 	return ctx.Err()
 }
 
-// fetchDelta loads one body. A 0-byte object is an error in its own words:
-// the client uploaded nothing, and reads would otherwise refetch it forever.
-func (c *Client) fetchDelta(ctx context.Context, d *index.DeltaInfo) error {
-	data, err := c.fetchURI(ctx, storage.Delta, d.URI)
+// fetchDelta loads one write from its object: the body, and from the
+// metadata the upload was signed with, the field path and the merge type.
+// An object that is empty or does not carry them is an error in its own
+// words — reads would otherwise refetch it forever, or merge it somewhere it
+// was never meant to go.
+func (c *Client) fetchDelta(ctx context.Context, d *index.DeltaInfo) (err error) {
+	defer recovered(d.URI, &err)
+	st, path, err := c.locate(storage.Delta, d.URI)
 	if err != nil {
 		return fmt.Errorf("load delta %s: %w", d.TsSeq, err)
 	}
-	if len(data) == 0 {
-		return fmt.Errorf("delta %s: object at %s is empty (unblock with RemoveDelta %q)", d.TsSeq, d.URI, d.TsSeq.String())
+	withMeta, ok := st.(storage.MetaGetter)
+	if !ok {
+		return fmt.Errorf("load delta %s at %s: %w", d.TsSeq, d.URI, storage.ErrMetaNotSupported)
 	}
-	d.Body = data
+	data, meta, err := withMeta.GetWithMeta(ctx, path)
+	if err != nil {
+		return fmt.Errorf("load delta %s: %w", d.TsSeq, err)
+	}
+	mt, _ := strconv.Atoi(meta[metaMergeType])
+	switch {
+	case len(data) == 0:
+		err = errors.New("is empty")
+	case MergeType(mt) < MergeTypeReplace || MergeType(mt) > MergeTypeRFC7396:
+		err = fmt.Errorf("has no merge type in its metadata (%s=%q)", metaMergeType, meta[metaMergeType])
+	default:
+		if err = utils.ValidateFieldPath(meta[metaPath]); err != nil {
+			err = fmt.Errorf("has no field path in its metadata (%s=%q)", metaPath, meta[metaPath])
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("delta %s: object at %s %w (unblock with RemoveDelta %q)", d.TsSeq, d.URI, err, d.TsSeq.String())
+	}
+	d.Path, d.MergeType, d.Body = meta[metaPath], MergeType(mt), data
 	return nil
 }
 
-// fetchURI resolves provider://bucket/path through the Resolver and fetches it.
-// It runs on goroutines readData started, where the caller's own recover
-// cannot reach it, so a panic in the Resolver or the backend is returned as
-// the read's error instead of ending the process.
-func (c *Client) fetchURI(ctx context.Context, kind storage.Kind, uri string) (data []byte, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("storage panicked fetching %s: %v", uri, r)
-		}
-	}()
-	provider, bucket, path, err := objkey.ParseURI(uri)
-	if err != nil {
-		return nil, err
-	}
-	st, err := c.storageFor(kind, provider, bucket)
+// fetchSnap fetches the snapshot at uri.
+func (c *Client) fetchSnap(ctx context.Context, uri string) (data []byte, err error) {
+	defer recovered(uri, &err)
+	st, path, err := c.locate(storage.Snap, uri)
 	if err != nil {
 		return nil, err
 	}
 	return st.Get(ctx, path)
+}
+
+// locate resolves provider://bucket/path through the Resolver: the storage
+// it names, and the object's path in it.
+func (c *Client) locate(kind storage.Kind, uri string) (storage.Storage, string, error) {
+	provider, bucket, path, err := objkey.ParseURI(uri)
+	if err != nil {
+		return nil, "", err
+	}
+	st, err := c.storageFor(kind, provider, bucket)
+	return st, path, err
+}
+
+// recovered, deferred by a fetch, turns a panic in the Resolver or the
+// backend into the fetch's error. Fetches run on goroutines readData
+// started, where the caller's own recover cannot reach them, and a panic
+// there would end the process.
+func recovered(uri string, err *error) {
+	if r := recover(); r != nil {
+		*err = fmt.Errorf("storage panicked fetching %s: %v", uri, r)
+	}
 }

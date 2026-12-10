@@ -46,57 +46,44 @@ func (s cachedStorage) Delete(ctx context.Context, path string) error {
 	return d.Delete(ctx, path)
 }
 
-// cachedPresignStorage additionally exposes Presigner when the wrapped backend
-// supports it, so a caching wrapper never hides an object store's presign
-// capability from NewWriteHandle. Presign mints a URL; it is never cached.
-type cachedPresignStorage struct {
-	cachedStorage
-	presigner storage.Presigner
-}
-
-func (s cachedPresignStorage) PresignPut(ctx context.Context, path string, opts storage.PresignOptions) (storage.PresignedUpload, error) {
-	return s.presigner.PresignPut(ctx, path, opts)
-}
-
 // Wrap decorates base with read-through (Get) and write-through (Put) caching
-// under the given namespace. If base implements storage.Presigner the returned
-// Storage does too (delegating, uncached), so `st.(storage.Presigner)` keeps
-// working for object-store backends.
+// under the given namespace. It is for a backend that holds snapshots: the
+// wrapper is a plain Storage, so it neither presigns nor returns metadata,
+// and cannot hold deltas.
 func Wrap(namespace string, base storage.Storage, cache Cache) storage.Storage {
-	cs := cachedStorage{namespace: namespace, base: base, cache: cache}
-	if p, ok := base.(storage.Presigner); ok {
-		return cachedPresignStorage{cachedStorage: cs, presigner: p}
-	}
-	return cs
+	return cachedStorage{namespace: namespace, base: base, cache: cache}
 }
 
-// Resolver wraps every Storage that inner returns with the cache chosen by
-// policy(kind, provider, bucket); a nil policy result leaves that backend
-// uncached. Keys are namespaced by "provider/bucket" — NOT by deployment:
-// two Lake deployments sharing one cache whose resolvers map the same
+// Resolver puts the cache chosen by policy(provider, bucket) in front of the
+// snapshots of every backend inner returns; a nil policy result leaves that
+// backend uncached.
+//
+// Deltas are never cached: inner's Storage is returned for them as it is. A
+// delta is read until the next snapshot absorbs it and not again, and it is
+// read together with the metadata its upload was signed with, which a cache
+// of bytes does not keep.
+//
+// Keys are namespaced by "provider/bucket" — NOT by deployment: two Lake
+// deployments sharing one cache whose resolvers map the same
 // (provider, bucket) pair to DIFFERENT physical buckets (e.g. staging and
 // prod both calling it "oss"/"data" against separate accounts) would collide
 // on cache keys and could serve each other's bytes. Give such deployments
-// separate cache instances/DBs, or distinct provider/bucket naming. Because
-// Lake passes the object Kind, one bucket can cache snapshots and skip
-// deltas with no path inspection and no bucket split:
+// separate cache instances/DBs, or distinct provider/bucket naming.
 //
-//	resolve := cached.Resolver(backends, func(kind storage.Kind, provider, bucket string) cached.Cache {
-//	    if kind == storage.Snap {
-//	        return cached.NewRedisCache(cacheRDB, 2*time.Hour) // cache snapshots
-//	    }
-//	    return nil // deltas: read once before a snapshot absorbs them — uncached
+//	snapCache := file.NewCache("/var/cache/lake", 5*time.Minute)
+//	resolve := cached.Resolver(backends, func(provider, bucket string) cached.Cache {
+//	    return snapCache
 //	})
-func Resolver(inner storage.Resolver, policy func(kind storage.Kind, provider, bucket string) Cache) storage.Resolver {
+func Resolver(inner storage.Resolver, policy func(provider, bucket string) Cache) storage.Resolver {
 	if policy == nil {
 		return inner
 	}
 	return func(kind storage.Kind, provider, bucket string) (storage.Storage, error) {
 		base, err := inner(kind, provider, bucket)
-		if err != nil {
-			return nil, err
+		if err != nil || kind != storage.Snap {
+			return base, err
 		}
-		c := policy(kind, provider, bucket)
+		c := policy(provider, bucket)
 		if c == nil {
 			return base, nil
 		}

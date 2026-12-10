@@ -6,7 +6,7 @@ import "github.com/redis/go-redis/v9"
 // records and the tsSeq allocator, all under one key prefix (the lake
 // package always passes "lake3"; tests pass their own).
 //
-//	lake3:d:{catalog}   ZSet    delta log; score = ts + seq/1e6 (the write's tsSeq), member = [mergeType, path, uri]
+//	lake3:d:{catalog}   ZSet    delta log; score = ts + seq/1e6 (the write's tsSeq), member = the delta object's uri
 //	lake3:s:{catalog}   ZSet    snapshots; score = that of the stop, member = the snapshot's uri; the highest is live
 //	lake3:seq:{catalog} String  last issued "ts_seq" (7-day TTL)
 //	lake3:m:{indicator} Hash    sample memo (owned by the lake package)

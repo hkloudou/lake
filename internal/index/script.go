@@ -7,16 +7,15 @@ import "github.com/redis/go-redis/v9"
 // on a cold script cache).
 
 // notifyScript commits a write: it allocates a TimeSeqID and appends the
-// delta member, in one step.
+// delta's entry — its URI, at that score — in one step.
 //
-// A handle is committed once. The member holds what the handle carries —
-// merge type, path, uri — and not the tsSeq, so notifying a handle again
-// builds the same member, finds it in the log and returns the tsSeq it has.
+// A handle is committed once. The member is the URI and nothing else, so
+// notifying a handle again finds it in the log and returns the tsSeq it has.
 // Handles travel through clients that retry on timeouts; appending again
 // would give the retried body a NEWER tsSeq than the writes that landed in
 // between and silently overwrite them. This holds for as long as the entry
 // is in the log; a handle notified after its entry was removed (RemoveDelta,
-// Collect) is committed as a new write.
+// Collect, DeleteCatalog) is committed as a new write.
 //
 // Allocation is monotonic per catalog: the issued (ts, seq) is floored by the
 // allocator key (last issued pair), the snap stop and the newest delta, so a
@@ -26,7 +25,7 @@ import "github.com/redis/go-redis/v9"
 // into the next second.
 //
 // KEYS[1] = delta zset, KEYS[2] = snap zset, KEYS[3] = allocator key;
-// ARGV[1] = fieldPath, ARGV[2] = mergeType, ARGV[3] = uri. Returns {ts, seq}.
+// ARGV[1] = uri. Returns {ts, seq}.
 const notifyScript = `
 -- The Lua mirror of TimeSeqIDOfScore.
 local function tsseq_of_score(s)
@@ -36,7 +35,7 @@ local function tsseq_of_score(s)
 end
 
 local zsetKey, snapsKey, allocKey = KEYS[1], KEYS[2], KEYS[3]
-local member = cjson.encode({tonumber(ARGV[2]), ARGV[1], ARGV[3]})
+local member = ARGV[1]
 
 local committed = redis.call("ZSCORE", zsetKey, member)
 if committed then

@@ -60,7 +60,9 @@ func TestPoisonBodyFailsLoudly_Redis(t *testing.T) {
 
 type panickingStore struct{ storage.Storage }
 
-func (panickingStore) Get(context.Context, string) ([]byte, error) { panic("backend boom") }
+func (panickingStore) GetWithMeta(context.Context, string) ([]byte, map[string]string, error) {
+	panic("backend boom")
+}
 
 // TestReadStoragePanicIsReturned_Redis: bodies are fetched on goroutines the
 // read started, where the caller's recover cannot reach them. A panic in a
@@ -73,5 +75,59 @@ func TestReadStoragePanicIsReturned_Redis(t *testing.T) {
 	_, err := ReadString(ctx, c.List(ctx, "users"))
 	if err == nil || !strings.Contains(err.Error(), "storage panicked") || !strings.Contains(err.Error(), "backend boom") {
 		t.Fatalf("read = %v, want the backend's panic as an error", err)
+	}
+}
+
+// TestAnObjectWithoutItsMetadataFailsLoudly_Redis: where a write goes and
+// how it merges is in the metadata of its object and nowhere else. An object
+// that does not carry it — put there some other way than through the
+// presigned URL, or copied by a tool that dropped it — must fail the read
+// with the delta named. It is never merged at a guessed place: a body with a
+// merge type and no path would otherwise replace the whole document.
+func TestAnObjectWithoutItsMetadataFailsLoudly_Redis(t *testing.T) {
+	for name, meta := range map[string]map[string]string{
+		"no metadata":        nil,
+		"no path":            {metaMergeType: "1"},
+		"no merge type":      {metaPath: "/profile"},
+		"unknown merge type": {metaPath: "/profile", metaMergeType: "3"},
+		"a path that is not": {metaPath: "profile", metaMergeType: "1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
+			writeDelta(t, c, store, "users", "/keep", MergeTypeReplace, `1`)
+			h, err := beginWrite(c, WriteRequest{Catalog: "users", Path: "/profile", MergeType: MergeTypeReplace, Provider: "mem", Bucket: "data"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.Upload.Headers = meta // the upload that did not send what was signed
+			if err := upload(store, h, `{"wiped":true}`); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.WriteNotify(ctx, h); err != nil {
+				t.Fatal(err)
+			}
+
+			list := c.List(ctx, "users")
+			bad := list.Entries[len(list.Entries)-1].TsSeq.String()
+			_, err = ReadString(ctx, list)
+			if err == nil || !strings.Contains(err.Error(), "metadata") {
+				t.Fatalf("read = %v; want it to fail on the object's metadata", err)
+			}
+			for _, want := range []string{bad, h.URI, "RemoveDelta"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("the error should name %q: %v", want, err)
+				}
+			}
+			if snap, _ := liveSnap(ctx, c, "users"); snap != nil {
+				t.Fatalf("a failed read must not persist a snapshot, got %+v", snap)
+			}
+
+			if removed, err := c.RemoveDelta(ctx, "users", bad); err != nil || !removed {
+				t.Fatalf("RemoveDelta = %v, %v", removed, err)
+			}
+			if got, err := ReadString(ctx, c.List(ctx, "users")); err != nil || got != `{"keep":1}` {
+				t.Fatalf("read after RemoveDelta = %q, %v; want the writes before it", got, err)
+			}
+		})
 	}
 }

@@ -7,13 +7,12 @@ import (
 )
 
 // Notify commits an already-uploaded delta: it allocates a TimeSeqID and
-// appends the entry (see notifyScript). A repeat call for the same write —
-// the same merge type, path and uri — returns the tsSeq the first call
-// committed, for as long as that entry is in the log.
-func (x *Index) Notify(ctx context.Context, catalog, fieldPath string, mergeType MergeType, uri string) (TimeSeqID, error) {
+// appends the entry (see notifyScript). A repeat call for the same uri
+// returns the tsSeq the first call committed, for as long as that entry is
+// in the log.
+func (x *Index) Notify(ctx context.Context, catalog, uri string) (TimeSeqID, error) {
 	res, err := luaNotify.Run(ctx, x.rdb,
-		[]string{x.deltaKey(catalog), x.snapKey(catalog), x.allocKey(catalog)},
-		fieldPath, int(mergeType), uri,
+		[]string{x.deltaKey(catalog), x.snapKey(catalog), x.allocKey(catalog)}, uri,
 	).Slice()
 	if err != nil {
 		return TimeSeqID{}, fmt.Errorf("notify: %w", err)

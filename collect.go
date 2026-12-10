@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/hkloudou/lake/v3/internal/index"
-	"github.com/hkloudou/lake/v3/internal/objkey"
 	"github.com/hkloudou/lake/v3/internal/utils"
 	"github.com/hkloudou/lake/v3/storage"
 )
@@ -202,7 +201,7 @@ func (c *Client) collect(ctx context.Context, catalog string, keep int, window t
 					}
 					continue
 				}
-				gone = append(gone, e.Member)
+				gone = append(gone, e.URI)
 			}
 			n, err := trim(ctx, catalog, gone)
 			*removed += int(n)
@@ -230,11 +229,7 @@ func (c *Client) collect(ctx context.Context, catalog string, keep int, window t
 // deleteObject deletes the object at uri through the Resolver. A backend
 // that says the object is not there has succeeded.
 func (c *Client) deleteObject(ctx context.Context, kind storage.Kind, uri string) error {
-	provider, bucket, path, err := objkey.ParseURI(uri)
-	if err != nil {
-		return err
-	}
-	st, err := c.storageFor(kind, provider, bucket)
+	st, path, err := c.locate(kind, uri)
 	if err != nil {
 		return err
 	}

@@ -73,7 +73,7 @@ func record(t *testing.T, x *Index, catalog string, stop TimeSeqID, uri string) 
 // write commits one delta and returns its tsSeq.
 func write(t *testing.T, x *Index, catalog string, n int) TimeSeqID {
 	t.Helper()
-	id, err := x.Notify(context.Background(), catalog, "/", MergeTypeReplace, fmt.Sprintf("oss://b/%s/%032x.dat", catalog, n))
+	id, err := x.Notify(context.Background(), catalog, fmt.Sprintf("oss://b/%s/%032x.dat", catalog, n))
 	if err != nil {
 		t.Fatalf("Notify: %v", err)
 	}
@@ -167,7 +167,7 @@ func TestARecordThatIsNotAURIFailsTheRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 {
-		if l := x.List(ctx, "users"); l.Err == nil || !strings.Contains(l.Err.Error(), "invalid snap record") {
+		if l := x.List(ctx, "users"); l.Err == nil || !strings.Contains(l.Err.Error(), "invalid index entry") {
 			t.Fatalf("List = %+v; want the record reported as invalid", l)
 		}
 	}

@@ -1,88 +1,37 @@
 package index
 
-import (
-	"encoding/json"
-	"strings"
-	"testing"
+import "testing"
 
-	"github.com/hkloudou/lake/v3/internal/utils"
-)
-
-const testURI = "oss://my-bucket/users/0123456789abcdef.dat"
-
-// mkMember builds a delta member the way the notify Lua script does:
-// a JSON array [mergeType, fieldPath, uri].
-func mkMember(mt int, path, uri string) string {
-	b, _ := json.Marshal([]any{mt, path, uri})
-	return string(b)
-}
-
-// A delta member holds the merge type, the path and the uri; the write's
-// tsSeq is the score, and DecodeDeltaMember takes it from there.
-func TestDecodeMember(t *testing.T) {
-	u := testURI
-	tests := []struct {
-		member          string
-		score           float64
-		expectField     string
-		expectMergeType MergeType
-		expectTsSeq     TimeSeqID
-		expectURI       string
-		expectError     bool
-	}{
-		{mkMember(1, "/user/name", u), 1700000000.000001, "/user/name", MergeTypeReplace, TimeSeqID{1700000000, 1}, u, false},
-		{mkMember(2, "/profile", u), 1700000000.000002, "/profile", MergeTypeRFC7396, TimeSeqID{1700000000, 2}, u, false},
-		{mkMember(1, "/"+strings.Repeat("a", utils.MaxFieldPathLen+64), u), 1700000000.000003, "", 0, TimeSeqID{}, "", true}, // path over cap
-		// Invalid formats
-		{"not json", 0, "", 0, TimeSeqID{}, "", true},
-		{`[1,"/x"]`, 0, "", 0, TimeSeqID{}, "", true},                            // too few elements
-		{`[1,"/x","1700000000_1","oss://b/k"]`, 0, "", 0, TimeSeqID{}, "", true}, // too many: what an earlier version stored
-		{mkMember(0, "/x", u), 0, "", 0, TimeSeqID{}, "", true},                  // merge type 0
-		{mkMember(3, "/x", u), 0, "", 0, TimeSeqID{}, "", true},                  // merge type 3 (RFC6902 removed)
-		{mkMember(1, "x", u), 1700000000.000001, "", 0, TimeSeqID{}, "", true},   // bad path (no leading /)
-		{mkMember(1, "/x", ""), 1700000000.000001, "", 0, TimeSeqID{}, "", true}, // empty uri
-	}
-	for _, tt := range tests {
-		d, err := DecodeDeltaMember(tt.member, tt.score)
-		if tt.expectError {
-			if err == nil {
-				t.Errorf("DecodeDeltaMember(%q, %.6f) expected error, got nil", tt.member, tt.score)
-			}
-			continue
+// An index entry is a URI and nothing else; its tsSeq is the score — a
+// write's own in the delta log, the stop in the snapshots.
+func TestDecodeEntry(t *testing.T) {
+	at := TimeSeqID{Timestamp: 1700000100, SeqID: 500}
+	for _, uri := range []string{
+		"oss://my-bucket/acme/users/0123456789abcdef0123456789abcdef.dat",
+		"oss://my-bucket/acme/users/1700000100_500.snap",
+	} {
+		if got, err := decodeEntry(uri, at.Score()); err != nil || got != at {
+			t.Errorf("decodeEntry(%q) = %v, %v; want %v", uri, got, err, at)
 		}
-		if err != nil {
-			t.Errorf("DecodeDeltaMember(%q, %.6f) unexpected error: %v", tt.member, tt.score, err)
-			continue
-		}
-		if d.Path != tt.expectField || d.MergeType != tt.expectMergeType || d.TsSeq != tt.expectTsSeq || d.URI != tt.expectURI {
-			t.Errorf("DecodeDeltaMember(%q) = (path=%q, type=%d, tsSeq=%v, uri=%q), want (path=%q, type=%d, tsSeq=%v, uri=%q)",
-				tt.member, d.Path, d.MergeType, d.TsSeq, d.URI,
-				tt.expectField, tt.expectMergeType, tt.expectTsSeq, tt.expectURI)
-		}
-	}
-}
-
-// A snapshot record is a URI, and its stop is the score.
-func TestDecodeSnap(t *testing.T) {
-	stop := TimeSeqID{Timestamp: 1700000100, SeqID: 500}
-	uri := "oss://my-bucket/acme/users/1700000100_500.snap"
-	got, err := decodeSnap(uri, stop.Score())
-	if err != nil || got.StopTsSeq != stop || got.URI != uri {
-		t.Fatalf("decodeSnap = %+v, %v; want stop %v and the uri as it is", got, err, stop)
 	}
 	for _, bad := range []string{
 		"", "not-a-uri", "oss://", "oss://bucket", "oss://bucket/", "://bucket/x.snap",
-		`["1700000100_500","oss://my-bucket/acme/users/1700000100_500.snap"]`, // what an earlier version stored
 		"o ss://bucket/x.snap", "oss://bu cket/x.snap",
+		// What earlier versions stored: a snapshot record, and a delta member
+		// as cjson wrote it and as plain JSON.
+		`["1700000100_500","oss://my-bucket/acme/users/1700000100_500.snap"]`,
+		`[2,"\/profile","oss:\/\/my-bucket\/users\/0123456789abcdef.dat"]`,
+		`[2,"/profile","oss://my-bucket/users/0123456789abcdef.dat"]`,
 	} {
-		if got, err := decodeSnap(bad, stop.Score()); err == nil {
-			t.Errorf("decodeSnap(%q) = %+v, want an error", bad, got)
+		if got, err := decodeEntry(bad, at.Score()); err == nil {
+			t.Errorf("decodeEntry(%q) = %v, want an error", bad, got)
 		}
 	}
 }
 
-// TestMergeTypeNumbersAreFixed: the numbers are stored in every delta's index
-// entry, so changing one would re-interpret every write already recorded.
+// TestMergeTypeNumbersAreFixed: the numbers are stored in the metadata of
+// every delta object, so changing one would re-interpret every write already
+// made.
 func TestMergeTypeNumbersAreFixed(t *testing.T) {
 	if MergeTypeReplace != 1 || MergeTypeRFC7396 != 2 {
 		t.Fatalf("merge types = %d, %d; want 1, 2", MergeTypeReplace, MergeTypeRFC7396)
