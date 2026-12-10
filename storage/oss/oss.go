@@ -72,7 +72,7 @@ func New(cfg Config) (*Client, error) {
 		if !strings.Contains(endpoint, "-internal") {
 			if cfg.Internal {
 				endpoint += "-internal"
-			} else if r := os.Getenv("FC_REGION"); r != "" && strings.Contains(endpoint, r) {
+			} else if r := os.Getenv("FC_REGION"); r != "" && endpoint == "oss-"+r {
 				endpoint += "-internal"
 			}
 		}

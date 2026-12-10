@@ -18,7 +18,8 @@ type Keep struct {
 	// 1 means DefaultKeepSnaps.
 	Snaps int
 	// Window is how far back from now nothing is collected, now being the
-	// clock of Redis: a minute, an hour, a month. The newest snapshot from
+	// clock of Redis: a minute, an hour, a month, counted in whole seconds
+	// and rounded up. The newest snapshot from
 	// before the window stays too: it is where the cut is made, and what the
 	// window can be replayed from. Below one second means DefaultKeepWindow,
 	// which covers the zero value and a bare number (Window: 60 is sixty
@@ -74,6 +75,12 @@ const collectPage = 1000
 // Times are the timestamps of tsSeqs — a delta's own, a snapshot's stop —
 // and now is the clock of Redis, which issues them. Nothing is asked of
 // object storage: the answer is in the index alone.
+//
+// The lists are read a page at a time, and each page under the line of its
+// own moment. Line is that of the first. On a catalog that is written and
+// snapshotted meanwhile the line moves forward, and a later page can list
+// entries past Line. Each of them was dead when it was listed; a Collect
+// decides anew for every page it deletes.
 type Collectable struct {
 	Catalog string
 	Snap    *SnapInfo   // the live snapshot; nil when there is none, and then nothing is dead

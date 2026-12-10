@@ -219,3 +219,33 @@ func TestRealBucket_AnUploadKeepsItsMetadata(t *testing.T) {
 		t.Fatalf("Delete of the object that is gone: %v", err)
 	}
 }
+
+// TestEndpoint_InsideFunctionCompute: FC_REGION names the region a function
+// runs in, and a shorthand endpoint of that same region is reached over the
+// internal network without being told to. A region whose name merely begins
+// with it is another region, and stays on the public endpoint.
+func TestEndpoint_InsideFunctionCompute(t *testing.T) {
+	t.Setenv("FC_REGION", "cn-shanghai")
+	host := func(endpoint string) string {
+		t.Helper()
+		c, err := New(Config{Endpoint: endpoint, AccessKey: "ak", SecretKey: "sk"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		up, err := c.Bucket("bkt").(storage.Presigner).PresignPut(context.Background(), "users/x.dat", storage.PresignOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return up.URL
+	}
+	for endpoint, want := range map[string]string{
+		"oss-cn-shanghai":           "bkt.oss-cn-shanghai-internal.aliyuncs.com",
+		"oss-cn-shanghai-finance-1": "bkt.oss-cn-shanghai-finance-1.aliyuncs.com",
+		"oss-cn-hangzhou":           "bkt.oss-cn-hangzhou.aliyuncs.com",
+		"oss-cn-shanghai-internal":  "bkt.oss-cn-shanghai-internal.aliyuncs.com",
+	} {
+		if got := host(endpoint); !strings.Contains(got, "//"+want+"/") {
+			t.Errorf("endpoint %q: upload URL %s, want the host %s", endpoint, got, want)
+		}
+	}
+}

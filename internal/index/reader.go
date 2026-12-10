@@ -151,7 +151,7 @@ func (x *Index) dead(ctx context.Context, catalog, pageKey string, keep int, win
 	if after > 0 {
 		min = "(" + strconv.FormatFloat(after, 'f', -1, 64)
 	}
-	arr, err := luaDead.Run(ctx, x.rdb, []string{x.snapKey(catalog), pageKey}, keep, int64(window/time.Second), min, limit).Slice()
+	arr, err := luaDead.Run(ctx, x.rdb, []string{x.snapKey(catalog), pageKey}, keep, windowSeconds(window), min, limit).Slice()
 	if err != nil {
 		return Dead{}, fmt.Errorf("dead: %w", err)
 	}
@@ -183,6 +183,13 @@ func (x *Index) dead(ctx context.Context, catalog, pageKey string, keep int, win
 		return Dead{}, fmt.Errorf("dead: %w", err)
 	}
 	return d, nil
+}
+
+// windowSeconds is the window as the script takes it. A tsSeq's time is a
+// whole second, so the window is too; a fraction rounds up, never down: the
+// window kept is at least the one asked for.
+func windowSeconds(window time.Duration) int64 {
+	return int64((window + time.Second - 1) / time.Second)
 }
 
 // eachScored walks a WITHSCORES reply: member, score, member, score, ...

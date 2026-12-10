@@ -568,9 +568,9 @@ the newest snapshot that is both
   whatever their age. At least 1; the default is 2;
 - from before `Window`: it stops more than the window back from now. The
   window is a `time.Duration` of any length from a second up: `time.Minute`,
-  `time.Hour`, thirty days. The default is seven days, and anything below a
-  second means the default — a bare `60` is sixty nanoseconds in Go, not
-  sixty seconds.
+  `time.Hour`, thirty days, counted in whole seconds and rounded up. The
+  default is seven days, and anything below a second means the default — a
+  bare `60` is sixty nanoseconds in Go, not sixty seconds.
 
 Dead is every snapshot record and every delta entry **before the line, by
 tsSeq**, with the object it names. The line's snapshot stays, and so does

@@ -127,3 +127,21 @@ func TestIterateSnapsEarlyStop(t *testing.T) {
 		t.Fatalf("early-stop: callback ran %d times, want 3", seen)
 	}
 }
+
+// TestWindowSeconds: a window is kept in whole seconds and is never shorter
+// than the one asked for.
+func TestWindowSeconds(t *testing.T) {
+	for window, want := range map[time.Duration]int64{
+		time.Second:                      1,
+		time.Second + 1:                  2,
+		1900 * time.Millisecond:          2,
+		2 * time.Second:                  2,
+		time.Minute:                      60,
+		7 * 24 * time.Hour:               604800,
+		7*24*time.Hour + time.Nanosecond: 604801,
+	} {
+		if got := windowSeconds(window); got != want {
+			t.Errorf("windowSeconds(%v) = %d, want %d", window, got, want)
+		}
+	}
+}
