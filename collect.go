@@ -14,8 +14,10 @@ import (
 // the default: the two newest snapshots, and the last seven days.
 type Keep struct {
 	// Snaps is how many of the catalog's newest snapshots stay, whatever
-	// their age, together with every delta after the oldest of them. Below
-	// 1 means DefaultKeepSnaps.
+	// their age, together with every delta after the oldest of them. It
+	// counts stops: two snapshots that stop at the same write, saved by two
+	// processes to two places, are one snapshot twice and count once, and
+	// both stay. Below 1 means DefaultKeepSnaps.
 	Snaps int
 	// Window is how far back from now nothing is collected, now being the
 	// clock of Redis: a minute, an hour, a month, counted in whole seconds
@@ -59,7 +61,8 @@ const collectPage = 1000
 // snapshot that is both
 //
 //   - the Keep.Snaps-th newest or an older one, so that many snapshots stay,
-//     whatever their age; and
+//     whatever their age — counted by stop, so that a snapshot saved twice
+//     is one; and
 //   - from before Keep.Window: it stops more than the window back from now.
 //
 // Dead are the delta entries and the snapshot records before the line, by

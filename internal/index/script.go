@@ -102,8 +102,10 @@ return {top[1] or false, top[2] or false, redis.call("ZRANGEBYSCORE", KEYS[2], m
 // to its stop, so nothing before it is needed to read the catalog. The line
 // chosen is the last one that leaves enough behind it:
 //
-//   - at least keep snapshots stay, so it is the keep-th newest snapshot or
-//     an older one;
+//   - the newest keep stops stay, so it is the keep-th newest stop or an
+//     older one. Stops are counted, not records: two snapshots that stop at
+//     the same write — saved by two processes to two places — are one
+//     snapshot twice, and count once;
 //   - nothing from inside the window goes, so it is a snapshot that stops
 //     before the window begins: before now less the window, by the clock of
 //     Redis, which is the clock every tsSeq comes from.
@@ -111,10 +113,11 @@ return {top[1] or false, top[2] or false, redis.call("ZRANGEBYSCORE", KEYS[2], m
 // Dead is what scores below the line's own score, so the comparison is by
 // tsSeq, not by second. The line's snapshot stays, and with it every delta
 // after it: each kept snapshot can still be brought up to date. A catalog
-// with fewer snapshots than keep — however large keep is — or with none from
-// before the window, has nothing dead. Reading the snapshots and the page together is what makes
-// this true of every entry returned, whatever happens to the catalog a
-// moment later; and the line only ever moves forward.
+// with fewer stops than keep — however large keep is — or with none from
+// before the window, has nothing dead. Reading the snapshots and the page
+// together is what makes this true of every entry returned, whatever
+// happens to the catalog a moment later; and the line only ever moves
+// forward.
 // KEYS[1] = snap zset, KEYS[2] = the zset to page; ARGV[1] = keep,
 // ARGV[2] = window seconds, ARGV[3] = lower score bound ("-inf", or "(score"
 // to resume after a page), ARGV[4] = page size.
@@ -122,6 +125,10 @@ return {top[1] or false, top[2] or false, redis.call("ZRANGEBYSCORE", KEYS[2], m
 // [member, score, ...]}; the line's score is the string Redis gave, so no
 // Lua number formatting touches it.
 const deadScript = `
+local function below(score)
+  return redis.call("ZREVRANGEBYSCORE", KEYS[1], "(" .. score, "-inf", "WITHSCORES", "LIMIT", 0, 1)[2]
+end
+
 local live = redis.call("ZREVRANGE", KEYS[1], 0, 0, "WITHSCORES")
 if not live[1] then
   return {false, false, false, {}}
@@ -129,13 +136,19 @@ end
 local keep = tonumber(ARGV[1])
 local line = false
 if redis.call("ZCARD", KEYS[1]) >= keep then
-  local begins = tonumber(redis.call("TIME")[1]) - tonumber(ARGV[2])
-  local aged = redis.call("ZREVRANGEBYSCORE", KEYS[1], "(" .. string.format("%d", begins), "-inf",
-    "WITHSCORES", "LIMIT", 0, 1)
-  if aged[2] then
-    line = redis.call("ZREVRANGE", KEYS[1], keep - 1, keep - 1, "WITHSCORES")[2]
-    if tonumber(aged[2]) < tonumber(line) then
-      line = aged[2]
+  -- the keep-th newest stop: step down from the live one, a stop at a time
+  local stop = live[2]
+  for _ = 2, keep do
+    stop = below(stop)
+    if not stop then
+      break
+    end
+  end
+  local aged = below(string.format("%d", tonumber(redis.call("TIME")[1]) - tonumber(ARGV[2])))
+  if stop and aged then
+    line = stop
+    if tonumber(aged) < tonumber(line) then
+      line = aged
     end
   end
 end

@@ -290,6 +290,69 @@ func TestCollect_KeepsTheNewestSnapshotsWhateverTheirAge(t *testing.T) {
 	}
 }
 
+// TestCollect_ASnapshotSavedTwiceCountsOnce: two processes with different
+// snapshot targets that read the same state each save a snapshot, and the
+// catalog has two records at one stop. They are one snapshot in two places.
+// Keeping two snapshots means two different stops: the one saved twice and
+// the one before it — three records — and never the same snapshot twice
+// with the one before it collected. Keeping one keeps both copies of it.
+func TestCollect_ASnapshotSavedTwiceCountsOnce(t *testing.T) {
+	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
+	h := newHistory(t, c, store)
+	d1 := h.delta("users", "data", 5*day)
+	d2 := h.delta("users", "data", 3*day)
+	h.delta("users", "data", 2*day)
+	oldest := h.snap("users", 5*day, 1, `{"k1":1}`, true)
+	older := h.snap("users", 3*day, 2, `{"k1":1,"k2":2}`, true)
+	live := h.snap("users", 2*day, 3, `{"k1":1,"k2":2,"k3":3}`, true)
+	// The same stop as the live one, saved by another process to another bucket.
+	twinPath := objkey.SnapPath("users", h.at(2*day, 3).String())
+	twin := objkey.BuildURI("mem", "snaps2", twinPath)
+	if err := store.Bucket("snaps2").Put(ctx, twinPath, []byte(`{"k1":1,"k2":2,"k3":3}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.rdb.ZAdd(ctx, c.idx.Prefix()+":s:users", redis.Z{Score: h.at(2*day, 3).Score(), Member: twin}).Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	list, err := c.Collectable(ctx, "users", Keep{Snaps: 2, Window: day})
+	if err != nil || list.Line != h.at(3*day, 2) || len(list.Snaps) != 1 || list.Snaps[0].URI != oldest || len(list.Deltas) != 1 || list.Deltas[0].URI != d1 {
+		t.Fatalf("keeping two: %+v, %v; want the line at the stop before the one saved twice, and only what is before it dead", list, err)
+	}
+	if res, err := c.Collect(ctx, "users", Keep{Snaps: 2, Window: day}); err != nil || res != (Collected{Deltas: 1, Snaps: 1}) {
+		t.Fatalf("Collect keeping two = %+v, %v", res, err)
+	}
+	if got, want := snapshots(t, c, "users"), []string{older, live, twin}; !slices.Equal(got, want) {
+		t.Fatalf("snapshot records = %v, want %v: two stops, three records", got, want)
+	}
+
+	// A catalog whose only two records are one stop has one snapshot: with
+	// two to keep, nothing is dead.
+	h2 := newHistory(t, c, store)
+	h2.delta("solo", "data", 3*day)
+	h2.snap("solo", 3*day, 1, `{"k1":1}`, true)
+	if err := c.rdb.ZAdd(ctx, c.idx.Prefix()+":s:solo", redis.Z{Score: h2.at(3*day, 1).Score(), Member: "mem://snaps2/solo/x.snap"}).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := c.Collectable(ctx, "solo", Keep{Snaps: 2, Window: day}); err != nil || list.Line != (TimeSeqID{}) {
+		t.Fatalf("one stop recorded twice, keeping two: %+v, %v; want no line", list, err)
+	}
+
+	// Keeping one: the line is the stop saved twice, and both copies stay.
+	if res, err := c.Collect(ctx, "users", Keep{Snaps: 1, Window: day}); err != nil || res != (Collected{Deltas: 1, Snaps: 1}) {
+		t.Fatalf("Collect keeping one = %+v, %v; want the older snapshot and the delta before the line", res, err)
+	}
+	if got, want := snapshots(t, c, "users"), []string{live, twin}; !slices.Equal(got, want) {
+		t.Fatalf("snapshot records = %v, want both copies of the live one", got)
+	}
+	if exists(store, d2) || !exists(store, live) || !exists(store, twin) {
+		t.Fatal("the delta before the line must be gone, and both copies of the live snapshot still there")
+	}
+	if doc, err := ReadString(ctx, c.List(ctx, "users")); err != nil || doc != `{"k1":1,"k2":2,"k3":3}` {
+		t.Fatalf("read = %q, %v", doc, err)
+	}
+}
+
 // TestCollect_TheLineIsATsSeq: the line is the stop of a snapshot, and what
 // is dead is what lies before it by tsSeq — not by second.
 //

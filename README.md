@@ -566,7 +566,9 @@ the catalog. `Collect` cuts at the last line that leaves enough behind it:
 the newest snapshot that is both
 
 - the `Snaps`-th newest or an older one, so that many snapshots stay,
-  whatever their age. At least 1; the default is 2;
+  whatever their age. At least 1; the default is 2. Snapshots are counted
+  by the write they stop at: one saved twice — by two processes with
+  different snapshot targets — counts once, and both copies stay;
 - from before `Window`: it stops more than the window back from now. The
   window is a `time.Duration` of any length from a second up: `time.Minute`,
   `time.Hour`, thirty days, counted in whole seconds and rounded up. The
