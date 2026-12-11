@@ -30,7 +30,7 @@ Two stores, with distinct jobs:
 - **Object storage — everything else.** Every delta and every snapshot is an
   object named by a URI `provider://bucket/path`. A delta's object holds the
   whole write: the body, and as metadata where in the document it goes and
-  how it merges. Lake core imports no cloud SDK: you pass a **Resolver**,
+  how it merges. Lake imports no cloud SDK: you pass a **Resolver**,
   `func(kind, provider, bucket) (Storage, error)`, and Lake calls what it
   returns.
 
@@ -248,6 +248,13 @@ internal endpoint, and inside Alibaba Cloud Function Compute the backend
 selects it on its own when `FC_REGION` names that region. Presigned URLs then
 carry the internal host too: if uploads come from outside that network, spell
 the public host out (`oss-cn-hangzhou.aliyuncs.com`).
+
+The backend speaks OSS's HTTP API itself, with the standard library alone: no
+SDK comes with it. Lake makes four kinds of request — a GET, a PUT, a DELETE
+and a URL for a client's upload — and signs all four the same way, with
+OSS's signature version 4 carried in the URL. A signature is for a region.
+It is read from an endpoint of OSS's own; for one that names none, such as a
+domain of your own, say it in `oss.Config.Region`.
 
 #### Providers kept in Redis
 

@@ -3,10 +3,12 @@ package oss
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,7 +18,7 @@ import (
 // TestPresignPut_ForbidsOverwrite: the signed URL must pin
 // x-oss-forbid-overwrite so a presigned PUT can create its object only once,
 // and the header must be handed to the client (it is part of the signature).
-// SignURL is pure local computation, so this needs no network.
+// Signing is pure local computation, so this needs no network.
 func TestPresignPut_ForbidsOverwrite(t *testing.T) {
 	c, err := New(Config{Endpoint: "oss-cn-hangzhou", AccessKey: "ak", SecretKey: "sk"})
 	if err != nil {
@@ -30,14 +32,17 @@ func TestPresignPut_ForbidsOverwrite(t *testing.T) {
 	if up.Headers["x-oss-forbid-overwrite"] != "true" {
 		t.Fatalf("headers = %v, want x-oss-forbid-overwrite=true", up.Headers)
 	}
-	if up.Headers["x-oss-meta-path"] != "/profile" || up.Method != "PUT" || !strings.Contains(up.URL, "Signature=") {
+	if up.Headers["x-oss-meta-path"] != "/profile" || up.Method != "PUT" || !strings.Contains(up.URL, "x-oss-signature=") || !strings.Contains(up.URL, "x-oss-signature-version=OSS4-HMAC-SHA256") {
 		t.Fatalf("unexpected presign result: %+v", up)
 	}
 }
 
-// fakeOSS answers the way OSS does: a DELETE of an object, and a GET, whose
-// response carries the object's user metadata as x-oss-meta-* headers next
-// to headers of OSS's own.
+// fakeOSS answers the way OSS does. It checks the signature of every request
+// first — computed from the request as it arrived, so a request that does
+// not carry what was signed is refused, as OSS refuses it. Then: a PUT is
+// kept, a DELETE of an object is answered, and a GET returns what was put,
+// or an object whose user metadata comes as x-oss-meta-* headers next to
+// headers of OSS's own.
 func fakeOSS(t *testing.T) *Client {
 	t.Helper()
 	fail := func(w http.ResponseWriter, status int, code string) {
@@ -45,8 +50,42 @@ func fakeOSS(t *testing.T) *Client {
 		w.WriteHeader(status)
 		fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>%s</Code><Message>%s</Message><RequestId>1</RequestId><HostId>h</HostId></Error>`, code, code)
 	}
+	var mu sync.Mutex
+	put := map[string]http.Header{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		bucket, key, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+		headers := map[string]string{}
+		for name, values := range r.Header {
+			headers[name] = values[0]
+		}
+		at, _ := time.Parse("20060102T150405Z", q.Get("x-oss-date"))
+		ttl, _ := time.ParseDuration(q.Get("x-oss-expires") + "s")
+		if want := sign(r.Method, bucket, key, "cn-test", "ak", "sk", headers, ttl, at); q.Get("x-oss-signature") != want.Get("x-oss-signature") {
+			fail(w, http.StatusForbidden, "SignatureDoesNotMatch")
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
 		switch {
+		case r.Method == http.MethodPut && r.Header.Get("x-oss-forbid-overwrite") == "true" && put[r.URL.Path] != nil:
+			fail(w, http.StatusConflict, "FileAlreadyExists")
+		case r.Method == http.MethodPut:
+			body, _ := io.ReadAll(r.Body)
+			kept := http.Header{"Body": {string(body)}}
+			for name, values := range r.Header {
+				if strings.HasPrefix(strings.ToLower(name), "x-oss-meta-") {
+					kept[name] = values
+				}
+			}
+			put[r.URL.Path] = kept
+		case r.Method == http.MethodGet && put[r.URL.Path] != nil:
+			for name, values := range put[r.URL.Path] {
+				if name != "Body" {
+					w.Header()[name] = values
+				}
+			}
+			fmt.Fprint(w, put[r.URL.Path].Get("Body"))
 		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/nobucket/"):
 			fail(w, http.StatusNotFound, "NoSuchBucket")
 		case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/denied.dat"):
@@ -70,11 +109,109 @@ func fakeOSS(t *testing.T) *Client {
 		}
 	}))
 	t.Cleanup(srv.Close)
-	c, err := New(Config{Endpoint: srv.URL, AccessKey: "ak", SecretKey: "sk"})
+	c, err := New(Config{Endpoint: srv.URL, AccessKey: "ak", SecretKey: "sk", Region: "cn-test"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return c
+}
+
+// TestRequestsCarryWhatWasSigned goes the whole way against a server that
+// checks signatures: Lake's own PUT and GET, and an upload through a
+// presigned URL the way a client does it. The upload is accepted with the
+// headers it was signed with, keeps its metadata, cannot be repeated, and is
+// refused when a header is missing or changed — which is what makes the
+// metadata of a delta something a client cannot alter.
+func TestRequestsCarryWhatWasSigned(t *testing.T) {
+	ctx, b := context.Background(), fakeOSS(t).Bucket("bkt")
+
+	if err := b.Put(ctx, "acme/.common/c42/orders/1700000000_5.snap", []byte(`{"doc":1}`)); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if got, err := b.Get(ctx, "acme/.common/c42/orders/1700000000_5.snap"); err != nil || string(got) != `{"doc":1}` {
+		t.Fatalf("Get = %q, %v", got, err)
+	}
+
+	const path = "e853~/acme/.common/c42/orders/0123456789abcdef0123456789abcdef.dat"
+	up, err := b.(storage.Presigner).PresignPut(ctx, path, storage.PresignOptions{
+		ContentType:  "application/json",
+		UserMetadata: map[string]string{"path": "/profile/name_$1", "merge-type": "2"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	upload := func(headers map[string]string) int {
+		t.Helper()
+		req, _ := http.NewRequestWithContext(ctx, up.Method, up.URL, strings.NewReader(`{"a":1}`))
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	without, changed := map[string]string{}, map[string]string{}
+	for k, v := range up.Headers {
+		changed[k] = v
+		if k != "x-oss-meta-path" {
+			without[k] = v
+		}
+	}
+	changed["x-oss-meta-path"] = "/"
+	if status := upload(without); status != http.StatusForbidden {
+		t.Errorf("an upload without a signed header got %d, want 403", status)
+	}
+	if status := upload(changed); status != http.StatusForbidden {
+		t.Errorf("an upload with a changed path got %d, want 403", status)
+	}
+	if status := upload(up.Headers); status != http.StatusOK {
+		t.Fatalf("the upload got %d, want 200", status)
+	}
+	if status := upload(up.Headers); status != http.StatusConflict {
+		t.Errorf("a second upload got %d, want 409", status)
+	}
+	data, meta, err := b.(storage.MetaGetter).GetWithMeta(ctx, path)
+	if err != nil || string(data) != `{"a":1}` || len(meta) != 2 || meta["path"] != "/profile/name_$1" || meta["merge-type"] != "2" {
+		t.Fatalf("GetWithMeta = %q, %v, %v", data, meta, err)
+	}
+}
+
+// TestRegion: requests are signed for a region. It is read from an endpoint
+// of OSS's own, internal or not, in any of the three ways to write one; an
+// endpoint that names none needs it said, and what is said wins.
+func TestRegion(t *testing.T) {
+	for endpoint, want := range map[string]string{
+		"oss-cn-hangzhou":                                  "cn-hangzhou",
+		"oss-cn-hangzhou-internal":                         "cn-hangzhou",
+		"oss-cn-shanghai-finance-1.aliyuncs.com":           "cn-shanghai-finance-1",
+		"https://oss-ap-southeast-1-internal.aliyuncs.com": "ap-southeast-1",
+	} {
+		c, err := New(Config{Endpoint: endpoint, AccessKey: "ak", SecretKey: "sk"})
+		if err != nil || c.region != want {
+			t.Errorf("endpoint %q: region %q, %v; want %q", endpoint, c.region, err, want)
+		}
+	}
+	for _, endpoint := range []string{"https://files.example.com", "http://127.0.0.1:9000", "oss-accelerate.aliyuncs.com"} {
+		if c, err := New(Config{Endpoint: endpoint, AccessKey: "ak", SecretKey: "sk"}); err == nil {
+			t.Errorf("endpoint %q: region %q without being told one", endpoint, c.region)
+		}
+		c, err := New(Config{Endpoint: endpoint, AccessKey: "ak", SecretKey: "sk", Region: "cn-beijing"})
+		if err != nil || c.region != "cn-beijing" {
+			t.Errorf("endpoint %q with a region said: %q, %v", endpoint, c.region, err)
+		}
+	}
+	// A bucket is in front of a host that is a name, and in the path of one that is an address.
+	named, _ := New(Config{Endpoint: "oss-cn-hangzhou", AccessKey: "ak", SecretKey: "sk"})
+	local, _ := New(Config{Endpoint: "http://127.0.0.1:9000", AccessKey: "ak", SecretKey: "sk", Region: "cn-test"})
+	if u := named.Bucket("bkt").(*bucket).url("GET", "a/b.dat", nil, time.Minute); !strings.HasPrefix(u, "https://bkt.oss-cn-hangzhou.aliyuncs.com/a/b.dat?") {
+		t.Errorf("URL = %s", u)
+	}
+	if u := local.Bucket("bkt").(*bucket).url("GET", "a/b.dat", nil, time.Minute); !strings.HasPrefix(u, "http://127.0.0.1:9000/bkt/a/b.dat?") {
+		t.Errorf("URL = %s", u)
+	}
 }
 
 // TestDelete_OnlyAMissingObjectIsNotAFailure: a delete succeeds when OSS

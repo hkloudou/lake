@@ -1,36 +1,45 @@
 // Package oss is an Aliyun OSS storage backend. One Client (one endpoint +
-// credential set) vends many buckets and implements storage.Presigner.
+// credential set) vends many buckets, each a storage.Storage that also
+// presigns, returns metadata and deletes.
 //
-//	client := oss.New(oss.Config{Endpoint: "oss-cn-hangzhou", AccessKey: ak, SecretKey: sk})
+//	client, err := oss.New(oss.Config{Endpoint: "oss-cn-hangzhou", AccessKey: ak, SecretKey: sk})
 //	resolve := func(_ storage.Kind, provider, bucket string) (storage.Storage, error) {
 //	    if provider != "oss" { return nil, fmt.Errorf("unknown provider %q", provider) }
 //	    return client.Bucket(bucket), nil
 //	}
+//
+// It speaks OSS's HTTP API itself, with the standard library alone: the four
+// requests Lake makes are a GET, a PUT, a DELETE and a URL for somebody
+// else's PUT, and all four are signed the same way (see sign).
 package oss
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
-	"sync"
 	"time"
 
-	alioss "github.com/aliyun/aliyun-oss-go-sdk/oss"
 	"github.com/hkloudou/lake/v3/storage"
 )
 
-// Config holds OSS connection settings.
 type Config struct {
 	Endpoint  string `json:"endpoint"` // e.g. "oss-cn-hangzhou" or a full https URL
 	AccessKey string `json:"accessKey"`
 	SecretKey string `json:"secretKey"`
 	Internal  bool   `json:"internal"` // append "-internal" to a region-shorthand endpoint (the region's internal network)
+	// Region is what requests are signed for, e.g. "cn-hangzhou". It is read
+	// from an endpoint that names one, as OSS's own do; say it for an
+	// endpoint that does not, such as a domain of your own.
+	Region string `json:"region,omitempty"`
 }
 
 // Type opens an OSS provider from settings kept in Redis (lake.Providers):
@@ -54,10 +63,17 @@ var Type = storage.ProviderType{Name: "oss", Open: func(settings []byte) (func(b
 
 // Client is an endpoint+credential-scoped OSS handle that vends buckets.
 type Client struct {
-	cli     *alioss.Client
-	mu      sync.Mutex
-	buckets map[string]*alioss.Bucket
+	scheme, host string // of the endpoint: "https", "oss-cn-hangzhou.aliyuncs.com"
+	pathStyle    bool   // the host is an address, not a name: the bucket goes into the path
+	region       string
+	accessKey    string
+	secretKey    string
+	http         *http.Client
 }
+
+// requestTTL is how long the URL of a request Lake makes itself stays valid.
+// The request is sent at once; the margin is for clocks that disagree.
+const requestTTL = 15 * time.Minute
 
 // New builds an OSS client. It returns an error only on malformed config; the
 // connection is lazy.
@@ -98,34 +114,84 @@ func New(cfg Config) (*Client, error) {
 		}
 		endpoint = "https://" + endpoint + ".aliyuncs.com"
 	}
-	cli, err := alioss.New(endpoint, cfg.AccessKey, cfg.SecretKey)
-	if err != nil {
-		return nil, fmt.Errorf("oss: client: %w", err)
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Host == "" {
+		return nil, fmt.Errorf("oss: endpoint %q is not a host or a URL", cfg.Endpoint)
 	}
-	return &Client{cli: cli, buckets: map[string]*alioss.Bucket{}}, nil
+	region := cfg.Region
+	if region == "" {
+		// "oss-cn-hangzhou-internal.aliyuncs.com" is in the region "cn-hangzhou".
+		name, _, _ := strings.Cut(u.Hostname(), ".")
+		name, isOSS := strings.CutPrefix(name, "oss-")
+		// "oss-accelerate" is an endpoint of every region and names none.
+		if region = strings.TrimSuffix(name, "-internal"); !isOSS || region == "" || strings.HasPrefix(region, "accelerate") {
+			return nil, fmt.Errorf("oss: the endpoint %q does not name its region; set Region", cfg.Endpoint)
+		}
+	}
+	return &Client{
+		scheme: u.Scheme, host: u.Host,
+		pathStyle: net.ParseIP(u.Hostname()) != nil || u.Hostname() == "localhost",
+		region:    region, accessKey: cfg.AccessKey, secretKey: cfg.SecretKey,
+		http: &http.Client{},
+	}, nil
 }
 
-// Bucket returns a bucket-scoped storage.Storage (also a Presigner). The
-// *oss.Bucket handle is created lazily and cached per name.
+// Bucket returns a bucket-scoped storage.Storage, which is also a
+// storage.Presigner, a storage.MetaGetter and a storage.Deleter.
 func (c *Client) Bucket(name string) storage.Storage { return &bucket{c: c, name: name} }
-
-func (c *Client) handle(name string) (*alioss.Bucket, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if b, ok := c.buckets[name]; ok {
-		return b, nil
-	}
-	b, err := c.cli.Bucket(name)
-	if err != nil {
-		return nil, fmt.Errorf("oss: bucket %s: %w", name, err)
-	}
-	c.buckets[name] = b
-	return b, nil
-}
 
 type bucket struct {
 	c    *Client
 	name string
+}
+
+// url is the signed URL of one request for the object at path: the bucket in
+// front of the host, as OSS addresses buckets, or in the path when the
+// endpoint is an address.
+func (b *bucket) url(method, path string, headers map[string]string, ttl time.Duration) string {
+	q := sign(method, b.name, path, b.c.region, b.c.accessKey, b.c.secretKey, headers, ttl, time.Now())
+	if b.c.pathStyle {
+		return b.c.scheme + "://" + b.c.host + "/" + b.name + "/" + escapePath(path) + "?" + q.Encode()
+	}
+	return b.c.scheme + "://" + b.name + "." + b.c.host + "/" + escapePath(path) + "?" + q.Encode()
+}
+
+// do sends one request and returns its response when OSS accepted it. What
+// OSS refuses comes back as an *Error.
+func (b *bucket) do(ctx context.Context, method, path string, body []byte) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, b.url(method, path, nil, requestTTL), bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("oss: %s %s: %w", strings.ToLower(method), path, err)
+	}
+	resp, err := b.c.http.Do(req)
+	if err != nil {
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err // without the URL, which carries the signature
+		}
+		return nil, fmt.Errorf("oss: %s %s: %w", strings.ToLower(method), path, err)
+	}
+	if resp.StatusCode/100 == 2 {
+		return resp, nil
+	}
+	defer resp.Body.Close()
+	refused := &Error{Status: resp.StatusCode}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	_ = xml.Unmarshal(raw, refused)
+	return nil, fmt.Errorf("oss: %s %s: %w", strings.ToLower(method), path, refused)
+}
+
+// Error is OSS refusing a request: its HTTP status, and the code and message
+// of its answer.
+type Error struct {
+	Status    int    `xml:"-"`
+	Code      string `xml:"Code"`
+	Message   string `xml:"Message"`
+	RequestID string `xml:"RequestId"`
+}
+
+func (e *Error) Error() string {
+	return fmt.Sprintf("%s: %s (status %d, request %s)", e.Code, e.Message, e.Status, e.RequestID)
 }
 
 func (b *bucket) Get(ctx context.Context, path string) ([]byte, error) {
@@ -133,24 +199,20 @@ func (b *bucket) Get(ctx context.Context, path string) ([]byte, error) {
 	return data, err
 }
 
-// GetWithMeta is one GetObject: OSS returns an object's user metadata as
+// GetWithMeta is one GET: OSS returns an object's user metadata as
 // x-oss-meta-* headers of the same response that carries its body.
 func (b *bucket) GetWithMeta(ctx context.Context, path string) ([]byte, map[string]string, error) {
-	h, err := b.c.handle(b.name)
+	resp, err := b.do(ctx, http.MethodGet, path, nil)
 	if err != nil {
 		return nil, nil, err
 	}
-	res, err := h.DoGetObject(&alioss.GetObjectRequest{ObjectKey: path}, []alioss.Option{alioss.WithContext(ctx)})
-	if err != nil {
-		return nil, nil, fmt.Errorf("oss: get %s: %w", path, err)
-	}
-	defer res.Response.Close()
-	data, err := io.ReadAll(res.Response)
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, nil, fmt.Errorf("oss: get %s: %w", path, err)
 	}
 	meta := map[string]string{}
-	for name, values := range res.Response.Headers {
+	for name, values := range resp.Header {
 		if key, ok := strings.CutPrefix(strings.ToLower(name), metaPrefix); ok && len(values) > 0 {
 			meta[key] = values[0]
 		}
@@ -163,11 +225,11 @@ func (b *bucket) GetWithMeta(ctx context.Context, path string) ([]byte, map[stri
 const metaPrefix = "x-oss-meta-"
 
 func (b *bucket) Put(ctx context.Context, path string, data []byte) error {
-	h, err := b.c.handle(b.name)
+	resp, err := b.do(ctx, http.MethodPut, path, data)
 	if err != nil {
 		return err
 	}
-	return h.PutObject(path, bytes.NewReader(data), alioss.WithContext(ctx))
+	return resp.Body.Close()
 }
 
 // Delete removes the object. OSS answers a delete of a missing object like
@@ -175,16 +237,15 @@ func (b *bucket) Put(ctx context.Context, path string, data []byte) error {
 // there, which is what was asked for. Every other failure — AccessDenied,
 // NoSuchBucket, the network — is returned.
 func (b *bucket) Delete(ctx context.Context, path string) error {
-	h, err := b.c.handle(b.name)
+	resp, err := b.do(ctx, http.MethodDelete, path, nil)
+	var refused *Error
+	if errors.As(err, &refused) && refused.Status == http.StatusNotFound && refused.Code == "NoSuchKey" {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	err = h.DeleteObject(path, alioss.WithContext(ctx))
-	var se alioss.ServiceError
-	if err == nil || (errors.As(err, &se) && se.StatusCode == http.StatusNotFound && se.Code == "NoSuchKey") {
-		return nil
-	}
-	return fmt.Errorf("oss: delete %s: %w", path, err)
+	return resp.Body.Close()
 }
 
 // PresignPut signs a PUT URL. UserMetadata is baked into the signature, so the
@@ -198,33 +259,22 @@ func (b *bucket) Delete(ctx context.Context, path string) error {
 // client whose upload retry gets 409 FileAlreadyExists should treat it as
 // success (an earlier attempt landed) and proceed to WriteNotify.
 func (b *bucket) PresignPut(_ context.Context, path string, opts storage.PresignOptions) (storage.PresignedUpload, error) {
-	h, err := b.c.handle(b.name)
-	if err != nil {
-		return storage.PresignedUpload{}, err
-	}
 	ttl := opts.TTL
 	if ttl <= 0 {
 		ttl = 15 * time.Minute
 	}
-	// SignURL takes whole seconds; a sub-second TTL would truncate to 0 and
-	// sign a URL that is already expired when returned.
-	expireSecs := int64(ttl / time.Second)
-	if expireSecs < 1 {
-		expireSecs = 1
+	if ttl < time.Second {
+		ttl = time.Second // whole seconds are signed; less would be a URL already expired
 	}
-	signOpts := []alioss.Option{alioss.ForbidOverWrite(true)}
+	if ttl > 7*24*time.Hour {
+		return storage.PresignedUpload{}, fmt.Errorf("oss: a signed URL is valid for seven days at most, not %v", ttl)
+	}
 	headers := map[string]string{"x-oss-forbid-overwrite": "true"}
 	if opts.ContentType != "" {
-		signOpts = append(signOpts, alioss.ContentType(opts.ContentType))
 		headers["Content-Type"] = opts.ContentType
 	}
 	for k, v := range opts.UserMetadata {
-		signOpts = append(signOpts, alioss.Meta(k, v))
 		headers[metaPrefix+strings.ToLower(k)] = v
 	}
-	url, err := h.SignURL(path, alioss.HTTPPut, expireSecs, signOpts...)
-	if err != nil {
-		return storage.PresignedUpload{}, fmt.Errorf("oss: sign url: %w", err)
-	}
-	return storage.PresignedUpload{URL: url, Method: "PUT", Headers: headers}, nil
+	return storage.PresignedUpload{URL: b.url(http.MethodPut, path, headers, ttl), Method: "PUT", Headers: headers}, nil
 }
