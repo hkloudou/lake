@@ -1,8 +1,8 @@
-// Package oss is an Aliyun OSS storage backend. One Client (one endpoint +
+// Package oss is an Aliyun OSS storage backend. One Client (one region +
 // credential set) vends many buckets, each a storage.Storage that also
 // presigns, returns metadata and deletes.
 //
-//	client, err := oss.New(oss.Config{Endpoint: "oss-cn-hangzhou", AccessKey: ak, SecretKey: sk})
+//	client, err := oss.New(oss.Config{Region: "cn-hangzhou", AccessKey: ak, SecretKey: sk})
 //	resolve := func(_ storage.Kind, provider, bucket string) (storage.Storage, error) {
 //	    if provider != "oss" { return nil, fmt.Errorf("unknown provider %q", provider) }
 //	    return client.Bucket(bucket), nil
@@ -21,38 +21,37 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/hkloudou/lake/v3/storage"
 )
 
+// Config is all an OSS provider needs: where its buckets are, and who asks.
+// Region is OSS's id of the region, "cn-hangzhou" or "ap-southeast-1". It is
+// what a request is signed for, and it is the address too: OSS serves a
+// region at oss-{region}.aliyuncs.com, so there is no endpoint to give.
 type Config struct {
-	Endpoint  string `json:"endpoint"` // e.g. "oss-cn-hangzhou" or a full https URL
+	Region    string `json:"region"`
 	AccessKey string `json:"accessKey"`
 	SecretKey string `json:"secretKey"`
-	Internal  bool   `json:"internal"` // append "-internal" to a region-shorthand endpoint (the region's internal network)
-	// Region is what requests are signed for, e.g. "cn-hangzhou". It is read
-	// from an endpoint that names one, as OSS's own do; say it for an
-	// endpoint that does not, such as a domain of your own.
-	Region string `json:"region,omitempty"`
 }
 
 // Type opens an OSS provider from settings kept in Redis (lake.Providers):
 // a Config as JSON, next to the "type" that names this backend.
 //
-//	{"type":"oss","endpoint":"oss-cn-hangzhou","accessKey":"…","secretKey":"…"}
+//	{"type":"oss","region":"cn-hangzhou","accessKey":"…","secretKey":"…"}
 var Type = storage.ProviderType{Name: "oss", Open: func(settings []byte) (func(bucket string) storage.Storage, error) {
 	var cfg Config
 	if err := json.Unmarshal(settings, &cfg); err != nil {
 		return nil, fmt.Errorf("oss: settings: %w", err)
 	}
-	if cfg.Endpoint == "" || cfg.AccessKey == "" || cfg.SecretKey == "" {
-		return nil, errors.New("oss: settings need an endpoint, an accessKey and a secretKey")
+	if cfg.Region == "" || cfg.AccessKey == "" || cfg.SecretKey == "" {
+		return nil, errors.New("oss: settings need a region, an accessKey and a secretKey")
 	}
 	c, err := New(cfg)
 	if err != nil {
@@ -61,80 +60,46 @@ var Type = storage.ProviderType{Name: "oss", Open: func(settings []byte) (func(b
 	return c.Bucket, nil
 }}
 
-// Client is an endpoint+credential-scoped OSS handle that vends buckets.
+// Client is a region+credential-scoped OSS handle that vends buckets.
 type Client struct {
-	scheme, host string // of the endpoint: "https", "oss-cn-hangzhou.aliyuncs.com"
-	pathStyle    bool   // the host is an address, not a name: the bucket goes into the path
-	region       string
-	accessKey    string
-	secretKey    string
-	http         *http.Client
+	region    string
+	host      string // where Lake's own requests go: the region's public host, or its internal one
+	accessKey string
+	secretKey string
+	http      *http.Client
 }
 
 // requestTTL is how long the URL of a request Lake makes itself stays valid.
 // The request is sent at once; the margin is for clocks that disagree.
 const requestTTL = 15 * time.Minute
 
-// New builds an OSS client. It returns an error only on malformed config; the
-// connection is lazy.
+// regionRegex is what an OSS region id is made of. It becomes part of a host
+// name, so nothing else may be in it.
+var regionRegex = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
+
+// New builds an OSS client. It returns an error only on a malformed config;
+// the connection is lazy.
 //
-// Endpoint forms: a region shorthand ("oss-cn-hangzhou" — Internal and
-// FC_REGION handling apply, ".aliyuncs.com" is appended), a full host
-// ("oss-cn-hangzhou-internal.aliyuncs.com"), or a full URL. Internal=true is
-// only meaningful with the shorthand — combined with a host/URL it would
-// have to rewrite an address the caller already spelled out, so that
-// combination is rejected loudly instead of minting a host that fails DNS
-// on the first request.
-//
-// FC_REGION: inside Alibaba Cloud Function Compute that variable names the
-// function's region. When a shorthand endpoint names the same region, the
-// internal endpoint is used without setting Internal. Presigned URLs carry
-// the host the client was built with, internal or not.
+// Which network Lake's own requests take is not a setting. Inside Alibaba
+// Cloud Function Compute the variable FC_REGION names the function's region;
+// when that is the Region, they go to the region's internal host, which only
+// that network reaches. Everywhere else they go to the public one. An upload
+// URL is for somebody else to use, from wherever they are, so it always
+// names the public host (see PresignPut).
 func New(cfg Config) (*Client, error) {
-	endpoint := cfg.Endpoint
-	switch {
-	case strings.HasPrefix(endpoint, "http://"), strings.HasPrefix(endpoint, "https://"):
-		if cfg.Internal && !strings.Contains(endpoint, "-internal") {
-			return nil, fmt.Errorf("oss: Internal requires the region-shorthand Endpoint (e.g. %q); bake \"-internal\" into the full URL %q instead", "oss-cn-hangzhou", cfg.Endpoint)
-		}
-	case strings.Contains(endpoint, "."):
-		// Full host without a scheme — never re-suffix ".aliyuncs.com".
-		if cfg.Internal && !strings.Contains(endpoint, "-internal") {
-			return nil, fmt.Errorf("oss: Internal requires the region-shorthand Endpoint (e.g. %q); bake \"-internal\" into the host %q instead", "oss-cn-hangzhou", cfg.Endpoint)
-		}
-		endpoint = "https://" + endpoint
-	default:
-		// Region shorthand.
-		if !strings.Contains(endpoint, "-internal") {
-			if cfg.Internal {
-				endpoint += "-internal"
-			} else if r := os.Getenv("FC_REGION"); r != "" && endpoint == "oss-"+r {
-				endpoint += "-internal"
-			}
-		}
-		endpoint = "https://" + endpoint + ".aliyuncs.com"
+	if !regionRegex.MatchString(cfg.Region) || strings.HasPrefix(cfg.Region, "oss-") {
+		return nil, fmt.Errorf("oss: Region %q is not a region id such as %q (without \"oss-\" in front of it)", cfg.Region, "cn-hangzhou")
 	}
-	u, err := url.Parse(endpoint)
-	if err != nil || u.Host == "" {
-		return nil, fmt.Errorf("oss: endpoint %q is not a host or a URL", cfg.Endpoint)
+	c := &Client{region: cfg.Region, accessKey: cfg.AccessKey, secretKey: cfg.SecretKey, http: &http.Client{}}
+	c.host = c.publicHost()
+	if os.Getenv("FC_REGION") == cfg.Region {
+		c.host = "oss-" + cfg.Region + "-internal.aliyuncs.com"
 	}
-	region := cfg.Region
-	if region == "" {
-		// "oss-cn-hangzhou-internal.aliyuncs.com" is in the region "cn-hangzhou".
-		name, _, _ := strings.Cut(u.Hostname(), ".")
-		name, isOSS := strings.CutPrefix(name, "oss-")
-		// "oss-accelerate" is an endpoint of every region and names none.
-		if region = strings.TrimSuffix(name, "-internal"); !isOSS || region == "" || strings.HasPrefix(region, "accelerate") {
-			return nil, fmt.Errorf("oss: the endpoint %q does not name its region; set Region", cfg.Endpoint)
-		}
-	}
-	return &Client{
-		scheme: u.Scheme, host: u.Host,
-		pathStyle: net.ParseIP(u.Hostname()) != nil || u.Hostname() == "localhost",
-		region:    region, accessKey: cfg.AccessKey, secretKey: cfg.SecretKey,
-		http: &http.Client{},
-	}, nil
+	return c, nil
 }
+
+// publicHost is where anyone reaches the region.
+func (c *Client) publicHost() string { return "oss-" + c.region + ".aliyuncs.com" }
 
 // Bucket returns a bucket-scoped storage.Storage, which is also a
 // storage.Presigner, a storage.MetaGetter and a storage.Deleter.
@@ -145,21 +110,18 @@ type bucket struct {
 	name string
 }
 
-// url is the signed URL of one request for the object at path: the bucket in
-// front of the host, as OSS addresses buckets, or in the path when the
-// endpoint is an address.
-func (b *bucket) url(method, path string, headers map[string]string, ttl time.Duration) string {
+// url is the signed URL of one request for the object at path, at host: the
+// bucket in front of the host, as OSS addresses buckets. The host is not
+// part of what is signed, so the same signature holds at either of them.
+func (b *bucket) url(host, method, path string, headers map[string]string, ttl time.Duration) string {
 	q := sign(method, b.name, path, b.c.region, b.c.accessKey, b.c.secretKey, headers, ttl, time.Now())
-	if b.c.pathStyle {
-		return b.c.scheme + "://" + b.c.host + "/" + b.name + "/" + escapePath(path) + "?" + q.Encode()
-	}
-	return b.c.scheme + "://" + b.name + "." + b.c.host + "/" + escapePath(path) + "?" + q.Encode()
+	return "https://" + b.name + "." + host + "/" + escapePath(path) + "?" + q.Encode()
 }
 
 // do sends one request and returns its response when OSS accepted it. What
 // OSS refuses comes back as an *Error.
 func (b *bucket) do(ctx context.Context, method, path string, body []byte) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, method, b.url(method, path, nil, requestTTL), bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, method, b.url(b.c.host, method, path, nil, requestTTL), bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("oss: %s %s: %w", strings.ToLower(method), path, err)
 	}
@@ -258,6 +220,9 @@ func (b *bucket) Delete(ctx context.Context, path string) error {
 // PUT could rewrite the body of a delta the index already references. A
 // client whose upload retry gets 409 FileAlreadyExists should treat it as
 // success (an earlier attempt landed) and proceed to WriteNotify.
+//
+// The URL names the region's public host, whichever host Lake's own
+// requests go to: it is handed to a client, and a client is anywhere.
 func (b *bucket) PresignPut(_ context.Context, path string, opts storage.PresignOptions) (storage.PresignedUpload, error) {
 	ttl := opts.TTL
 	if ttl <= 0 {
@@ -276,5 +241,5 @@ func (b *bucket) PresignPut(_ context.Context, path string, opts storage.Presign
 	for k, v := range opts.UserMetadata {
 		headers[metaPrefix+strings.ToLower(k)] = v
 	}
-	return storage.PresignedUpload{URL: b.url(http.MethodPut, path, headers, ttl), Method: "PUT", Headers: headers}, nil
+	return storage.PresignedUpload{URL: b.url(b.c.publicHost(), http.MethodPut, path, headers, ttl), Method: "PUT", Headers: headers}, nil
 }

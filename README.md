@@ -115,7 +115,7 @@ import (
 func main() {
     // 1. Wire the pieces. There is no global state.
     rdb := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
-    oss, _ := lakeoss.New(lakeoss.Config{Endpoint: "oss-cn-hangzhou", AccessKey: ak, SecretKey: sk})
+    oss, _ := lakeoss.New(lakeoss.Config{Region: "cn-hangzhou", AccessKey: ak, SecretKey: sk})
 
     backends := func(_ storage.Kind, provider, bucket string) (storage.Storage, error) {
         if provider != "oss" {
@@ -242,29 +242,32 @@ Keep the resolver cheap and safe for concurrent use. A Client remembers what
 it resolved, but `NewWriteHandle` calls the resolver for every handle. Build
 SDK clients once, outside the closure, and only look them up inside.
 
-`oss.Config.Endpoint` is a region shorthand (`oss-cn-hangzhou`), a full host
-or a full URL. With the shorthand, `Internal: true` selects the region's
-internal endpoint, and inside Alibaba Cloud Function Compute the backend
-selects it on its own when `FC_REGION` names that region. Presigned URLs then
-carry the internal host too: if uploads come from outside that network, spell
-the public host out (`oss-cn-hangzhou.aliyuncs.com`).
+`oss.Config` is a region and a key pair, nothing else. `Region` is OSS's id
+of the region (`cn-hangzhou`, `ap-southeast-1`): it is what a request is
+signed for, and it is the address too, the bucket in front of
+`oss-{region}.aliyuncs.com`. There is no endpoint to give, so a domain of
+your own, the acceleration endpoint and any other address are not supported.
+
+Which network Lake's own requests take is not a setting either. Inside
+Alibaba Cloud Function Compute, when `FC_REGION` names the same region, they
+go to the region's internal host; everywhere else, to the public one. An
+upload URL always names the public host: it is handed to a client, and a
+client is anywhere.
 
 The backend speaks OSS's HTTP API itself, with the standard library alone: no
 SDK comes with it. Lake makes four kinds of request — a GET, a PUT, a DELETE
 and a URL for a client's upload — and signs all four the same way, with
-OSS's signature version 4 carried in the URL. A signature is for a region.
-It is read from an endpoint of OSS's own; for one that names none, such as a
-domain of your own, say it in `oss.Config.Region`.
+OSS's signature version 4 carried in the URL.
 
 #### Providers kept in Redis
 
-A resolver written by hand, as in Quick Start, puts the endpoint and the keys
+A resolver written by hand, as in Quick Start, puts the region and the keys
 of a provider into every program. `lake.Providers` takes them from one place
 instead, the Redis hash `lake3:providers`: a field is a provider's name, as
 it stands in front of a URI, and its value is the settings to open it with.
 
 ```bash
-redis-cli HSET lake3:providers oss '{"type":"oss","endpoint":"oss-cn-hangzhou","accessKey":"…","secretKey":"…"}'
+redis-cli HSET lake3:providers oss '{"type":"oss","region":"cn-hangzhou","accessKey":"…","secretKey":"…"}'
 ```
 
 ```go
@@ -945,7 +948,7 @@ which is what a delta relies on; it writes one object under `lake-selftest/`
 and deletes it:
 
 ```bash
-LAKE_TEST_OSS_ENDPOINT=oss-cn-hangzhou LAKE_TEST_OSS_BUCKET=my-bucket \
+LAKE_TEST_OSS_REGION=cn-hangzhou LAKE_TEST_OSS_BUCKET=my-bucket \
 LAKE_TEST_OSS_ACCESS_KEY=... LAKE_TEST_OSS_SECRET_KEY=... \
 go test ./storage/oss -run RealBucket -v
 ```

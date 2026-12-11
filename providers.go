@@ -17,8 +17,8 @@ import (
 // oss://bucket/path); its value is the settings to open it with, a JSON
 // object whose "type" names one of types:
 //
-//	oss      {"type":"oss","endpoint":"oss-cn-hangzhou","accessKey":"…","secretKey":"…"}
-//	archive  {"type":"oss","endpoint":"oss-cn-shanghai","accessKey":"…","secretKey":"…"}
+//	oss      {"type":"oss","region":"cn-hangzhou","accessKey":"…","secretKey":"…"}
+//	archive  {"type":"oss","region":"cn-shanghai","accessKey":"…","secretKey":"…"}
 //
 // The returned Resolver works in two stages, by name:
 //

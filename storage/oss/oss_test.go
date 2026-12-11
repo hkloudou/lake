@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -20,7 +21,7 @@ import (
 // and the header must be handed to the client (it is part of the signature).
 // Signing is pure local computation, so this needs no network.
 func TestPresignPut_ForbidsOverwrite(t *testing.T) {
-	c, err := New(Config{Endpoint: "oss-cn-hangzhou", AccessKey: "ak", SecretKey: "sk"})
+	c, err := New(Config{Region: "cn-hangzhou", AccessKey: "ak", SecretKey: "sk"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,7 +38,21 @@ func TestPresignPut_ForbidsOverwrite(t *testing.T) {
 	}
 }
 
-// fakeOSS answers the way OSS does. It checks the signature of every request
+// toFake sends a request to the fake server whatever host it names, and
+// leaves the name in the Host header: that is where OSS, and the fake, read
+// the bucket from.
+type toFake struct{ server *url.URL }
+
+func (f toFake) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Host = r.URL.Host
+	r.URL.Scheme, r.URL.Host = f.server.Scheme, f.server.Host
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+// fakeOSS is a Client of the region "cn-test" whose requests, and those of
+// anyone using its http client, reach a server that answers the way OSS
+// does. It checks the signature of every request
 // first — computed from the request as it arrived, so a request that does
 // not carry what was signed is refused, as OSS refuses it. Then: a PUT is
 // kept, a DELETE of an object is answered, and a GET returns what was put,
@@ -54,7 +69,8 @@ func fakeOSS(t *testing.T) *Client {
 	put := map[string]http.Header{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
-		bucket, key, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+		bucket, _, _ := strings.Cut(r.Host, ".")
+		key, object := strings.TrimPrefix(r.URL.Path, "/"), r.Host+r.URL.Path
 		headers := map[string]string{}
 		for name, values := range r.Header {
 			headers[name] = values[0]
@@ -68,7 +84,7 @@ func fakeOSS(t *testing.T) *Client {
 		mu.Lock()
 		defer mu.Unlock()
 		switch {
-		case r.Method == http.MethodPut && r.Header.Get("x-oss-forbid-overwrite") == "true" && put[r.URL.Path] != nil:
+		case r.Method == http.MethodPut && r.Header.Get("x-oss-forbid-overwrite") == "true" && put[object] != nil:
 			fail(w, http.StatusConflict, "FileAlreadyExists")
 		case r.Method == http.MethodPut:
 			body, _ := io.ReadAll(r.Body)
@@ -78,15 +94,15 @@ func fakeOSS(t *testing.T) *Client {
 					kept[name] = values
 				}
 			}
-			put[r.URL.Path] = kept
-		case r.Method == http.MethodGet && put[r.URL.Path] != nil:
-			for name, values := range put[r.URL.Path] {
+			put[object] = kept
+		case r.Method == http.MethodGet && put[object] != nil:
+			for name, values := range put[object] {
 				if name != "Body" {
 					w.Header()[name] = values
 				}
 			}
-			fmt.Fprint(w, put[r.URL.Path].Get("Body"))
-		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/nobucket/"):
+			fmt.Fprint(w, put[object].Get("Body"))
+		case r.Method == http.MethodDelete && bucket == "nobucket":
 			fail(w, http.StatusNotFound, "NoSuchBucket")
 		case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/denied.dat"):
 			fail(w, http.StatusForbidden, "AccessDenied")
@@ -109,10 +125,15 @@ func fakeOSS(t *testing.T) *Client {
 		}
 	}))
 	t.Cleanup(srv.Close)
-	c, err := New(Config{Endpoint: srv.URL, AccessKey: "ak", SecretKey: "sk", Region: "cn-test"})
+	c, err := New(Config{Region: "cn-test", AccessKey: "ak", SecretKey: "sk"})
 	if err != nil {
 		t.Fatal(err)
 	}
+	server, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.http = &http.Client{Transport: toFake{server}}
 	return c
 }
 
@@ -123,7 +144,8 @@ func fakeOSS(t *testing.T) *Client {
 // refused when a header is missing or changed — which is what makes the
 // metadata of a delta something a client cannot alter.
 func TestRequestsCarryWhatWasSigned(t *testing.T) {
-	ctx, b := context.Background(), fakeOSS(t).Bucket("bkt")
+	c := fakeOSS(t)
+	ctx, b := context.Background(), c.Bucket("bkt")
 
 	if err := b.Put(ctx, "acme/.common/c42/orders/1700000000_5.snap", []byte(`{"doc":1}`)); err != nil {
 		t.Fatalf("Put: %v", err)
@@ -146,7 +168,7 @@ func TestRequestsCarryWhatWasSigned(t *testing.T) {
 		for k, v := range headers {
 			req.Header.Set(k, v)
 		}
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := c.http.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -179,38 +201,32 @@ func TestRequestsCarryWhatWasSigned(t *testing.T) {
 	}
 }
 
-// TestRegion: requests are signed for a region. It is read from an endpoint
-// of OSS's own, internal or not, in any of the three ways to write one; an
-// endpoint that names none needs it said, and what is said wins.
-func TestRegion(t *testing.T) {
-	for endpoint, want := range map[string]string{
-		"oss-cn-hangzhou":                                  "cn-hangzhou",
-		"oss-cn-hangzhou-internal":                         "cn-hangzhou",
-		"oss-cn-shanghai-finance-1.aliyuncs.com":           "cn-shanghai-finance-1",
-		"https://oss-ap-southeast-1-internal.aliyuncs.com": "ap-southeast-1",
+// TestNew_Region: a Client is for one region, named by its id. The id is the
+// address — the bucket in front of oss-{region}.aliyuncs.com, over https —
+// and what a request is signed for. Anything that is not an id is refused,
+// the old way of writing an endpoint above all.
+func TestNew_Region(t *testing.T) {
+	for _, region := range []string{"cn-hangzhou", "ap-southeast-1", "cn-shanghai-finance-1", "us-west-1", "cn-hzjbp"} {
+		c, err := New(Config{Region: region, AccessKey: "ak", SecretKey: "sk"})
+		if err != nil {
+			t.Errorf("region %q: %v", region, err)
+			continue
+		}
+		b := c.Bucket("bkt").(*bucket)
+		if u, want := b.url(c.host, "GET", "a/b.dat", nil, time.Minute), "https://bkt.oss-"+region+".aliyuncs.com/a/b.dat?"; !strings.HasPrefix(u, want) {
+			t.Errorf("region %q: URL %s, want it to begin with %s", region, u, want)
+		} else if !strings.Contains(u, "%2F"+region+"%2Foss%2Faliyun_v4_request") {
+			t.Errorf("region %q: URL %s is not signed for the region", region, u)
+		}
+	}
+	for _, region := range []string{
+		"", "oss-cn-hangzhou", "oss-cn-hangzhou-internal", "oss-cn-hangzhou.aliyuncs.com",
+		"https://oss-cn-hangzhou.aliyuncs.com", "cn-hangzhou.example.com", "127.0.0.1:9000",
+		"CN-Hangzhou", "cn hangzhou", "cn_hangzhou", "cn-hangzhou-", "-cn-hangzhou", "cn--hangzhou", "cn-hangzhou/x",
 	} {
-		c, err := New(Config{Endpoint: endpoint, AccessKey: "ak", SecretKey: "sk"})
-		if err != nil || c.region != want {
-			t.Errorf("endpoint %q: region %q, %v; want %q", endpoint, c.region, err, want)
+		if c, err := New(Config{Region: region, AccessKey: "ak", SecretKey: "sk"}); err == nil {
+			t.Errorf("region %q was accepted: host %s", region, c.host)
 		}
-	}
-	for _, endpoint := range []string{"https://files.example.com", "http://127.0.0.1:9000", "oss-accelerate.aliyuncs.com"} {
-		if c, err := New(Config{Endpoint: endpoint, AccessKey: "ak", SecretKey: "sk"}); err == nil {
-			t.Errorf("endpoint %q: region %q without being told one", endpoint, c.region)
-		}
-		c, err := New(Config{Endpoint: endpoint, AccessKey: "ak", SecretKey: "sk", Region: "cn-beijing"})
-		if err != nil || c.region != "cn-beijing" {
-			t.Errorf("endpoint %q with a region said: %q, %v", endpoint, c.region, err)
-		}
-	}
-	// A bucket is in front of a host that is a name, and in the path of one that is an address.
-	named, _ := New(Config{Endpoint: "oss-cn-hangzhou", AccessKey: "ak", SecretKey: "sk"})
-	local, _ := New(Config{Endpoint: "http://127.0.0.1:9000", AccessKey: "ak", SecretKey: "sk", Region: "cn-test"})
-	if u := named.Bucket("bkt").(*bucket).url("GET", "a/b.dat", nil, time.Minute); !strings.HasPrefix(u, "https://bkt.oss-cn-hangzhou.aliyuncs.com/a/b.dat?") {
-		t.Errorf("URL = %s", u)
-	}
-	if u := local.Bucket("bkt").(*bucket).url("GET", "a/b.dat", nil, time.Minute); !strings.HasPrefix(u, "http://127.0.0.1:9000/bkt/a/b.dat?") {
-		t.Errorf("URL = %s", u)
 	}
 }
 
@@ -269,7 +285,7 @@ func TestGetWithMeta(t *testing.T) {
 // that OSS itself stores what a presigned upload was signed with and hands
 // it back with the body. It runs only when pointed at a real bucket:
 //
-//	LAKE_TEST_OSS_ENDPOINT=oss-cn-hangzhou LAKE_TEST_OSS_BUCKET=my-bucket \
+//	LAKE_TEST_OSS_REGION=cn-hangzhou LAKE_TEST_OSS_BUCKET=my-bucket \
 //	LAKE_TEST_OSS_ACCESS_KEY=... LAKE_TEST_OSS_SECRET_KEY=... \
 //	go test ./storage/oss -run RealBucket -v
 //
@@ -277,13 +293,13 @@ func TestGetWithMeta(t *testing.T) {
 // credentials need to put, get and delete objects.
 func TestRealBucket_AnUploadKeepsItsMetadata(t *testing.T) {
 	cfg := Config{
-		Endpoint:  os.Getenv("LAKE_TEST_OSS_ENDPOINT"),
+		Region:    os.Getenv("LAKE_TEST_OSS_REGION"),
 		AccessKey: os.Getenv("LAKE_TEST_OSS_ACCESS_KEY"),
 		SecretKey: os.Getenv("LAKE_TEST_OSS_SECRET_KEY"),
 	}
 	bucketName := os.Getenv("LAKE_TEST_OSS_BUCKET")
-	if cfg.Endpoint == "" || cfg.AccessKey == "" || cfg.SecretKey == "" || bucketName == "" {
-		t.Skip("set LAKE_TEST_OSS_ENDPOINT, LAKE_TEST_OSS_BUCKET, LAKE_TEST_OSS_ACCESS_KEY and LAKE_TEST_OSS_SECRET_KEY to run against a real bucket")
+	if cfg.Region == "" || cfg.AccessKey == "" || cfg.SecretKey == "" || bucketName == "" {
+		t.Skip("set LAKE_TEST_OSS_REGION, LAKE_TEST_OSS_BUCKET, LAKE_TEST_OSS_ACCESS_KEY and LAKE_TEST_OSS_SECRET_KEY to run against a real bucket")
 	}
 	c, err := New(cfg)
 	if err != nil {
@@ -357,46 +373,78 @@ func TestRealBucket_AnUploadKeepsItsMetadata(t *testing.T) {
 	}
 }
 
-// TestEndpoint_InsideFunctionCompute: FC_REGION names the region a function
-// runs in, and a shorthand endpoint of that same region is reached over the
-// internal network without being told to. A region whose name merely begins
-// with it is another region, and stays on the public endpoint.
-func TestEndpoint_InsideFunctionCompute(t *testing.T) {
-	t.Setenv("FC_REGION", "cn-shanghai")
-	host := func(endpoint string) string {
+// TestNew_InsideFunctionCompute: which network Lake's own requests take is
+// not a setting. FC_REGION names the region a function runs in; a Client of
+// that same region sends its requests to the region's internal host, and one
+// of any other region — one whose name merely begins with it included — to
+// the public host. An upload URL is for a client, who is anywhere, so it
+// names the public host either way.
+func TestNew_InsideFunctionCompute(t *testing.T) {
+	ctx := context.Background()
+	requestsOf := func(region string) (own []string, upload string) {
 		t.Helper()
-		c, err := New(Config{Endpoint: endpoint, AccessKey: "ak", SecretKey: "sk"})
+		c, err := New(Config{Region: region, AccessKey: "ak", SecretKey: "sk"})
 		if err != nil {
 			t.Fatal(err)
 		}
-		up, err := c.Bucket("bkt").(storage.Presigner).PresignPut(context.Background(), "users/x.dat", storage.PresignOptions{})
+		c.http = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+			own = append(own, r.URL.Scheme+"://"+r.URL.Host)
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+		})}
+		b := c.Bucket("bkt")
+		if _, err := b.Get(ctx, "users/x.dat"); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Put(ctx, "users/x.snap", []byte(`{}`)); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.(storage.Deleter).Delete(ctx, "users/x.dat"); err != nil {
+			t.Fatal(err)
+		}
+		up, err := b.(storage.Presigner).PresignPut(ctx, "users/x.dat", storage.PresignOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		return up.URL
+		return own, up.URL
 	}
-	for endpoint, want := range map[string]string{
-		"oss-cn-shanghai":           "bkt.oss-cn-shanghai-internal.aliyuncs.com",
-		"oss-cn-shanghai-finance-1": "bkt.oss-cn-shanghai-finance-1.aliyuncs.com",
-		"oss-cn-hangzhou":           "bkt.oss-cn-hangzhou.aliyuncs.com",
-		"oss-cn-shanghai-internal":  "bkt.oss-cn-shanghai-internal.aliyuncs.com",
-	} {
-		if got := host(endpoint); !strings.Contains(got, "//"+want+"/") {
-			t.Errorf("endpoint %q: upload URL %s, want the host %s", endpoint, got, want)
+	check := func(where, region, ownHost string) {
+		t.Helper()
+		own, upload := requestsOf(region)
+		for _, got := range own {
+			if got != "https://bkt."+ownHost {
+				t.Errorf("%s, region %s: a request of Lake's own went to %s, want %s", where, region, got, ownHost)
+			}
+		}
+		if len(own) != 3 {
+			t.Errorf("%s, region %s: %d requests, want 3", where, region, len(own))
+		}
+		if want := "https://bkt.oss-" + region + ".aliyuncs.com/users/x.dat?"; !strings.HasPrefix(upload, want) {
+			t.Errorf("%s, region %s: upload URL %s, want it to begin with %s", where, region, upload, want)
 		}
 	}
+
+	check("outside Function Compute", "cn-shanghai", "oss-cn-shanghai.aliyuncs.com")
+
+	t.Setenv("FC_REGION", "cn-shanghai")
+	check("in a function of cn-shanghai", "cn-shanghai", "oss-cn-shanghai-internal.aliyuncs.com")
+	check("in a function of cn-shanghai", "cn-shanghai-finance-1", "oss-cn-shanghai-finance-1.aliyuncs.com")
+	check("in a function of cn-shanghai", "cn-hangzhou", "oss-cn-hangzhou.aliyuncs.com")
 }
 
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
 // TestType: the settings kept in Redis for an OSS provider are a Config as
-// JSON. Type opens them into a client whose buckets presign against the
-// endpoint they name; settings without an endpoint or a key are refused, and
-// no error repeats a key.
+// JSON. Type opens them into a client whose buckets presign for the region
+// they name; settings without a region or a key, or with what is not a
+// region id, are refused, and no error repeats a key.
 func TestType(t *testing.T) {
 	const secret = "TOP-SECRET-KEY"
 	if Type.Name != "oss" {
 		t.Fatalf("Type.Name = %q", Type.Name)
 	}
-	bucket, err := Type.Open([]byte(`{"type":"oss","endpoint":"oss-cn-hangzhou","accessKey":"ak","secretKey":"` + secret + `"}`))
+	bucket, err := Type.Open([]byte(`{"type":"oss","region":"cn-hangzhou","accessKey":"ak","secretKey":"` + secret + `"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -407,20 +455,14 @@ func TestType(t *testing.T) {
 	if _, ok := bucket("bkt").(storage.MetaGetter); !ok {
 		t.Fatal("a bucket opened from settings cannot hold deltas")
 	}
-	internal, err := Type.Open([]byte(`{"type":"oss","endpoint":"oss-cn-hangzhou","accessKey":"ak","secretKey":"sk","internal":true}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if up, _ := internal("bkt").(storage.Presigner).PresignPut(context.Background(), "x.dat", storage.PresignOptions{}); !strings.Contains(up.URL, "oss-cn-hangzhou-internal.aliyuncs.com") {
-		t.Fatalf("internal: presigned URL = %s", up.URL)
-	}
-
 	for name, settings := range map[string]string{
-		"no endpoint":  `{"type":"oss","accessKey":"ak","secretKey":"` + secret + `"}`,
-		"no accessKey": `{"type":"oss","endpoint":"oss-cn-hangzhou","secretKey":"` + secret + `"}`,
-		"no secretKey": `{"type":"oss","endpoint":"oss-cn-hangzhou","accessKey":"ak"}`,
-		"not JSON":     `{"type":"oss","secretKey":"` + secret,
-		"wrong shape":  `{"type":"oss","endpoint":7,"secretKey":"` + secret + `"}`,
+		"no region":           `{"type":"oss","accessKey":"ak","secretKey":"` + secret + `"}`,
+		"an endpoint instead": `{"type":"oss","endpoint":"oss-cn-hangzhou","accessKey":"ak","secretKey":"` + secret + `"}`,
+		"not a region id":     `{"type":"oss","region":"oss-cn-hangzhou","accessKey":"ak","secretKey":"` + secret + `"}`,
+		"no accessKey":        `{"type":"oss","region":"cn-hangzhou","secretKey":"` + secret + `"}`,
+		"no secretKey":        `{"type":"oss","region":"cn-hangzhou","accessKey":"ak"}`,
+		"not JSON":            `{"type":"oss","secretKey":"` + secret,
+		"wrong shape":         `{"type":"oss","region":7,"secretKey":"` + secret + `"}`,
 	} {
 		if _, err := Type.Open([]byte(settings)); err == nil || strings.Contains(err.Error(), secret) {
 			t.Errorf("%s: Open = %v; want an error that does not repeat the key", name, err)
