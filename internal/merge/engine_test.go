@@ -62,6 +62,31 @@ func TestMerge_Replace(t *testing.T) {
 	}
 }
 
+// TestMerge_SlashIsTheOnlySeparator: a path is split at "/" and nowhere
+// else, so a "." or a "-" is part of a key. "/a.b" is the member named "a.b"
+// and "/a/b" is the member "b" of the member "a": two different places, and
+// a write to one leaves the other alone.
+func TestMerge_SlashIsTheOnlySeparator(t *testing.T) {
+	const base = `{"a":{"b":1},"a.b":{"old":true}}`
+	for _, tt := range []struct {
+		name  string
+		write index.DeltaInfo
+		want  string
+	}{
+		{"a replace at /a/b", replace("/a/b", `9`), `{"a":{"b":9},"a.b":{"old":true}}`},
+		{"a replace at /a.b", replace("/a.b", `9`), `{"a":{"b":1},"a.b":9}`},
+		{"a patch at /a/b", patch("/a/b", `{"x":1}`), `{"a":{"b":{"x":1}},"a.b":{"old":true}}`},
+		{"a patch at /a.b", patch("/a.b", `{"x":1}`), `{"a":{"b":1},"a.b":{"old":true,"x":1}}`},
+		{"below a key with a dot", replace("/a.b/c.d", `9`), `{"a":{"b":1},"a.b":{"old":true,"c.d":9}}`},
+		{"a key with a dot that is not there", replace("/v1.2", `9`), `{"a":{"b":1},"a.b":{"old":true},"v1.2":9}`},
+		{"a key with a hyphen", replace("/a-b", `9`), `{"a":{"b":1},"a.b":{"old":true},"a-b":9}`},
+	} {
+		if got := merged(t, base, tt.write); got != tt.want {
+			t.Errorf("%s: got %s, want %s", tt.name, got, tt.want)
+		}
+	}
+}
+
 // TestMerge_WhatIsInTheWayBecomesAnObject: a write below a value that is not
 // an object replaces that value by an object, whatever it was, and so does a
 // write into a document that is not one. Every such sequence is made of
@@ -250,6 +275,8 @@ func TestKeysOf(t *testing.T) {
 		"/a/b/c/d/e":        {"a", "b", "c", "d", "e"},
 		"/_private/$config": {"_private", "$config"},
 		"/user123/item456":  {"user123", "item456"},
+		"/a.b":              {"a.b"},
+		"/a.b/c-d":          {"a.b", "c-d"},
 	} {
 		if got := keysOf(path); !reflect.DeepEqual(got, want) {
 			t.Errorf("keysOf(%q) = %q, want %q", path, got, want)

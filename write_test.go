@@ -51,6 +51,35 @@ func TestWriteReadRoundTrip(t *testing.T) {
 // TestNewWriteHandle_RejectsInvalidMergeType: the merge type is signed into
 // the upload and read back from the object, so the one place it is checked
 // is where the handle is minted — before anything is resolved or signed.
+// TestWrite_SlashIsTheOnlySeparatorOfAPath goes the whole way — handle,
+// upload, notify, read — with paths that differ only in "." against "/":
+// "/a.b" is the member named "a.b" and "/a/b" is the member "b" of "a", and
+// each write lands in its own place. A segment that starts with a digit is
+// refused when the handle is asked for: a path never addresses an element of
+// an array, and "/items/0" would read as if it did.
+func TestWrite_SlashIsTheOnlySeparatorOfAPath(t *testing.T) {
+	c, store, ctx := newMemClient(t)
+	writeDelta(t, c, store, "doc", "/", MergeTypeReplace, `{"items":[7,8]}`)
+	writeDelta(t, c, store, "doc", "/a/b", MergeTypeReplace, `1`)
+	writeDelta(t, c, store, "doc", "/a.b", MergeTypeReplace, `2`)
+	writeDelta(t, c, store, "doc", "/a-b", MergeTypeRFC7396, `{"v1.2":3}`)
+	writeDelta(t, c, store, "doc", "/a.b", MergeTypeRFC7396, `{"x":4}`)
+
+	got, err := ReadString(ctx, c.List(ctx, "doc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"items":[7,8],"a":{"b":1},"a.b":{"x":4},"a-b":{"v1.2":3}}`; got != want {
+		t.Fatalf("doc = %s, want %s", got, want)
+	}
+
+	for _, path := range []string{"/items/0", "/0", "/1.2", "/a/-b", "/.a", "/a~b", "/a b"} {
+		if _, err := beginWrite(c, WriteRequest{Catalog: "doc", Path: path, MergeType: MergeTypeReplace, Provider: "mem", Bucket: "data"}); err == nil {
+			t.Errorf("a handle was issued for the path %q", path)
+		}
+	}
+}
+
 func TestNewWriteHandle_RejectsInvalidMergeType(t *testing.T) {
 	for _, mt := range []MergeType{0, 3, -1} { // 0 is a request that set no type
 		_, err := NewWriteHandle(context.Background(), WriteRequest{

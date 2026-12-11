@@ -746,7 +746,13 @@ independently. There is no relation between `a` and `a/b`.
 ### Field paths
 
 - Start with `/`, do not end with `/`; `/` alone is the whole document.
-- A segment is `[a-zA-Z_$][a-zA-Z0-9_$]*`: no leading digit, no `.`, no `-`.
+- A segment is `[a-zA-Z_$][a-zA-Z0-9_$.-]*`: a letter, `_` or `$`, then
+  letters, digits, `_`, `$`, `.` and `-`.
+- `/` is the only separator. `/a.b` is the member named `a.b`; `/a/b` is the
+  member `b` of the member `a`. They are two different places, as in a JSON
+  Pointer (RFC 6901).
+- No segment starts with a digit: a path never addresses an element of an
+  array, and `/items/0` would read as if it did.
 - At most 512 bytes.
 
 ### Object paths
@@ -874,7 +880,8 @@ belong to the design as a whole.
   range read, no streaming, and a snapshot uploads all of it. Split a large
   entity into several catalogs.
 - **Field paths address object members only.** No array element, and no key
-  with a `.`, a `-` or a leading digit: write its parent instead.
+  that starts with a digit or has a character other than letters, digits,
+  `_`, `$`, `.` and `-`: write its parent instead.
 - **Objects are not looked at when committed.** `WriteNotify` neither
   fetches the object nor checks that it exists. An invalid, empty or missing
   body fails every read of the catalog until `RemoveDelta`. A write under

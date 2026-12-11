@@ -17,10 +17,16 @@ const (
 )
 
 var (
-	// Field path: starts with "/", no trailing "/", segments follow JS
-	// variable naming. "/" is the only separator: a path is the keys it
-	// walks, split there, and no key ever needs escaping.
-	fieldPathRegex = regexp.MustCompile(`^/([a-zA-Z_$][a-zA-Z0-9_$]*(/[a-zA-Z_$][a-zA-Z0-9_$]*)*)?$`)
+	// Field path: starts with "/", no trailing "/". A segment starts with a
+	// letter, "_" or "$" and goes on with letters, digits, "_", "$", "." and
+	// "-". "/" is the only separator: a path is the keys it walks, split
+	// there, and no key ever needs escaping. So "/a.b" is the member named
+	// "a.b" and "/a/b" is the member "b" of the member "a", as in a JSON
+	// Pointer (RFC 6901), where a "." is a character like any other.
+	//
+	// No segment starts with a digit: a path never addresses an element of
+	// an array, and "/items/0" would read as if it did.
+	fieldPathRegex = regexp.MustCompile(`^/([a-zA-Z_$][a-zA-Z0-9_$.\-]*(/[a-zA-Z_$][a-zA-Z0-9_$.\-]*)*)?$`)
 	// Catalog (and sample indicator): segments joined by single "/". A
 	// segment is ASCII letters, digits, "_" and "-", starting with a letter,
 	// a digit or "_"; it may carry one "." in front (".common", ".system").
@@ -42,7 +48,7 @@ func ValidateFieldPath(path string) error {
 		return fmt.Errorf("invalid field path: %d bytes exceeds the %d-byte limit", len(path), MaxFieldPathLen)
 	}
 	if !fieldPathRegex.MatchString(path) {
-		return fmt.Errorf("invalid field path %q: start with /, no trailing /, segments [a-zA-Z_$][a-zA-Z0-9_$]* (no dots)", path)
+		return fmt.Errorf("invalid field path %q: start with /, no trailing /, segments [a-zA-Z_$][a-zA-Z0-9_$.-]*", path)
 	}
 	return nil
 }
