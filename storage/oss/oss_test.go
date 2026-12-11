@@ -249,3 +249,44 @@ func TestEndpoint_InsideFunctionCompute(t *testing.T) {
 		}
 	}
 }
+
+// TestType: the settings kept in Redis for an OSS provider are a Config as
+// JSON. Type opens them into a client whose buckets presign against the
+// endpoint they name; settings without an endpoint or a key are refused, and
+// no error repeats a key.
+func TestType(t *testing.T) {
+	const secret = "TOP-SECRET-KEY"
+	if Type.Name != "oss" {
+		t.Fatalf("Type.Name = %q", Type.Name)
+	}
+	bucket, err := Type.Open([]byte(`{"type":"oss","endpoint":"oss-cn-hangzhou","accessKey":"ak","secretKey":"` + secret + `"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	up, err := bucket("bkt").(storage.Presigner).PresignPut(context.Background(), "users/x.dat", storage.PresignOptions{})
+	if err != nil || !strings.Contains(up.URL, "//bkt.oss-cn-hangzhou.aliyuncs.com/") {
+		t.Fatalf("presigned URL = %s, %v", up.URL, err)
+	}
+	if _, ok := bucket("bkt").(storage.MetaGetter); !ok {
+		t.Fatal("a bucket opened from settings cannot hold deltas")
+	}
+	internal, err := Type.Open([]byte(`{"type":"oss","endpoint":"oss-cn-hangzhou","accessKey":"ak","secretKey":"sk","internal":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if up, _ := internal("bkt").(storage.Presigner).PresignPut(context.Background(), "x.dat", storage.PresignOptions{}); !strings.Contains(up.URL, "oss-cn-hangzhou-internal.aliyuncs.com") {
+		t.Fatalf("internal: presigned URL = %s", up.URL)
+	}
+
+	for name, settings := range map[string]string{
+		"no endpoint":  `{"type":"oss","accessKey":"ak","secretKey":"` + secret + `"}`,
+		"no accessKey": `{"type":"oss","endpoint":"oss-cn-hangzhou","secretKey":"` + secret + `"}`,
+		"no secretKey": `{"type":"oss","endpoint":"oss-cn-hangzhou","accessKey":"ak"}`,
+		"not JSON":     `{"type":"oss","secretKey":"` + secret,
+		"wrong shape":  `{"type":"oss","endpoint":7,"secretKey":"` + secret + `"}`,
+	} {
+		if _, err := Type.Open([]byte(settings)); err == nil || strings.Contains(err.Error(), secret) {
+			t.Errorf("%s: Open = %v; want an error that does not repeat the key", name, err)
+		}
+	}
+}

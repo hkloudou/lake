@@ -93,6 +93,19 @@ func (k Kind) String() string {
 // (the oss / mem backends and cached.Resolver all behave this way).
 type Resolver func(kind Kind, provider, bucket string) (Storage, error)
 
+// ProviderType is one kind of storage that can be opened from settings kept
+// in Redis (see lake.Providers). A backend package that can be opened this
+// way exports one, and none of them is special: lake.Providers is given the
+// types a program supports and picks by Name.
+type ProviderType struct {
+	// Name is the "type" a provider's settings name, such as "oss".
+	Name string
+	// Open builds a provider from its settings — the JSON kept for it, which
+	// also holds the "type" — and returns what hands out its buckets. It is
+	// called once, when the settings are read.
+	Open func(settings []byte) (func(bucket string) Storage, error)
+}
+
 // PresignOptions tunes the signed PUT.
 type PresignOptions struct {
 	TTL          time.Duration     // signature validity

@@ -113,7 +113,7 @@ import (
 )
 
 func main() {
-    // 1. Wire the pieces. There is no global state and no setting in Redis.
+    // 1. Wire the pieces. There is no global state.
     rdb := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
     oss, _ := lakeoss.New(lakeoss.Config{Endpoint: "oss-cn-hangzhou", AccessKey: ak, SecretKey: sk})
 
@@ -248,6 +248,53 @@ internal endpoint, and inside Alibaba Cloud Function Compute the backend
 selects it on its own when `FC_REGION` names that region. Presigned URLs then
 carry the internal host too: if uploads come from outside that network, spell
 the public host out (`oss-cn-hangzhou.aliyuncs.com`).
+
+#### Providers kept in Redis
+
+A resolver written by hand, as in Quick Start, puts the endpoint and the keys
+of a provider into every program. `lake.Providers` takes them from one place
+instead, the Redis hash `lake3:providers`: a field is a provider's name, as
+it stands in front of a URI, and its value is the settings to open it with.
+
+```bash
+redis-cli HSET lake3:providers oss '{"type":"oss","endpoint":"oss-cn-hangzhou","accessKey":"…","secretKey":"…"}'
+```
+
+```go
+// custom: the providers of this machine alone (a directory, a store in memory).
+custom := func(_ storage.Kind, provider, bucket string) (storage.Storage, error) {
+    if provider == "file" {
+        return files.Bucket(bucket), nil
+    }
+    return nil, fmt.Errorf("unknown provider %q", provider)
+}
+
+resolve, err := lake.Providers(ctx, rdb, custom, lakeoss.Type)
+client := lake.New(rdb, resolve, lake.WithSnapTarget("oss", "snaps"))
+```
+
+The resolver it returns works in two stages, by name:
+
+1. **A name in the hash is opened from its settings**, by the type its
+   `"type"` names. The custom resolver is not asked, so what a name means is
+   said in one place and no program can point it elsewhere.
+2. **Any other name goes to the custom resolver**: what belongs to one
+   machine and has no place in settings all share. Pass `nil` to have none.
+
+- A provider that is in the hash and cannot be opened is an error, and never
+  falls through to the custom resolver: bad settings must not send a write
+  somewhere else. Settings that are not JSON, name no type, or that their
+  type cannot open fail `Providers` itself.
+- The types a program supports are the ones it lists: `lakeoss.Type` today,
+  any `storage.ProviderType` of your own beside it. Settings of a type it
+  did not list are another program's, and are an error only when that
+  provider is asked for.
+- The hash is read once, when `Providers` is called. Changed settings take
+  effect in programs started after the change.
+- Whoever can read this Redis can read the settings, keys included. It is
+  already trusted with the index; give the keys no more reach than the
+  buckets need.
+- A cache goes around the result: `cached.Resolver(resolve, policy)`.
 
 #### Caching
 
@@ -740,6 +787,10 @@ lake3:seq:{catalog}  String  the tsSeq allocator: the last one issued (7-day TTL
 lake3:m:{indicator}  Hash    the sample memo: field = the key as JSON
   value   = {"v": version, "d": data}
   version = "{catalog}@{newest tsSeq}" of every input, comma-joined
+
+lake3:providers      Hash    provider settings, if lake.Providers is used
+  field = the provider's name; value = {"type": …, and what that type needs}
+  Written by you, read by Lake once at start. Never written by Lake.
 ```
 
 ### Events
@@ -868,7 +919,8 @@ repopulate.
 
 - **Module path** `…/lake/v2` → `…/lake/v3`.
 - **Construction**: `NewLake(metaUrl, opts)` and the Redis `lake.setting` →
-  `New(rdb, resolve, opts)`.
+  `New(rdb, resolve, opts)`. Settings in Redis are optional now, and hold
+  providers only: see `lake.Providers`.
 - **Writes**: `Write(body)` → `NewWriteHandle`, your own PUT, `WriteNotify`.
   `WriteRequest` gains `Provider` and `Bucket`.
 - **Removed**: RFC 6902, `WriteRequest.Meta`, the File API, `AllSnaps` (use

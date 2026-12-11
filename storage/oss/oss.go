@@ -11,6 +11,7 @@ package oss
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -26,11 +27,30 @@ import (
 
 // Config holds OSS connection settings.
 type Config struct {
-	Endpoint  string // e.g. "oss-cn-hangzhou" or a full https URL
-	AccessKey string
-	SecretKey string
-	Internal  bool // append "-internal" to a region-shorthand endpoint (the region's internal network)
+	Endpoint  string `json:"endpoint"` // e.g. "oss-cn-hangzhou" or a full https URL
+	AccessKey string `json:"accessKey"`
+	SecretKey string `json:"secretKey"`
+	Internal  bool   `json:"internal"` // append "-internal" to a region-shorthand endpoint (the region's internal network)
 }
+
+// Type opens an OSS provider from settings kept in Redis (lake.Providers):
+// a Config as JSON, next to the "type" that names this backend.
+//
+//	{"type":"oss","endpoint":"oss-cn-hangzhou","accessKey":"…","secretKey":"…"}
+var Type = storage.ProviderType{Name: "oss", Open: func(settings []byte) (func(bucket string) storage.Storage, error) {
+	var cfg Config
+	if err := json.Unmarshal(settings, &cfg); err != nil {
+		return nil, fmt.Errorf("oss: settings: %w", err)
+	}
+	if cfg.Endpoint == "" || cfg.AccessKey == "" || cfg.SecretKey == "" {
+		return nil, errors.New("oss: settings need an endpoint, an accessKey and a secretKey")
+	}
+	c, err := New(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return c.Bucket, nil
+}}
 
 // Client is an endpoint+credential-scoped OSS handle that vends buckets.
 type Client struct {
