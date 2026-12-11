@@ -715,6 +715,11 @@ credentials need permission to delete.
   objects of a catalog removed with `DeleteCatalog`, uploads that were never
   notified, and a snapshot object whose save was never recorded. Nothing in
   the index names them.
+- *One run may leave a superseded snapshot for the next* (known and
+  accepted). Entries are read 1000 at a time, each page after the last
+  score of the one before. Two records of one stop — saved by two processes
+  to two places — share a score, and when a page ends between them the
+  second is collected by the next run. Nothing that should stay is deleted.
 
 **Running it.** A nightly pass over every catalog that has a snapshot:
 

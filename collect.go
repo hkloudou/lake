@@ -141,6 +141,17 @@ type deadPager func(ctx context.Context, catalog string, keep int, window time.D
 // eachDeadPage hands fn one page after another of what next finds dead,
 // until a page comes back short. Every page is an observation of its own:
 // the line it was read under is the one of that moment.
+//
+// Known and accepted, not a bug: the next page starts after the last score
+// of this one, and two snapshot records can share a score (one stop, saved
+// by two processes to two places). When a page ends between the two, this
+// run does not reach the second. Nothing that should stay is deleted; the
+// record is only left dead a while longer, and the next Collect, which
+// starts from the lowest score, deletes it. Delta scores are unique, so
+// deltas are never left this way. Closing the gap would take a cursor of
+// score and member, or a page that grows past its size, for a case that
+// needs such a pair to straddle exactly the collectPage-th entry; it was
+// weighed and declined.
 func eachDeadPage(ctx context.Context, catalog string, keep int, window time.Duration, next deadPager, fn func(index.Dead) error) error {
 	for after := 0.0; ; {
 		page, err := next(ctx, catalog, keep, window, after, collectPage)
