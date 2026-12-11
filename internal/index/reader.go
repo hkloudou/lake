@@ -189,7 +189,11 @@ func (x *Index) dead(ctx context.Context, catalog, pageKey string, keep int, win
 // whole second, so the window is too; a fraction rounds up, never down: the
 // window kept is at least the one asked for.
 func windowSeconds(window time.Duration) int64 {
-	return int64((window + time.Second - 1) / time.Second)
+	seconds := int64(window / time.Second)
+	if window%time.Second > 0 {
+		seconds++
+	}
+	return seconds
 }
 
 // eachScored walks a WITHSCORES reply: member, score, member, score, ...

@@ -433,6 +433,33 @@ func TestCollect_TheLineIsATsSeq(t *testing.T) {
 	}
 }
 
+// TestCollect_MaximumWindow: the largest duration keeps all of this history;
+// rounding it to seconds must not turn it into a negative retention window.
+func TestCollect_MaximumWindow(t *testing.T) {
+	c, store, ctx := newMemClient(t)
+	h := newHistory(t, c, store)
+	delta := h.delta("users", "data", 3*day)
+	older := h.snap("users", 2*day, 2, `{"k1":1}`, true)
+	newest := h.snap("users", day, 3, `{"k1":1}`, true)
+	keep := Keep{Snaps: 1, Window: time.Duration(math.MaxInt64)}
+
+	list, err := c.Collectable(ctx, "users", keep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if list.Line != (TimeSeqID{}) || len(list.Deltas)+len(list.Snaps) != 0 {
+		t.Errorf("maximum window marked history dead: %+v", list)
+	}
+	if res, err := c.Collect(ctx, "users", keep); err != nil || res != (Collected{}) {
+		t.Errorf("Collect with maximum window = %+v, %v; want nothing collected", res, err)
+	}
+	for _, uri := range []string{delta, older, newest} {
+		if !exists(store, uri) {
+			t.Errorf("maximum window deleted %s", uri)
+		}
+	}
+}
+
 // TestCollect_AWindowOfAMinute: the window is how far back from now nothing
 // is collected, by the clock of Redis, and it may be short. The line is the
 // newest snapshot that stops more than a minute back; what lies before it

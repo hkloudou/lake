@@ -3,6 +3,7 @@ package index
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -132,13 +133,16 @@ func TestIterateSnapsEarlyStop(t *testing.T) {
 // than the one asked for.
 func TestWindowSeconds(t *testing.T) {
 	for window, want := range map[time.Duration]int64{
-		time.Second:                      1,
-		time.Second + 1:                  2,
-		1900 * time.Millisecond:          2,
-		2 * time.Second:                  2,
-		time.Minute:                      60,
-		7 * 24 * time.Hour:               604800,
-		7*24*time.Hour + time.Nanosecond: 604801,
+		time.Second:                                1,
+		time.Second + 1:                            2,
+		1900 * time.Millisecond:                    2,
+		2 * time.Second:                            2,
+		time.Minute:                                60,
+		7 * 24 * time.Hour:                         604800,
+		7*24*time.Hour + time.Nanosecond:           604801,
+		time.Duration(math.MaxInt64):               9223372037,
+		time.Duration(math.MaxInt64) - time.Second: 9223372036,
+		9223372036 * time.Second:                   9223372036,
 	} {
 		if got := windowSeconds(window); got != want {
 			t.Errorf("windowSeconds(%v) = %d, want %d", window, got, want)
