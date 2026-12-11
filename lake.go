@@ -17,8 +17,7 @@ import (
 // Lake core never imports a cloud SDK; it only calls the Storage the Resolver
 // returns. A Client has no background goroutines and nothing to close.
 type Client struct {
-	rdb       *redis.Client // index Redis (durable)
-	idx       *index.Index
+	idx       *index.Index  // the index, in the durable Redis
 	sampleRdb *redis.Client // sample memo hashes; defaults to the index Redis
 	resolve   storage.Resolver
 
@@ -67,7 +66,6 @@ func newClient(prefix string, rdb *redis.Client, resolve storage.Resolver, opts 
 		fn(o)
 	}
 	return &Client{
-		rdb:           rdb,
 		idx:           index.New(rdb, prefix),
 		sampleRdb:     o.sampleRdb,
 		resolve:       resolve,

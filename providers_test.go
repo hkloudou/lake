@@ -195,7 +195,7 @@ func TestProviders_AWholeWriteAndRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := newClient(prefix, rdb, resolve, WithSnapTarget("cold", "snaps"))
+	c := testClient(prefix, rdb, resolve, WithSnapTarget("cold", "snaps"))
 
 	h, err := NewWriteHandle(ctx, WriteRequest{
 		Catalog: "acme/c42/orders", Path: "/", MergeType: MergeTypeRFC7396, Provider: "hot", Bucket: "data",

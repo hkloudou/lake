@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -60,6 +61,37 @@ func liveSnap(ctx context.Context, c *Client, catalog string) (*SnapInfo, error)
 	return l.Snap, l.Err
 }
 
+// A test that reaches into Redis itself — to plant a record, or to look at
+// the keys a call left — needs the Redis and the key prefix its Client was
+// built with. A Client keeps neither where a test could read it, so
+// testClient, which every test builds its Client with, remembers them.
+var builtWith sync.Map // *Client -> builtAt
+
+type builtAt struct {
+	rdb    *redis.Client
+	prefix string
+}
+
+// testClient is newClient, remembered for redisOf and keyOf.
+func testClient(prefix string, rdb *redis.Client, resolve storage.Resolver, opts ...func(*option)) *Client {
+	c := newClient(prefix, rdb, resolve, opts...)
+	builtWith.Store(c, builtAt{rdb, prefix})
+	return c
+}
+
+// redisOf is the index Redis of a Client that testClient built.
+func redisOf(c *Client) *redis.Client {
+	at, _ := builtWith.Load(c)
+	return at.(builtAt).rdb
+}
+
+// keyOf is the Redis key of that Client which ends in suffix:
+// keyOf(c, ":d:users") is the delta log of the catalog "users".
+func keyOf(c *Client, suffix string) string {
+	at, _ := builtWith.Load(c)
+	return at.(builtAt).prefix + suffix
+}
+
 // newMemClient wires a Client against the test Redis (DB 13, under a key
 // prefix of its own that is cleaned up afterwards) and one in-memory store.
 func newMemClient(t testing.TB, opts ...func(*option)) (*Client, *mem.Store, context.Context) {
@@ -68,7 +100,7 @@ func newMemClient(t testing.TB, opts ...func(*option)) (*Client, *mem.Store, con
 	prefix := testPrefix(t)
 	cleanupKeys(t, rdb, prefix+":*")
 	store := mem.New()
-	return newClient(prefix, rdb, presignResolver(store), opts...), store, context.Background()
+	return testClient(prefix, rdb, presignResolver(store), opts...), store, context.Background()
 }
 
 // writeDelta performs one whole write: mint the handle, upload the body,
@@ -192,7 +224,7 @@ func memResolver() storage.Resolver {
 // newTestClientRDB builds a Client on the given index Redis with the key
 // prefix "test" and an in-memory storage resolver.
 func newTestClientRDB(rdb *redis.Client) *Client {
-	return newClient("test", rdb, memResolver())
+	return testClient("test", rdb, memResolver())
 }
 
 // newTestClient builds a test Client pointed at a Redis addr (often
@@ -230,7 +262,7 @@ func newDeadClientOpts(t *testing.T, resolve storage.Resolver, opts ...func(*opt
 	t.Helper()
 	rdb := redis.NewClient(&redis.Options{Addr: unreachableRedis, DialTimeout: 200 * time.Millisecond, MaxRetries: -1, DialerRetries: 1})
 	t.Cleanup(func() { _ = rdb.Close() })
-	return newClient("test", rdb, resolve, opts...)
+	return testClient("test", rdb, resolve, opts...)
 }
 
 // Each public API that takes a catalog must reject invalid names *before*

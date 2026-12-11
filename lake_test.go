@@ -12,9 +12,6 @@ func TestNewUsesTheFixedKeyPrefix(t *testing.T) {
 	rdb := redis.NewClient(&redis.Options{Addr: unreachableRedis})
 	t.Cleanup(func() { _ = rdb.Close() })
 	c := New(rdb, memResolver())
-	if got := c.idx.Prefix(); got != "lake3" {
-		t.Fatalf("key prefix = %q, want %q", got, "lake3")
-	}
 	if got := c.idx.SampleKey("risk"); got != "lake3:m:risk" {
 		t.Fatalf("sample memo key = %q, want %q", got, "lake3:m:risk")
 	}

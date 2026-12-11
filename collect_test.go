@@ -45,7 +45,7 @@ func (h *history) delta(catalog, bucket string, ago time.Duration) string {
 		h.t.Fatal(err)
 	}
 	uri := objkey.BuildURI("mem", bucket, path)
-	if err := h.c.rdb.ZAdd(ctx, h.c.idx.Prefix()+":d:"+catalog, redis.Z{Score: id.Score(), Member: uri}).Err(); err != nil {
+	if err := redisOf(h.c).ZAdd(ctx, keyOf(h.c, ":d:"+catalog), redis.Z{Score: id.Score(), Member: uri}).Err(); err != nil {
 		h.t.Fatal(err)
 	}
 	return uri
@@ -65,7 +65,7 @@ func (h *history) snap(catalog string, ago time.Duration, seq int64, doc string,
 	}
 	uri := objkey.BuildURI("mem", "snaps", path)
 	if record {
-		if err := h.c.rdb.ZAdd(ctx, h.c.idx.Prefix()+":s:"+catalog, redis.Z{Score: stop.Score(), Member: uri}).Err(); err != nil {
+		if err := redisOf(h.c).ZAdd(ctx, keyOf(h.c, ":s:"+catalog), redis.Z{Score: stop.Score(), Member: uri}).Err(); err != nil {
 			h.t.Fatal(err)
 		}
 	}
@@ -86,7 +86,7 @@ func exists(store *mem.Store, uri string) bool {
 // snapshots returns the URIs of the catalog's snapshot records, oldest first.
 func snapshots(t *testing.T, c *Client, catalog string) []string {
 	t.Helper()
-	uris, err := c.rdb.ZRange(context.Background(), c.idx.Prefix()+":s:"+catalog, 0, -1).Result()
+	uris, err := redisOf(c).ZRange(context.Background(), keyOf(c, ":s:"+catalog), 0, -1).Result()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +96,7 @@ func snapshots(t *testing.T, c *Client, catalog string) []string {
 // indexed returns the URIs of the catalog's delta entries, oldest first.
 func indexed(t *testing.T, c *Client, catalog string) []string {
 	t.Helper()
-	uris, err := c.rdb.ZRange(context.Background(), c.idx.Prefix()+":d:"+catalog, 0, -1).Result()
+	uris, err := redisOf(c).ZRange(context.Background(), keyOf(c, ":d:"+catalog), 0, -1).Result()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,7 +311,7 @@ func TestCollect_ASnapshotSavedTwiceCountsOnce(t *testing.T) {
 	if err := store.Bucket("snaps2").Put(ctx, twinPath, []byte(`{"k1":1,"k2":2,"k3":3}`)); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.rdb.ZAdd(ctx, c.idx.Prefix()+":s:users", redis.Z{Score: h.at(2*day, 3).Score(), Member: twin}).Err(); err != nil {
+	if err := redisOf(c).ZAdd(ctx, keyOf(c, ":s:users"), redis.Z{Score: h.at(2*day, 3).Score(), Member: twin}).Err(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -331,7 +331,7 @@ func TestCollect_ASnapshotSavedTwiceCountsOnce(t *testing.T) {
 	h2 := newHistory(t, c, store)
 	h2.delta("solo", "data", 3*day)
 	h2.snap("solo", 3*day, 1, `{"k1":1}`, true)
-	if err := c.rdb.ZAdd(ctx, c.idx.Prefix()+":s:solo", redis.Z{Score: h2.at(3*day, 1).Score(), Member: "mem://snaps2/solo/x.snap"}).Err(); err != nil {
+	if err := redisOf(c).ZAdd(ctx, keyOf(c, ":s:solo"), redis.Z{Score: h2.at(3*day, 1).Score(), Member: "mem://snaps2/solo/x.snap"}).Err(); err != nil {
 		t.Fatal(err)
 	}
 	if list, err := c.Collectable(ctx, "solo", Keep{Snaps: 2, Window: day}); err != nil || list.Line != (TimeSeqID{}) {
@@ -628,7 +628,7 @@ func TestCollect_AnIndexEntryGoesOnlyAfterItsObject(t *testing.T) {
 		mu     sync.Mutex
 		denied = map[string]bool{}
 	)
-	c := newClient(prefix, rdb, func(_ storage.Kind, _, bucket string) (storage.Storage, error) {
+	c := testClient(prefix, rdb, func(_ storage.Kind, _, bucket string) (storage.Storage, error) {
 		return guarded{Bucket: store.Bucket(bucket), deleteErr: func(path string) error {
 			mu.Lock()
 			defer mu.Unlock()
@@ -693,7 +693,7 @@ func TestCollect_ABackendThatCannotDelete(t *testing.T) {
 	cleanupKeys(t, rdb, prefix+":*")
 	store, ctx := mem.New(), context.Background()
 	type plain struct{ storage.Storage } // Get and Put only
-	c := newClient(prefix, rdb, func(_ storage.Kind, _, bucket string) (storage.Storage, error) {
+	c := testClient(prefix, rdb, func(_ storage.Kind, _, bucket string) (storage.Storage, error) {
 		return plain{store.Bucket(bucket)}, nil
 	}, WithSnapTarget("mem", "snaps"))
 	h := newHistory(t, c, store)
@@ -721,7 +721,7 @@ func TestCollect_ManyEntriesAndFailuresInBetween(t *testing.T) {
 	store, ctx := mem.New(), context.Background()
 	denied := map[string]bool{}
 	attempts := 0
-	c := newClient(prefix, rdb, func(_ storage.Kind, _, bucket string) (storage.Storage, error) {
+	c := testClient(prefix, rdb, func(_ storage.Kind, _, bucket string) (storage.Storage, error) {
 		return guarded{Bucket: store.Bucket(bucket), deleteErr: func(path string) error {
 			attempts++
 			if denied[path] {

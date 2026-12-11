@@ -650,7 +650,7 @@ func TestCacheTier(t *testing.T) {
 	}
 
 	// Sample memo → cache tier (DB 14) via WithSampleCacheRedis.
-	c := newClient(prefix, idx, memResolver(), WithSampleCacheRedis(cache))
+	c := testClient(prefix, idx, memResolver(), WithSampleCacheRedis(cache))
 	daily := NewSampler("daily", oneCatalog, func(context.Context, string, []*ListResult) (int, error) { return 42, nil })
 	if _, err := daily.Sample(ctx, c, "users"); err != nil {
 		t.Fatalf("Sample: %v", err)

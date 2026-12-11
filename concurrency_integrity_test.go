@@ -39,7 +39,7 @@ func TestConcurrentReadsSeeWholeWritesAndNeverGoBack(t *testing.T) {
 	for range 2 {
 		dirCache := file.NewCache(t.TempDir(), time.Second)
 		resolve := cached.Resolver(presignResolver(store), func(_, _ string) cached.Cache { return dirCache })
-		clients = append(clients, newClient(prefix, rdb, resolve, WithSnapTarget("mem", "snaps")))
+		clients = append(clients, testClient(prefix, rdb, resolve, WithSnapTarget("mem", "snaps")))
 		caches = append(caches, dirCache)
 	}
 

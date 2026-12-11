@@ -106,7 +106,7 @@ func TestWithSnapMinDeltas(t *testing.T) {
 		}
 		return presignBucket{store.Bucket(bucket)}, nil
 	}
-	c := newClient(prefix, rdb, resolve, WithSnapTarget("mem", "snaps"), WithSnapMinDeltas(3))
+	c := testClient(prefix, rdb, resolve, WithSnapTarget("mem", "snaps"), WithSnapMinDeltas(3))
 	ctx := context.Background()
 
 	writeAndRead := func() {
@@ -150,7 +150,7 @@ func TestSnapshotOnFileBackend(t *testing.T) {
 			return deltas(kind, provider, bucket)
 		}
 	}
-	c := newClient(prefix, rdb, resolver(root), WithSnapTarget("file", "snaps"))
+	c := testClient(prefix, rdb, resolver(root), WithSnapTarget("file", "snaps"))
 
 	// A dot-led segment is an ordinary folder on disk.
 	const catalog, doc = "acme/.common/orders", `{"total":7}`
@@ -181,7 +181,7 @@ func TestSnapshotOnFileBackend(t *testing.T) {
 	if err := upload(store, h, ""); err != nil {
 		t.Fatal(err)
 	}
-	other := newClient(prefix, rdb, resolver(elsewhere), WithSnapTarget("file", "snaps"))
+	other := testClient(prefix, rdb, resolver(elsewhere), WithSnapTarget("file", "snaps"))
 	list := other.List(ctx, catalog)
 	if list.Err != nil || len(list.Entries) != 0 {
 		t.Fatalf("list after the snapshot = %d deltas, %v; want none", len(list.Entries), list.Err)

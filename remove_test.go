@@ -73,7 +73,7 @@ func TestRemoveDeltaOfWhatIsNotThere(t *testing.T) {
 	if removed, err := c.RemoveDelta(ctx, "no-such-catalog", "1700000000_1"); err != nil || removed {
 		t.Fatalf("RemoveDelta(missing) = %v, %v; want false, nil", removed, err)
 	}
-	if keys, err := c.rdb.Keys(ctx, c.idx.Prefix()+":*").Result(); err != nil || len(keys) != 0 {
+	if keys, err := redisOf(c).Keys(ctx, keyOf(c, ":*")).Result(); err != nil || len(keys) != 0 {
 		t.Fatalf("a removal from a nonexistent catalog left keys: %v (err=%v)", keys, err)
 	}
 

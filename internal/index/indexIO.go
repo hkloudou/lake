@@ -17,8 +17,6 @@ type Index struct {
 
 func New(rdb *redis.Client, prefix string) *Index { return &Index{rdb: rdb, prefix: prefix} }
 
-func (x *Index) Prefix() string { return x.prefix }
-
 func (x *Index) deltaKey(catalog string) string { return x.prefix + ":d:" + catalog }
 func (x *Index) snapKey(catalog string) string  { return x.snapKeyPrefix() + catalog }
 func (x *Index) snapKeyPrefix() string          { return x.prefix + ":s:" }

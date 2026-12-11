@@ -407,7 +407,7 @@ func TestNotifyMonotonicAcrossClockRegression(t *testing.T) {
 	// Simulate "the clock used to be 1h ahead": plant an allocator value in
 	// the future, as if issued before a 1-hour backwards step.
 	future := time.Now().Unix() + 3600
-	if err := c.rdb.Set(ctx, c.idx.Prefix()+":seq:users",
+	if err := redisOf(c).Set(ctx, keyOf(c, ":seq:users"),
 		index.TimeSeqID{Timestamp: future, SeqID: 41}.String(), 0).Err(); err != nil {
 		t.Fatal(err)
 	}
@@ -429,7 +429,7 @@ func TestNotifyMonotonicAcrossClockRegression(t *testing.T) {
 	writeDelta(t, c, store, "users", "/", MergeTypeReplace, `{"n":2}`)
 	newest := c.List(ctx, "users").Entries[1].TsSeq
 	stale := index.TimeSeqID{Timestamp: newest.Timestamp - 3600, SeqID: 1}
-	if err := c.rdb.Set(ctx, c.idx.Prefix()+":seq:users", stale.String(), 0).Err(); err != nil {
+	if err := redisOf(c).Set(ctx, keyOf(c, ":seq:users"), stale.String(), 0).Err(); err != nil {
 		t.Fatal(err)
 	}
 	writeDelta(t, c, store, "users", "/", MergeTypeReplace, `{"n":3}`)
