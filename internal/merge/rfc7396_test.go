@@ -1,307 +1,311 @@
 package merge
 
 import (
-	"bytes"
 	"encoding/json"
+	"fmt"
+	"math/rand"
+	"strings"
 	"testing"
 
-	jsonpatch "github.com/evanphx/json-patch/v5"
 	"github.com/hkloudou/lake/v3/internal/index"
 )
 
-// TestRFC7396Examples tests all examples from RFC 7396 Appendix A
-// https://datatracker.ietf.org/doc/html/rfc7396
-func TestRFC7396Examples(t *testing.T) {
-	tests := []struct {
-		name     string
-		original string
-		patch    string
-		expected string
+// The tests in this file are held against RFC 7396 itself
+// (https://www.rfc-editor.org/rfc/rfc7396): its example test cases, the
+// example of its section 3, and the function of its section 2.
+
+// TestRFC7396_AppendixA is Appendix A, "Example Test Cases": every row of it,
+// in its order, with nothing added.
+func TestRFC7396_AppendixA(t *testing.T) {
+	for i, tt := range []struct{ original, patch, result string }{
+		{`{"a":"b"}`, `{"a":"c"}`, `{"a":"c"}`},
+		{`{"a":"b"}`, `{"b":"c"}`, `{"a":"b","b":"c"}`},
+		{`{"a":"b"}`, `{"a":null}`, `{}`},
+		{`{"a":"b","b":"c"}`, `{"a":null}`, `{"b":"c"}`},
+		{`{"a":["b"]}`, `{"a":"c"}`, `{"a":"c"}`},
+		{`{"a":"c"}`, `{"a":["b"]}`, `{"a":["b"]}`},
+		{`{"a":{"b":"c"}}`, `{"a":{"b":"d","c":null}}`, `{"a":{"b":"d"}}`},
+		{`{"a":[{"b":"c"}]}`, `{"a":[1]}`, `{"a":[1]}`},
+		{`["a","b"]`, `["c","d"]`, `["c","d"]`},
+		{`{"a":"b"}`, `["c"]`, `["c"]`},
+		{`{"a":"foo"}`, `null`, `null`},
+		{`{"a":"foo"}`, `"bar"`, `"bar"`},
+		{`{"e":null}`, `{"a":1}`, `{"e":null,"a":1}`},
+		{`[1,2]`, `{"a":"b","c":null}`, `{"a":"b"}`},
+		{`{}`, `{"a":{"bb":{"ccc":null}}}`, `{"a":{"bb":{}}}`},
+	} {
+		// The RFC compares documents, not their text. This implementation also
+		// keeps the order of members, so here the text is the same too.
+		if got := merged(t, tt.original, patch("/", tt.patch)); got != tt.result {
+			t.Errorf("case %d: %s patched with %s is %s, the RFC says %s", i+1, tt.original, tt.patch, got, tt.result)
+		}
+	}
+}
+
+// TestRFC7396_Section3 is the example of section 3, the documents spaced as
+// the RFC prints them: a title changed, a member added, one removed inside
+// an object, an array replaced, and a member the patch does not name.
+func TestRFC7396_Section3(t *testing.T) {
+	const original = `{
+     "title": "Goodbye!",
+     "author" : {
+       "givenName" : "John",
+       "familyName" : "Doe"
+     },
+     "tags":[ "example", "sample" ],
+     "content": "This will be unchanged"
+   }`
+	const request = `{
+     "title": "Hello!",
+     "phoneNumber": "+01-123-456-7890",
+     "author": {
+       "familyName": null
+     },
+     "tags": [ "example" ]
+   }`
+	const result = `{
+     "title": "Hello!",
+     "author" : {
+       "givenName" : "John"
+     },
+     "tags": [ "example" ],
+     "content": "This will be unchanged",
+     "phoneNumber": "+01-123-456-7890"
+   }`
+	got := merged(t, original, patch("/", request))
+	if !sameJSON(got, result) {
+		t.Fatalf("got %s, the RFC says %s", got, result)
+	}
+	// And as text: the members in the RFC's order, each value as it was written.
+	if want := `{"title":"Hello!","author":{"givenName":"John"},"tags":[ "example" ],"content":"This will be unchanged","phoneNumber":"+01-123-456-7890"}`; got != want {
+		t.Errorf("got %s, want %s", got, want)
+	}
+}
+
+// TestRFC7396_Section2 goes through the function of section 2 branch by
+// branch, and through what the text below it says follows.
+func TestRFC7396_Section2(t *testing.T) {
+	for _, tt := range []struct{ rule, target, patch, want string }{
+		// "if Patch is an Object: if Target is not an Object: Target = {}"
+		{"a target that is a number is ignored", `5`, `{"a":1}`, `{"a":1}`},
+		{"a target that is a string is ignored", `"s"`, `{"a":1}`, `{"a":1}`},
+		{"a target that is true is ignored", `true`, `{"a":1}`, `{"a":1}`},
+		{"a target that is null is ignored", `null`, `{"a":1}`, `{"a":1}`},
+		{"a target that is an array is ignored", `[{"a":0}]`, `{"a":1}`, `{"a":1}`},
+		{"and an empty patch then leaves an empty object", `[1,2]`, `{}`, `{}`},
+		// "if Value is null: if Name exists in Target: remove the Name/Value pair"
+		{"null removes a member", `{"a":1,"b":2}`, `{"a":null}`, `{"b":2}`},
+		{"null for a member that is not there does nothing", `{"b":2}`, `{"a":null}`, `{"b":2}`},
+		{"null removes a member whose own value is null", `{"a":null,"b":2}`, `{"a":null}`, `{"b":2}`},
+		// "else: Target[Name] = MergePatch(Target[Name], Value)"
+		{"a member is patched, not replaced", `{"a":{"x":1,"y":2}}`, `{"a":{"y":3}}`, `{"a":{"x":1,"y":3}}`},
+		{"a member that is not there starts from nothing", `{}`, `{"a":{"x":1}}`, `{"a":{"x":1}}`},
+		{"so the nulls of a new member name nothing and are not kept", `{}`, `{"a":{"x":null,"y":1}}`, `{"a":{"y":1}}`},
+		{"at any depth", `{"k":0}`, `{"a":{"b":{"c":{"d":null}}}}`, `{"k":0,"a":{"b":{"c":{}}}}`},
+		{"a member that is not an object is ignored like any target", `{"a":[1,2]}`, `{"a":{"x":1}}`, `{"a":{"x":1}}`},
+		// "else: return Patch" — "the result will always be to replace the
+		// entire target with the entire patch"
+		{"a patch that is null replaces the target", `{"a":1}`, `null`, `null`},
+		{"a patch that is a number replaces the target", `{"a":1}`, `5`, `5`},
+		{"a patch that is an array replaces the target", `{"a":1}`, `[1,{"x":2}]`, `[1,{"x":2}]`},
+		{"a member that is an array replaces the member", `{"a":{"x":1}}`, `{"a":[1]}`, `{"a":[1]}`},
+		// "it is not possible to patch part of a target that is not an object,
+		// such as to replace just some of the values in an array"
+		{"an array is not merged with an array", `{"a":[1,2,3]}`, `{"a":[9]}`, `{"a":[9]}`},
+		// The entire patch: an array is not looked into, so a null inside it,
+		// or inside an object inside it, is a value and stays.
+		{"a null in an array stays", `{}`, `{"a":[null,1]}`, `{"a":[null,1]}`},
+		{"a null member of an object in an array stays", `{}`, `{"a":[{"b":null,"c":1}]}`, `{"a":[{"b":null,"c":1}]}`},
+		{"in a patch that is an array too", `{"a":1}`, `[{"b":null}]`, `[{"b":null}]`},
+		// "even if the target implementation allows multiple name/value pairs
+		// with the same name, the result of the MergePatch operation on such
+		// objects is not defined." Here: of a target's two, the later is the
+		// member there is; a patch's two are applied one after the other.
+		{"one name twice in the target", `{"a":1,"b":2,"a":3}`, `{"c":4}`, `{"b":2,"a":3,"c":4}`},
+		{"one name twice in the patch", `{"a":{"x":1}}`, `{"a":{"y":2},"a":{"z":3}}`, `{"a":{"x":1,"y":2,"z":3}}`},
+		{"set and then removed in one patch", `{"a":1}`, `{"a":2,"a":null}`, `{}`},
+	} {
+		if got := merged(t, tt.target, patch("/", tt.patch)); got != tt.want {
+			t.Errorf("%s: %s patched with %s is %s, want %s", tt.rule, tt.target, tt.patch, got, tt.want)
+		}
+	}
+}
+
+// TestRFC7396_AtAField: a patch at a path is the RFC's function with the
+// value at that path as its target. What is not there, or is not an object,
+// is the target that "is not an Object".
+func TestRFC7396_AtAField(t *testing.T) {
+	for _, tt := range []struct{ name, base, path, patch, want string }{
+		{"a field", `{"user":{"name":"Alice","age":30},"settings":{}}`, "/user", `{"age":31,"city":"NYC"}`,
+			`{"user":{"name":"Alice","age":31,"city":"NYC"},"settings":{}}`},
+		{"a field two levels down", `{"data":{"user":{"name":"Bob"}}}`, "/data/user", `{"email":"bob@example.com"}`,
+			`{"data":{"user":{"name":"Bob","email":"bob@example.com"}}}`},
+		{"a field that is not there", `{"other":"data"}`, "/user", `{"name":"Charlie"}`, `{"other":"data","user":{"name":"Charlie"}}`},
+		{"a removal inside the field", `{"user":{"name":"Alice","age":30,"city":"LA"}}`, "/user", `{"age":null}`, `{"user":{"name":"Alice","city":"LA"}}`},
+		{"only removals, into a field that is not there", `{}`, "/user", `{"age":null}`, `{"user":{}}`},
+		{"a field that is null", `{"user":null}`, "/user", `{"a":1}`, `{"user":{"a":1}}`},
+		{"a field that is a number", `{"user":5}`, "/user", `{"a":1}`, `{"user":{"a":1}}`},
+		{"a field that is an array", `{"user":[1]}`, "/user", `{"a":1}`, `{"user":{"a":1}}`},
+		// The patch is the field's whole new value when it is not an object.
+		// At a path that is null like any other value: the field is null, not gone.
+		{"a patch that is null", `{"user":{"x":2},"k":1}`, "/user", `null`, `{"user":null,"k":1}`},
+		{"a patch that is an array", `{"user":{"x":2}}`, "/user/tags", `[1,{"a":null}]`, `{"user":{"x":2,"tags":[1,{"a":null}]}}`},
+	} {
+		if got := merged(t, tt.base, patch(tt.path, tt.patch)); got != tt.want {
+			t.Errorf("%s: got %s, want %s", tt.name, got, tt.want)
+		}
+	}
+}
+
+// TestRFC7396_OntoNull: each of these is two writes that are valid on their
+// own, the first of which leaves null where the second patches. They must
+// merge as the RFC says, the null being a target that is not an object, and
+// not fail every read of the catalog.
+func TestRFC7396_OntoNull(t *testing.T) {
+	for _, tt := range []struct {
+		name, base string
+		writes     []index.DeltaInfo
+		want       string
 	}{
-		{
-			name:     "simple replace",
-			original: `{"a":"b"}`,
-			patch:    `{"a":"c"}`,
-			expected: `{"a":"c"}`,
-		},
-		{
-			name:     "add new field",
-			original: `{"a":"b"}`,
-			patch:    `{"b":"c"}`,
-			expected: `{"a":"b","b":"c"}`,
-		},
-		{
-			name:     "delete with null",
-			original: `{"a":"b"}`,
-			patch:    `{"a":null}`,
-			expected: `{}`,
-		},
-		{
-			name:     "delete one of two",
-			original: `{"a":"b","b":"c"}`,
-			patch:    `{"a":null}`,
-			expected: `{"b":"c"}`,
-		},
-		{
-			name:     "replace array with string",
-			original: `{"a":["b"]}`,
-			patch:    `{"a":"c"}`,
-			expected: `{"a":"c"}`,
-		},
-		{
-			name:     "replace string with array",
-			original: `{"a":"c"}`,
-			patch:    `{"a":["b"]}`,
-			expected: `{"a":["b"]}`,
-		},
-		{
-			name:     "nested object merge",
-			original: `{"a":{"b":"c"}}`,
-			patch:    `{"a":{"b":"d","c":null}}`,
-			expected: `{"a":{"b":"d"}}`,
-		},
-		{
-			name:     "replace nested array",
-			original: `{"a":[{"b":"c"}]}`,
-			patch:    `{"a":[1]}`,
-			expected: `{"a":[1]}`,
-		},
-		{
-			name:     "array replace",
-			original: `["a","b"]`,
-			patch:    `["c","d"]`,
-			expected: `["c","d"]`,
-		},
-		{
-			name:     "object to array",
-			original: `{"a":"b"}`,
-			patch:    `["c"]`,
-			expected: `["c"]`,
-		},
-		{
-			name:     "replace with null",
-			original: `{"a":"foo"}`,
-			patch:    `null`,
-			expected: `null`,
-		},
-		{
-			name:     "replace with string",
-			original: `{"a":"foo"}`,
-			patch:    `"bar"`,
-			expected: `"bar"`,
-		},
-		{
-			name:     "add to object with null",
-			original: `{"e":null}`,
-			patch:    `{"a":1}`,
-			expected: `{"e":null,"a":1}`,
-		},
-		{
-			name:     "array to object",
-			original: `[1,2]`,
-			patch:    `{"a":"b","c":null}`,
-			expected: `{"a":"b"}`,
-		},
-		{
-			name:     "nested object with null deletion",
-			original: `{}`,
-			patch:    `{"a":{"bb":{"ccc":null}}}`,
-			expected: `{"a":{"bb":{}}}`,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Use RFC7396Merger.Merge with empty field (root document)
-			result, err := mergePatch([]byte(tt.original), []byte(tt.patch), "")
-			if err != nil {
-				t.Fatalf("MergePatch failed: %v", err)
-			}
-
-			// Normalize JSON for comparison
-			var expectedNorm, resultNorm interface{}
-			json.Unmarshal([]byte(tt.expected), &expectedNorm)
-			json.Unmarshal(result, &resultNorm)
-
-			expectedJSON, _ := json.Marshal(expectedNorm)
-			resultJSON, _ := json.Marshal(resultNorm)
-
-			if string(expectedJSON) != string(resultJSON) {
-				t.Errorf("Result mismatch:\n  Expected: %s\n  Got:      %s", expectedJSON, resultJSON)
-			}
-		})
+		{"a field replaced by null, then patched", `{}`, []index.DeltaInfo{replace("/user", `null`), patch("/user", `{"a":1}`)}, `{"user":{"a":1}}`},
+		{"the document replaced by null, then patched", `{}`, []index.DeltaInfo{replace("/", `null`), patch("/", `{"a":1}`)}, `{"a":1}`},
+		{"a field patched with null, then patched", `{"user":{"x":2}}`, []index.DeltaInfo{patch("/user", `null`), patch("/user", `{"a":1}`)}, `{"user":{"a":1}}`},
+		{"the document patched with null, then written into", `{"x":2}`, []index.DeltaInfo{patch("/", `null`), replace("/a/b", `1`)}, `{"a":{"b":1}}`},
+	} {
+		if got := merged(t, tt.base, tt.writes...); got != tt.want {
+			t.Errorf("%s: got %s, want %s", tt.name, got, tt.want)
+		}
 	}
 }
 
-// TestRFC7396FieldScoping tests field-scoped merge patch
-func TestRFC7396FieldScoping(t *testing.T) {
-	tests := []struct {
-		name     string
-		original string
-		patch    string
-		field    string
-		expected string
-	}{
-		{
-			name:     "merge patch to field",
-			original: `{"user":{"name":"Alice","age":30},"settings":{}}`,
-			patch:    `{"age":31,"city":"NYC"}`,
-			field:    "user",
-			expected: `{"user":{"name":"Alice","age":31,"city":"NYC"},"settings":{}}`,
-		},
-		{
-			name:     "merge patch to nested field",
-			original: `{"data":{"user":{"name":"Bob"}}}`,
-			patch:    `{"email":"bob@example.com"}`,
-			field:    "data.user",
-			expected: `{"data":{"user":{"name":"Bob","email":"bob@example.com"}}}`,
-		},
-		{
-			name:     "merge patch to non-existent field",
-			original: `{"other":"data"}`,
-			patch:    `{"name":"Charlie"}`,
-			field:    "user",
-			expected: `{"other":"data","user":{"name":"Charlie"}}`,
-		},
-		{
-			name:     "delete field within scope",
-			original: `{"user":{"name":"Alice","age":30,"city":"LA"}}`,
-			patch:    `{"age":null}`,
-			field:    "user",
-			expected: `{"user":{"name":"Alice","city":"LA"}}`,
-		},
-	}
+// TestRFC7396_PatchesCannotBeCombined is why Merge applies the patches one
+// after another and never folds two into one first. Patching the first
+// patch with the second looks like the way to combine them, and is not: the
+// first one's null is a removal, and as the target of the second it is only
+// a value that gets replaced, so the removal is lost and what it removed
+// comes back.
+func TestRFC7396_PatchesCannotBeCombined(t *testing.T) {
+	const doc, first, second = `{"k":{"old":2}}`, `{"k":null}`, `{"k":{"a":1}}`
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result, err := mergePatch([]byte(tt.original), []byte(tt.patch), tt.field)
-			if err != nil {
-				t.Fatalf("MergePatch failed: %v", err)
+	oneAfterAnother := merged(t, doc, patch("/", first), patch("/", second))
+	if oneAfterAnother != `{"k":{"a":1}}` {
+		t.Fatalf("one after another: %s", oneAfterAnother)
+	}
+	combined := merged(t, first, patch("/", second))
+	if folded := merged(t, doc, patch("/", combined)); folded == oneAfterAnother {
+		t.Fatalf("the combined patch %s gave the same document: %s", combined, folded)
+	} else if folded != `{"k":{"old":2,"a":1}}` {
+		t.Fatalf("the combined patch %s gave %s", combined, folded)
+	}
+}
+
+// mergePatch is the function of RFC 7396, section 2, on decoded values: the
+// plainest way to write it, and what the real one is checked against below.
+func mergePatch(target, patch any) any {
+	p, isObject := patch.(map[string]any)
+	if !isObject {
+		return patch
+	}
+	t, isObject := target.(map[string]any)
+	if !isObject {
+		t = map[string]any{}
+	}
+	for name, value := range p {
+		if value == nil {
+			delete(t, name)
+		} else {
+			t[name] = mergePatch(t[name], value)
+		}
+	}
+	return t
+}
+
+// TestRFC7396_AgreesWithTheRFCOnRandomDocuments runs sequences of random
+// writes, of both kinds and at random paths, onto random documents, and
+// compares the result with the same writes done the plain way: the document
+// decoded into Go values, the RFC's function applied to them as written
+// above, a Replace as an assignment.
+func TestRFC7396_AgreesWithTheRFCOnRandomDocuments(t *testing.T) {
+	r := rand.New(rand.NewSource(7396))
+	names := []string{"a", "b", "c", "user", "$x", "_y"}
+	var value func(depth int) string
+	value = func(depth int) string {
+		switch n := r.Intn(10); {
+		case n < 3 && depth > 0:
+			// No name twice in one object: of such objects the RFC says "the
+			// result of the MergePatch operation ... is not defined".
+			var members []string
+			for _, i := range r.Perm(len(names))[:r.Intn(4)] {
+				members = append(members, fmt.Sprintf("%q:%s", names[i], value(depth-1)))
 			}
-
-			// Normalize JSON for comparison
-			var expectedNorm, resultNorm interface{}
-			json.Unmarshal([]byte(tt.expected), &expectedNorm)
-			json.Unmarshal(result, &resultNorm)
-
-			expectedJSON, _ := json.Marshal(expectedNorm)
-			resultJSON, _ := json.Marshal(resultNorm)
-
-			if string(expectedJSON) != string(resultJSON) {
-				t.Errorf("Result mismatch:\n  Expected: %s\n  Got:      %s", expectedJSON, resultJSON)
+			return "{" + strings.Join(members, ",") + "}"
+		case n < 4 && depth > 0:
+			var items []string
+			for i, n := 0, r.Intn(3); i < n; i++ {
+				items = append(items, value(depth-1))
 			}
-		})
+			return "[" + strings.Join(items, ",") + "]"
+		case n < 6:
+			return "null"
+		case n < 7:
+			return []string{"1", "-0", "1.50", "1e3", "12345678901234567890"}[r.Intn(5)]
+		case n < 8:
+			return []string{`"x"`, `"<a&b>"`, `""`, `"a\/b"`}[r.Intn(4)]
+		default:
+			return []string{"true", "false"}[r.Intn(2)]
+		}
 	}
-}
-
-// TestRFC7396OntoNullTarget pins the fix for the null-wedge: two individually
-// valid writes — a Replace of `null`, then an RFC7396 patch at the same scope
-// — must merge per RFC 7396 (null target treated as {}), not fail every read
-// of the catalog with jsonpatch's ErrBadJSONDoc.
-func TestRFC7396OntoNullTarget(t *testing.T) {
-	// Field scope: /user is null, then patched.
-	out, err := Merge([]byte(`{}`), []index.DeltaInfo{
-		delta(index.MergeTypeReplace, "/user", `null`),
-		delta(index.MergeTypeRFC7396, "/user", `{"a":1}`),
-	})
-	if err != nil {
-		t.Fatalf("field-scope merge onto null: %v", err)
+	decode := func(s string) any {
+		dec := json.NewDecoder(strings.NewReader(s))
+		dec.UseNumber()
+		var v any
+		if err := dec.Decode(&v); err != nil {
+			t.Fatalf("decode %s: %v", s, err)
+		}
+		return v
 	}
-	if string(out) != `{"user":{"a":1}}` {
-		t.Fatalf("field-scope merge onto null = %s", out)
-	}
-
-	// Root scope: whole document replaced with null, then patched.
-	out, err = Merge([]byte(`{}`), []index.DeltaInfo{
-		delta(index.MergeTypeReplace, "/", `null`),
-		delta(index.MergeTypeRFC7396, "/", `{"a":1}`),
-	})
-	if err != nil {
-		t.Fatalf("root merge onto null: %v", err)
-	}
-	if string(out) != `{"a":1}` {
-		t.Fatalf("root merge onto null = %s", out)
-	}
-
-	// An RFC7396 patch body of literal null nulls the scope (RFC: non-object
-	// patch replaces) — and the scope must still be patchable afterwards.
-	out, err = Merge([]byte(`{"user":{"x":2}}`), []index.DeltaInfo{
-		delta(index.MergeTypeRFC7396, "/user", `null`),
-		delta(index.MergeTypeRFC7396, "/user", `{"a":1}`),
-	})
-	if err != nil {
-		t.Fatalf("null patch then object patch: %v", err)
-	}
-	if string(out) != `{"user":{"a":1}}` {
-		t.Fatalf("null patch then object patch = %s", out)
+	var set func(doc any, keys []string, put func(old any) any) any
+	set = func(doc any, keys []string, put func(old any) any) any {
+		if len(keys) == 0 {
+			return put(doc)
+		}
+		object, isObject := doc.(map[string]any)
+		if !isObject {
+			object = map[string]any{}
+		}
+		object[keys[0]] = set(object[keys[0]], keys[1:], put)
+		return object
 	}
 
-	// Scalar and array targets keep their RFC behavior (replaced by the
-	// patch): the null normalization must not widen.
-	out, err = Merge([]byte(`{"user":5}`), []index.DeltaInfo{
-		delta(index.MergeTypeRFC7396, "/user", `{"a":1}`),
-	})
-	if err != nil {
-		t.Fatalf("scalar target: %v", err)
-	}
-	if string(out) != `{"user":{"a":1}}` {
-		t.Fatalf("scalar target = %s", out)
-	}
-}
-
-// TestRFC7396PrecombineUnsound pins WHY the engine applies patches one by one:
-// jsonpatch.MergeMergePatches is not equivalent to sequential application —
-// a delete-then-set-object pair, precombined, resurrects deleted keys. Any
-// future "optimization" that batches consecutive RFC7396 patches must fail
-// this test's premise.
-func TestRFC7396PrecombineUnsound(t *testing.T) {
-	doc := []byte(`{"k":{"old":2}}`)
-	p1, p2 := []byte(`{"k":null}`), []byte(`{"k":{"a":1}}`)
-
-	s1, err := jsonpatch.MergePatch(doc, p1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sequential, err := jsonpatch.MergePatch(s1, p2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	combined, err := jsonpatch.MergeMergePatches(p1, p2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	precombined, err := jsonpatch.MergePatch(doc, combined)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Equal(sequential, precombined) {
-		t.Fatalf("MergeMergePatches became sequential-equivalent (%s) — precombining may now be safe, revisit engine.go", sequential)
-	}
-	if string(sequential) != `{"k":{"a":1}}` {
-		t.Fatalf("sequential application = %s, want {\"k\":{\"a\":1}}", sequential)
-	}
-}
-
-// TestMergeRFC7396LiteralDoesNotAliasBody: evanphx MergePatch returns the
-// patch slice ITSELF when the patch body is a non-object literal (null /
-// number / string / bool). The engine must never hand that alias to the
-// caller (who may mutate it) — that would corrupt the Body retained on the
-// ListResult.
-func TestMergeRFC7396LiteralDoesNotAliasBody(t *testing.T) {
-	for _, lit := range []string{`null`, `5`, `"hello"`, `true`} {
-		body := []byte(lit)
-		out, err := Merge([]byte(`{"a":1}`), []index.DeltaInfo{
-			{MergeType: index.MergeTypeRFC7396, Path: "/", Body: body},
-		})
+	for i := 0; i < 20000; i++ {
+		base := "{}"
+		if r.Intn(4) > 0 {
+			base = value(3)
+		}
+		want := decode(base)
+		var writes []index.DeltaInfo
+		var said []string
+		for j, n := 0, 1+r.Intn(3); j < n; j++ {
+			path := "/"
+			for k, depth := 0, r.Intn(4); k < depth; k++ {
+				path = strings.TrimSuffix(path, "/") + "/" + names[r.Intn(len(names))]
+			}
+			body := value(3)
+			if r.Intn(2) == 0 {
+				writes = append(writes, replace(path, body))
+				want = set(want, keysOf(path), func(any) any { return decode(body) })
+			} else {
+				writes = append(writes, patch(path, body))
+				want = set(want, keysOf(path), func(old any) any { return mergePatch(old, decode(body)) })
+			}
+			said = append(said, fmt.Sprintf("type %d at %s: %s", writes[j].MergeType, path, body))
+		}
+		wantText, err := json.Marshal(want)
 		if err != nil {
-			t.Fatalf("literal %s: %v", lit, err)
+			t.Fatal(err)
 		}
-		if len(out) > 0 && &out[0] == &body[0] {
-			t.Fatalf("literal %s: merge returned the delta Body slice itself", lit)
-		}
-		out[0] = 'X'
-		if string(body) != lit {
-			t.Fatalf("literal %s: mutating the merged doc corrupted the Body: %s", lit, body)
+		if got := merged(t, base, writes...); !sameJSON(got, string(wantText)) {
+			t.Fatalf("on %s\n  %s\n  got  %s\n  want %s", base, strings.Join(said, "\n  "), got, wantText)
 		}
 	}
 }

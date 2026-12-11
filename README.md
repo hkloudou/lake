@@ -431,6 +431,21 @@ The numbers are stored with every write and never change. `Path` and
 (`x-oss-meta-path`, `x-oss-meta-merge-type` on OSS), are stored with the
 object, and a read takes them from there.
 
+A merge patch is applied as [RFC 7396](https://www.rfc-editor.org/rfc/rfc7396)
+defines it, with the value at `Path` as its target; the tests are the RFC's
+own cases. Both kinds of write make an object of whatever is in their way: a
+write to `/user/name` where `/user` is a number, a string, an array or
+`null` replaces it by `{"name": …}`, as the RFC does with a target that is
+not an object.
+
+Merging is written on Go's `encoding/json` alone (the module's one
+dependency is the Redis client) and never turns a document into Go values:
+only the objects a write goes into are taken apart. What no write touches
+comes out byte for byte as it went in — a number's digits, a string's
+escapes, the order of members. A written member stays where it is and a new
+one goes last. The document is read once per read, however many writes there
+are to apply.
+
 **Issuing and committing may be two processes.** `NewWriteHandle` takes a
 Resolver, not a Client. An API server with the storage credentials mints
 handles and returns them as JSON; browsers upload directly and post the
@@ -862,18 +877,15 @@ belong to the design as a whole.
   with a `.`, a `-` or a leading digit: write its parent instead.
 - **Objects are not looked at when committed.** `WriteNotify` neither
   fetches the object nor checks that it exists. An invalid, empty or missing
-  body fails every read of the catalog until `RemoveDelta`. So does a write
-  under an array (`/tags/x` where `/tags` is an array); under a string, a
-  number or `null`, the parent is silently replaced by an object.
+  body fails every read of the catalog until `RemoveDelta`. A write under
+  a value that is not an object (`/tags/x` where `/tags` is an array, a
+  string, a number or `null`) silently replaces that value by an object.
 - **A delta is its object's body and metadata together.** Where the write
   goes and how it merges is in the metadata and nowhere else. An upload
   through the presigned URL always has it; an object put there another way,
   or copied by a tool that drops user metadata, fails every read of its
   catalog like any other unusable delta. (A server-side copy keeps metadata
   by default on OSS and S3; a download and re-upload does not.)
-- **An RFC 7396 write drops `null` members of objects inside arrays**
-  (`{"a":[{"b":null,"c":1}]}` stores `{"a":[{"c":1}]}`): the behaviour of the
-  merge-patch library. Write such an array with a Replace.
 - **Stored data is trusted.** A snapshot altered behind Lake's back yields a
   wrong document without an error, and the next snapshot is built on it.
 - **No transaction across catalogs, no conditional write.** Order is notify

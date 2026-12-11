@@ -11,7 +11,6 @@ import (
 	"github.com/hkloudou/lake/v3/internal/index"
 	"github.com/hkloudou/lake/v3/internal/objkey"
 	"github.com/hkloudou/lake/v3/storage"
-	"github.com/tidwall/gjson"
 )
 
 // TestWriteReadRoundTrip exercises the full new-model flow against a real
@@ -37,15 +36,8 @@ func TestWriteReadRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadString: %v", err)
 	}
-	r := gjson.Parse(got)
-	if r.Get("name").String() != "Alice" {
-		t.Errorf("name = %q, want Alice (doc: %s)", r.Get("name").String(), got)
-	}
-	if r.Get("age").Int() != 30 {
-		t.Errorf("age = %d, want 30 (doc: %s)", r.Get("age").Int(), got)
-	}
-	if r.Get("profile.city").String() != "NYC" || r.Get("profile.age").Int() != 31 {
-		t.Errorf("profile = %s, want {city:NYC,age:31}", r.Get("profile").Raw)
+	if want := `{"name":"Alice","age":30,"profile":{"city":"NYC","age":31}}`; got != want {
+		t.Errorf("doc = %s, want %s", got, want)
 	}
 
 	// ReadString triggered an async snapshot save (WithSnapTarget). Wait for it to
@@ -343,7 +335,7 @@ func TestWriteNotify_IdempotentRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gjson.Get(got, "x").Int() != 2 {
+	if got != `{"x":2}` {
 		t.Fatalf("doc = %s, want /x=2 (B must not be overwritten by A's retry)", got)
 	}
 

@@ -18,9 +18,8 @@ const (
 
 var (
 	// Field path: starts with "/", no trailing "/", segments follow JS
-	// variable naming. No "." inside a segment: "/" is the only separator,
-	// so a path maps to a gjson path by replacing "/" with "." and nothing
-	// ever needs escaping.
+	// variable naming. "/" is the only separator: a path is the keys it
+	// walks, split there, and no key ever needs escaping.
 	fieldPathRegex = regexp.MustCompile(`^/([a-zA-Z_$][a-zA-Z0-9_$]*(/[a-zA-Z_$][a-zA-Z0-9_$]*)*)?$`)
 	// Catalog (and sample indicator): segments joined by single "/". A
 	// segment is ASCII letters, digits, "_" and "-", starting with a letter,
