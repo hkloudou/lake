@@ -10,9 +10,9 @@
 > history can be snapshotted and pruned. It is not a data lake — the name only
 > borrows "bodies in object storage".
 
-> **Status: stable.** From `v3.0.0` on, the API, object paths, object metadata
-> and Redis keys change only with a new major version. v3 is not compatible
-> with v2: see [Migrating from v2](#-migrating-from-v2).
+> **⚠️ Status: not production-ready.** v3 is alpha: its API, object paths and
+> Redis keys may still change before `v3.0.0`, with no migration path. The v2
+> line is not recommended for new production use either.
 
 ## 🧠 How it works
 
