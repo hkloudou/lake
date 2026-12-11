@@ -10,9 +10,14 @@
 // holds what Lake itself writes — snapshots — and not client-uploaded deltas.
 // Every process that reads a catalog must then see the same tree; the root
 // may be mounted at a different place on each machine, because a recorded
-// URI names only the bucket and the path below it. Snapshots are what is
-// left when the index is lost, so use this role only on a filesystem as
-// durable as the object store.
+// URI names only the bucket and the path below it.
+//
+// The tree is meant to be a cache. New flushes a file's bytes but does not
+// sync its directory, so whether a file written just before a crash keeps
+// its name is up to the filesystem. Once Put has returned, the index
+// records the snapshot; if the name is lost, every read of the catalog
+// fails. Use New as the snapshot store only on a filesystem that makes a
+// rename durable by itself, never on a local disk.
 //
 // Catalog names are case-sensitive, so the filesystem under a Store must be
 // too; a Cache checks each file against the name it was asked for and needs
@@ -71,8 +76,8 @@ func (b bucket) Get(_ context.Context, path string) ([]byte, error) {
 }
 
 // Put writes the object so that a reader sees the old file or the whole new
-// one, never part of it, and flushes it to disk first: this file is the
-// place of record.
+// one, never part of it. The bytes are flushed before the rename; the
+// directory is not synced after it (see the package documentation).
 func (b bucket) Put(_ context.Context, path string, data []byte) error {
 	name, err := b.file(path)
 	if err != nil {

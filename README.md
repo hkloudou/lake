@@ -389,9 +389,16 @@ client := lake.New(rdb, resolve, lake.WithSnapTarget("file", "snaps"))
 
 Every process that reads a catalog must see the same tree (the mount point
 may differ per machine), and the filesystem must be case-sensitive, as
-catalog names are. A snapshot is written to a temporary file, flushed and
-renamed into place. Use this only on a filesystem as durable as the object
-store; on a local disk, use the cache instead.
+catalog names are.
+
+**The file backend is meant for caches.** A snapshot is written to a
+temporary file, its bytes are flushed and it is renamed into place; Lake
+does not sync the directory. So whether the new name survives a crash is
+up to the filesystem: if it is lost, the write had already succeeded and
+the index records the snapshot, and every read of the catalog fails. Use
+`file.New` as the snapshot store only on a filesystem that makes a rename
+durable by itself; on a local disk, use the cache instead, where a lost
+file is only a miss.
 
 ### Write
 
