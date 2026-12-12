@@ -23,6 +23,11 @@ type cachedStorage struct {
 // snapshot is empty, and Lake refuses one; kept in a cache, it would go on
 // being refused after the backend answers rightly again — for good in a
 // directory, and in Redis for as long as it is read.
+//
+// Known and accepted: an empty entry that a cache already holds, taken in
+// before this was refused here, is still what the cache answers with, and
+// Lake goes on refusing it. Such a cache is to be cleared; a hit is not
+// looked at here.
 func (s cachedStorage) Get(ctx context.Context, path string) ([]byte, error) {
 	return s.cache.Take(ctx, s.namespace, path, func() ([]byte, error) {
 		data, err := s.base.Get(ctx, path)

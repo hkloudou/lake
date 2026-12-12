@@ -89,7 +89,18 @@ Each one removes something; together they explain what is not in the API.
    network — and does not guard against its own caller. A `ListResult`
    changed before it is read, a resolver that returns nothing, a loader
    that ignores its context: those are that program's to get right.
-7. **When in doubt, leave it to the caller.** Authentication, tenancy,
+8. **Any number of processes, and twice does no harm.** Reads, snapshot
+   saves and writes come from many processes at once, and none of them knows
+   of the others. So every step may be taken again, by the same process or
+   by another, and leaves what once would have left: a snapshot saved by two
+   readers is the same snapshot, a handle notified again is the same write
+   while its entry is in the log, an object deleted again is gone, a sample
+   computed twice is one value. The one thing that happens once is the order
+   (principle 1). What a process does to save work — sharing a fetch between
+   its own reads, saving one snapshot of a catalog at a time — is a saving
+   and nothing rests on it; where it cannot tell whether a step was taken,
+   it takes it again.
+9. **When in doubt, leave it to the caller.** Authentication, tenancy,
    retention, body validation, upload size: the embedding program already
    has a policy for each. The price is written down under
    [Limitations](#-limitations).
@@ -327,6 +338,12 @@ the backends your resolver returns; `policy(provider, bucket)` picks the
 cache, or `nil` for none. `Get` reads through it and `Put` writes through it,
 so a snapshot that was just saved is already warm.
 `cached.Wrap(namespace, backend, cache)` does the same for one `Storage`.
+
+**An empty snapshot is never cached.** No snapshot is empty, so an empty
+answer from the backend is an error, and it is stored nowhere: the next read
+asks the backend again. (Known and accepted: an empty entry that a cache
+took in before v3.0.0-alpha.28 stays there and goes on being refused. Clear
+that cache.)
 
 **Snapshots are cached, deltas never.** A snapshot is read on every read of
 its catalog. A delta is read only until the next snapshot absorbs it, and it

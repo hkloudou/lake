@@ -117,51 +117,64 @@ func TestSingleFlight_ReturnsValueAndError(t *testing.T) {
 
 // TestSingleFlight_WaiterDoesNotInheritLeadersCancellation: the shared run
 // uses the leader's context. When that context ends, a waiter whose own
-// context is live must not be handed the leader's context error: it runs fn
-// itself. The join is retried like in testAbnormalLeaderSurfacesErrorToWaiters.
+// context is live must not be handed the leader's error: it runs fn itself.
+//
+// That the leader's context ended is told by the context, not by the words
+// of the error. A context may be cancelled with a reason of its own
+// (context.WithCancelCause), and net/http reports a request cancelled that
+// way with that reason: an error that is neither context.Canceled nor
+// context.DeadlineExceeded. The join is retried like in
+// testAbnormalLeaderSurfacesErrorToWaiters.
 func TestSingleFlight_WaiterDoesNotInheritLeadersCancellation(t *testing.T) {
-	g := new(SingleFlight[int])
-	for attempt := 0; attempt < 100; attempt++ {
-		key := fmt.Sprintf("k%d", attempt)
-		leaderCtx, cancel := context.WithCancel(context.Background())
-		entered := make(chan struct{})
-		go func() {
-			_, _ = g.Do(leaderCtx, key, func() (int, error) {
-				close(entered)
-				<-leaderCtx.Done()
-				return 0, leaderCtx.Err()
-			})
-		}()
-		<-entered
+	for name, reason := range map[string]error{
+		"a plain cancellation":             nil,
+		"a cancellation with its own word": errors.New("the leader's client went away"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := new(SingleFlight[int])
+			for attempt := 0; attempt < 100; attempt++ {
+				key := fmt.Sprintf("k%d", attempt)
+				leaderCtx, cancel := context.WithCancelCause(context.Background())
+				entered := make(chan struct{})
+				go func() {
+					_, _ = g.Do(leaderCtx, key, func() (int, error) {
+						close(entered)
+						<-leaderCtx.Done()
+						return 0, context.Cause(leaderCtx)
+					})
+				}()
+				<-entered
 
-		type result struct {
-			v      int
-			err    error
-			joined bool
-		}
-		done := make(chan result, 1)
-		go func() {
-			joined := false
-			v, err := g.Do(context.Background(), key, func() (int, error) {
-				// Runs after the leader is gone. If the leader had already
-				// been cancelled, this caller waited for it first.
-				joined = leaderCtx.Err() != nil
-				return 42, nil
-			})
-			done <- result{v, err, joined}
-		}()
-		time.Sleep(10 * time.Millisecond) // best-effort; a missed join just retries
-		cancel()
+				type result struct {
+					v      int
+					err    error
+					joined bool
+				}
+				done := make(chan result, 1)
+				go func() {
+					joined := false
+					v, err := g.Do(context.Background(), key, func() (int, error) {
+						// Runs after the leader is gone. If the leader had already
+						// been cancelled, this caller waited for it first.
+						joined = leaderCtx.Err() != nil
+						return 42, nil
+					})
+					done <- result{v, err, joined}
+				}()
+				time.Sleep(10 * time.Millisecond) // best-effort; a missed join just retries
+				cancel(reason)
 
-		res := <-done
-		if res.v != 42 || res.err != nil {
-			t.Fatalf("waiter got (%d, %v), want (42, nil): the leader's cancellation is not the waiter's", res.v, res.err)
-		}
-		if res.joined {
-			return
-		}
+				res := <-done
+				if res.v != 42 || res.err != nil {
+					t.Fatalf("waiter got (%d, %v), want (42, nil): the leader's cancellation is not the waiter's", res.v, res.err)
+				}
+				if res.joined {
+					return
+				}
+			}
+			t.Fatal("waiter never joined the leader's flight in 100 attempts")
+		})
 	}
-	t.Fatal("waiter never joined the leader's flight in 100 attempts")
 }
 
 // TestSingleFlight_WaiterStopsAtItsOwnDeadline: a waiter is bound by its own

@@ -439,34 +439,44 @@ func TestSamplePanicOutsideTheLoaderIsAnError(t *testing.T) {
 
 // TestSampleWaiterSurvivesLeadersCancellation: concurrent callers of
 // one key share one loader run, which uses the first caller's context. When
-// that caller goes away, the others must still get the value.
+// that caller goes away, the others must still get the value — also when it
+// went with a reason of its own (context.WithCancelCause), which a loader
+// that reads through net/http returns as its error in place of
+// context.Canceled.
 func TestSampleWaiterSurvivesLeadersCancellation(t *testing.T) {
-	c, _, ctx := newMemClient(t)
-	entered := make(chan struct{})
-	var once sync.Once
-	s := NewSampler("leader-leaves", oneCatalog, func(lctx context.Context, _ string, _ []*ListResult) (int, error) {
-		once.Do(func() { close(entered) })
-		select {
-		case <-lctx.Done():
-			return 0, lctx.Err()
-		case <-time.After(100 * time.Millisecond):
-			return 7, nil
-		}
-	})
-	leaderCtx, cancel := context.WithCancel(ctx)
-	var wg sync.WaitGroup
-	wg.Go(func() { _, _ = s.Sample(leaderCtx, c, "users") })
-	<-entered
-	var (
-		got int
-		err error
-	)
-	wg.Go(func() { got, err = s.Sample(ctx, c, "users") })
-	time.Sleep(20 * time.Millisecond) // let the second caller join; if it did not, it runs the loader itself
-	cancel()
-	wg.Wait()
-	if got != 7 || err != nil {
-		t.Fatalf("second caller got (%d, %v), want (7, nil)", got, err)
+	for name, reason := range map[string]error{
+		"a plain cancellation":             nil,
+		"a cancellation with its own word": errors.New("the leader's client went away"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, _, ctx := newMemClient(t)
+			entered := make(chan struct{})
+			var once sync.Once
+			s := NewSampler("leader-leaves", oneCatalog, func(lctx context.Context, _ string, _ []*ListResult) (int, error) {
+				once.Do(func() { close(entered) })
+				select {
+				case <-lctx.Done():
+					return 0, context.Cause(lctx)
+				case <-time.After(100 * time.Millisecond):
+					return 7, nil
+				}
+			})
+			leaderCtx, cancel := context.WithCancelCause(ctx)
+			var wg sync.WaitGroup
+			wg.Go(func() { _, _ = s.Sample(leaderCtx, c, "users") })
+			<-entered
+			var (
+				got int
+				err error
+			)
+			wg.Go(func() { got, err = s.Sample(ctx, c, "users") })
+			time.Sleep(20 * time.Millisecond) // let the second caller join; if it did not, it runs the loader itself
+			cancel(reason)
+			wg.Wait()
+			if got != 7 || err != nil {
+				t.Fatalf("second caller got (%d, %v), want (7, nil)", got, err)
+			}
+		})
 	}
 }
 

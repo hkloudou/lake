@@ -24,30 +24,40 @@ func (c *Client) readData(ctx context.Context, list *ListResult) ([]byte, error)
 		return nil, list.Err
 	}
 
-	// The first fetch to fail ends the read: it cancels the others, and its
-	// error is the one returned, not what the cancelling made of theirs. A
+	// The snapshot and the deltas are fetched at once, and the first fetch
+	// to fail ends the read: fail keeps its error and cancels the others. A
 	// delta that cannot be used is then reported as that, and at once, also
 	// while the snapshot is slow to come.
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
+	//
+	// The error is kept here and not given to the context as its cause. A
+	// fetch may be shared with another read of the catalog (a cache's single
+	// flight), and what cancels it comes out of it as its error: with a
+	// cause, the other read would be handed this read's failure. Cancelled
+	// plainly, the other read sees that this one gave up and fetches itself.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	var (
-		base = []byte("{}")
-		wg   sync.WaitGroup
+		base  = []byte("{}")
+		wg    sync.WaitGroup
+		once  sync.Once
+		first error
 	)
+	fail := func(err error) { once.Do(func() { first = err; cancel() }) }
 	if list.LatestSnap != nil {
 		wg.Go(func() {
 			var err error
 			if base, err = c.fetchSnap(ctx, list.LatestSnap.URI); err != nil {
-				cancel(fmt.Errorf("load snapshot: %w", err))
+				fail(fmt.Errorf("load snapshot: %w", err))
 			}
 		})
 	}
-	if err := c.fillBodies(ctx, list.Entries); err != nil {
-		cancel(fmt.Errorf("load deltas: %w", err))
-	}
+	c.fillBodies(ctx, list.Entries, func(err error) { fail(fmt.Errorf("load deltas: %w", err)) })
 	wg.Wait()
-	if err := context.Cause(ctx); err != nil {
-		return nil, err
+	if first != nil {
+		return nil, first
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err // nothing failed, and the caller gave up: not every delta was fetched
 	}
 	result, err := merge.Merge(base, list.Entries)
 	if err != nil {
@@ -71,16 +81,15 @@ func (c *Client) readData(ctx context.Context, list *ListResult) ([]byte, error)
 	return result, nil
 }
 
-// fillBodies loads every delta not yet loaded, up to 10 at a time, stopping
-// at the first failure.
-func (c *Client) fillBodies(ctx context.Context, deltas []index.DeltaInfo) error {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+// fillBodies loads every delta not yet loaded, up to 10 at a time, and
+// returns when the fetches it started are over. One that fails is given to
+// fail the moment it does. fail ends ctx, and no fetch is started once ctx
+// has ended — so a return says nothing about whether every delta was
+// loaded: the caller knows from fail and from ctx.
+func (c *Client) fillBodies(ctx context.Context, deltas []index.DeltaInfo, fail func(error)) {
 	var (
-		wg    sync.WaitGroup
-		sem   = make(chan struct{}, 10)
-		once  sync.Once
-		first error
+		wg  sync.WaitGroup
+		sem = make(chan struct{}, 10)
 	)
 	for i := range deltas {
 		d := &deltas[i]
@@ -98,15 +107,11 @@ func (c *Client) fillBodies(ctx context.Context, deltas []index.DeltaInfo) error
 		wg.Go(func() {
 			defer func() { <-sem }()
 			if err := c.fetchDelta(ctx, d); err != nil {
-				once.Do(func() { first = err; cancel() })
+				fail(err)
 			}
 		})
 	}
 	wg.Wait()
-	if first != nil {
-		return first
-	}
-	return ctx.Err()
 }
 
 // fetchDelta loads one write from its object: the body, and from the

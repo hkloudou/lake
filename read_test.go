@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -11,6 +12,8 @@ import (
 	"github.com/hkloudou/lake/v3/internal/index"
 	"github.com/hkloudou/lake/v3/internal/objkey"
 	"github.com/hkloudou/lake/v3/storage"
+	"github.com/hkloudou/lake/v3/storage/cached"
+	"github.com/hkloudou/lake/v3/storage/file"
 	"github.com/hkloudou/lake/v3/storage/mem"
 )
 
@@ -19,18 +22,20 @@ func TestFillBodies_CanceledContextDoesNotHang(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	done := make(chan error, 1)
+	done := make(chan []error, 1)
 	go func() {
-		done <- c.fillBodies(ctx, []index.DeltaInfo{{
+		var failed []error
+		c.fillBodies(ctx, []index.DeltaInfo{{
 			TsSeq: index.TimeSeqID{Timestamp: 1700000000, SeqID: 1},
 			URI:   "mem://data/missing.dat",
-		}})
+		}}, func(err error) { failed = append(failed, err) })
+		done <- failed
 	}()
 
 	select {
-	case err := <-done:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("err = %v, want context.Canceled", err)
+	case failed := <-done:
+		if len(failed) != 0 {
+			t.Fatalf("fetches failed: %v; want none started under a context that has ended", failed)
 		}
 	case <-time.After(200 * time.Millisecond):
 		t.Fatal("fillBodies hung after context cancellation")
@@ -380,4 +385,197 @@ func TestRead_TheFirstFailureEndsTheRead(t *testing.T) {
 			t.Errorf("the read took %v: it waited for the deltas after the snapshot had failed", took)
 		}
 	})
+}
+
+// heldSnaps is a snapshot bucket whose first fetch stays under way until its
+// context ends, and then says why the way net/http does: with the context's
+// cause. Every later fetch is answered.
+type heldSnaps struct {
+	storage.Storage
+	entered chan struct{} // closed when the first fetch is under way
+	fetches atomic.Int32
+}
+
+func (s *heldSnaps) Get(ctx context.Context, path string) ([]byte, error) {
+	if s.fetches.Add(1) > 1 {
+		return s.Storage.Get(ctx, path)
+	}
+	close(s.entered)
+	<-ctx.Done()
+	return nil, context.Cause(ctx)
+}
+
+// heldDeltas is a delta bucket whose fetches wait to be released.
+type heldDeltas struct {
+	presignBucket
+	release <-chan struct{}
+}
+
+func (s heldDeltas) GetWithMeta(ctx context.Context, path string) ([]byte, map[string]string, error) {
+	select {
+	case <-s.release:
+	case <-ctx.Done():
+		return nil, nil, context.Cause(ctx)
+	}
+	return s.presignBucket.GetWithMeta(ctx, path)
+}
+
+// TestRead_AReadsFailureStaysItsOwn: two reads of one catalog may share the
+// fetch of its snapshot, in the single flight of a cache. When one of them
+// fails on a delta and cancels what it has under way, the other — which
+// listed the catalog before that delta was written, and wants the snapshot
+// alone — fetches the snapshot itself and succeeds. It is not handed the
+// first one's error, about a delta it never listed.
+func TestRead_AReadsFailureStaysItsOwn(t *testing.T) {
+	rdb, prefix := redisTestDB(t, 13), testPrefix(t)
+	cleanupKeys(t, rdb, prefix+":*")
+	store, ctx := mem.New(), context.Background()
+
+	// A catalog with a snapshot, written and read by a client of its own.
+	w := testClient(prefix, rdb, presignResolver(store), WithSnapTarget("mem", "snaps"))
+	writeDelta(t, w, store, "doc", "/", MergeTypeReplace, `{"a":1}`)
+	if _, err := ReadString(ctx, w.List(ctx, "doc")); err != nil {
+		t.Fatal(err)
+	}
+	if !waitFor(func() bool { snap, _ := liveSnap(ctx, w, "doc"); return snap != nil }) {
+		t.Fatal("no snapshot was saved")
+	}
+
+	// The readers' client: a cache in front of the snapshots, a first
+	// snapshot fetch that stays under way until it is cancelled, and deltas
+	// that come when they are released.
+	held := &heldSnaps{Storage: store.Bucket("snaps"), entered: make(chan struct{})}
+	release := make(chan struct{})
+	cache := file.NewCache(t.TempDir(), 0)
+	r := testClient(prefix, rdb, cached.Resolver(func(kind storage.Kind, _, bucket string) (storage.Storage, error) {
+		if kind == storage.Snap {
+			return held, nil
+		}
+		return heldDeltas{presignBucket{store.Bucket(bucket)}, release}, nil
+	}, func(_, _ string) cached.Cache { return cache }))
+
+	early := r.List(ctx, "doc") // the snapshot, and nothing after it
+	bad := writeDelta(t, w, store, "doc", "/b", MergeTypeReplace, ``)
+	late := r.List(ctx, "doc") // the snapshot, and a delta that cannot be used
+
+	var (
+		wg                sync.WaitGroup
+		got               string
+		earlyErr, lateErr error
+	)
+	wg.Go(func() { _, lateErr = ReadString(ctx, late) })
+	<-held.entered // the late read is fetching the snapshot
+	wg.Go(func() { got, earlyErr = ReadString(ctx, early) })
+	time.Sleep(50 * time.Millisecond) // let the early read join that fetch; if it did not, it fetches by itself
+	close(release)                    // the late read's delta comes, and fails it
+	wg.Wait()
+
+	if lateErr == nil || !strings.Contains(lateErr.Error(), bad.URI) {
+		t.Errorf("the late read = %v; want the error of its delta at %s", lateErr, bad.URI)
+	}
+	if earlyErr != nil || got != `{"a":1}` {
+		t.Errorf("the early read = %q, %v; want the snapshot's document: the other read's failure is not its own", got, earlyErr)
+	}
+}
+
+// racingDeltas is a delta bucket for one interleaving: the object at slow is
+// under way until its context ends, says so on noticed, and takes a moment
+// more to return; every other object waits until that one is under way, and
+// then comes.
+type racingDeltas struct {
+	presignBucket
+	slow             string
+	entered, noticed chan struct{}
+}
+
+func (s racingDeltas) GetWithMeta(ctx context.Context, path string) ([]byte, map[string]string, error) {
+	if path == s.slow {
+		close(s.entered)
+		<-ctx.Done()
+		close(s.noticed)
+		time.Sleep(50 * time.Millisecond)
+		return nil, nil, ctx.Err()
+	}
+	select {
+	case <-s.entered:
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	}
+	return s.presignBucket.GetWithMeta(ctx, path)
+}
+
+// lateSnaps is a snapshot bucket that fails, with an error of its own, once
+// after is closed.
+type lateSnaps struct {
+	storage.Storage
+	after <-chan struct{}
+}
+
+func (s lateSnaps) Get(ctx context.Context, _ string) ([]byte, error) {
+	select {
+	case <-s.after:
+	case <-ctx.Done():
+	}
+	return nil, errors.New("late snapshot failure")
+}
+
+// TestRead_ADeltasFailureEndsTheReadAtOnce: the first failure is the first
+// in time, whichever fetch it is. With the snapshot and two deltas under
+// way, a delta that cannot be used ends the read the moment it fails — not
+// once the other delta has wound up, by when a snapshot that failed after it
+// would have been taken for the first, and the entry to remove not named.
+func TestRead_ADeltasFailureEndsTheReadAtOnce(t *testing.T) {
+	rdb, prefix := redisTestDB(t, 13), testPrefix(t)
+	cleanupKeys(t, rdb, prefix+":*")
+	store, ctx := mem.New(), context.Background()
+
+	w := testClient(prefix, rdb, presignResolver(store), WithSnapTarget("mem", "snaps"))
+	writeDelta(t, w, store, "doc", "/", MergeTypeReplace, `{"a":1}`)
+	if _, err := ReadString(ctx, w.List(ctx, "doc")); err != nil {
+		t.Fatal(err)
+	}
+	if !waitFor(func() bool { snap, _ := liveSnap(ctx, w, "doc"); return snap != nil }) {
+		t.Fatal("no snapshot was saved")
+	}
+	bad := writeDelta(t, w, store, "doc", "/b", MergeTypeReplace, ``)
+	slow := writeDelta(t, w, store, "doc", "/c", MergeTypeReplace, `3`)
+	_, _, slowPath, err := objkey.ParseURI(slow.URI)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	entered, noticed := make(chan struct{}), make(chan struct{})
+	r := testClient(prefix, rdb, func(kind storage.Kind, _, bucket string) (storage.Storage, error) {
+		if kind == storage.Snap {
+			return lateSnaps{store.Bucket(bucket), noticed}, nil
+		}
+		return racingDeltas{presignBucket{store.Bucket(bucket)}, slowPath, entered, noticed}, nil
+	})
+	_, err = ReadString(ctx, r.List(ctx, "doc"))
+	if err == nil || !strings.Contains(err.Error(), bad.URI) || !strings.Contains(err.Error(), "RemoveDelta") {
+		t.Fatalf("the read = %v; want the error of the delta at %s, which failed first", err, bad.URI)
+	}
+}
+
+// TestRead_ACallersCancellationIsReturnedAsTheStorageSaysIt: when the caller
+// gives up, the read's error is what its fetches made of that, and Lake puts
+// nothing in its place. A caller may cancel with a reason of its own
+// (context.WithCancelCause); a storage that answers with the context's
+// error is then still recognised as a cancellation.
+func TestRead_ACallersCancellationIsReturnedAsTheStorageSaysIt(t *testing.T) {
+	rdb, prefix := redisTestDB(t, 13), testPrefix(t)
+	cleanupKeys(t, rdb, prefix+":*")
+	store, stalled := mem.New(), new(atomic.Bool)
+	c := testClient(prefix, rdb, func(_ storage.Kind, _, bucket string) (storage.Storage, error) {
+		return stalling{presignBucket{store.Bucket(bucket)}, stalled}, nil
+	})
+	writeDelta(t, c, store, "doc", "/", MergeTypeReplace, `{"a":1}`)
+	stalled.Store(true)
+
+	ctx, cancel := context.WithCancelCause(context.Background())
+	time.AfterFunc(20*time.Millisecond, func() { cancel(errors.New("the client went away")) })
+	_, err := ReadString(ctx, c.List(ctx, "doc"))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("the read = %v; want an error that is context.Canceled", err)
+	}
 }

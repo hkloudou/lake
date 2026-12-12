@@ -2,7 +2,6 @@ package xsync
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 )
@@ -12,8 +11,15 @@ import (
 //
 // Every caller is bound by its own context only. A waiter whose context ends
 // stops waiting; and a waiter does not inherit the leader's cancellation: if
-// the shared run ended with a context error while the waiter's own context is
-// still live, the waiter runs fn itself.
+// the shared run failed when the leader's context had ended, a waiter whose
+// own context is still live runs fn itself.
+//
+// Whether the leader had given up is asked of its context, not read from the
+// error. A context cancelled with a cause of its own (context.WithCancelCause)
+// comes out of net/http as that cause, which is no context error, and would
+// pass for a failure of the work itself. Running fn once more is what every
+// use here can afford: fn fetches, or computes from what was fetched, and
+// doing that twice leaves what once would have.
 //
 // If fn does not complete normally (it panics, or exits via runtime.Goexit),
 // the abnormal exit keeps propagating in the leader caller and waiters
@@ -24,9 +30,10 @@ type SingleFlight[T any] struct {
 }
 
 type call[T any] struct {
-	done chan struct{} // closed once val and err are set
+	done chan struct{} // closed once val, err and left are set
 	val  T
 	err  error
+	left bool // the leader's context had ended when fn returned
 }
 
 func (g *SingleFlight[T]) Do(ctx context.Context, key string, fn func() (T, error)) (T, error) {
@@ -49,8 +56,8 @@ func (g *SingleFlight[T]) Do(ctx context.Context, key string, fn func() (T, erro
 			var zero T
 			return zero, ctx.Err()
 		}
-		if ctx.Err() == nil && (errors.Is(running.err, context.Canceled) || errors.Is(running.err, context.DeadlineExceeded)) {
-			continue // the leader's context ended, not this caller's
+		if running.err != nil && running.left && ctx.Err() == nil {
+			continue // the leader gave up, not this caller
 		}
 		return running.val, running.err
 	}
@@ -75,6 +82,7 @@ func (g *SingleFlight[T]) Do(ctx context.Context, key string, fn func() (T, erro
 	}()
 
 	c.val, c.err = fn()
+	c.left = ctx.Err() != nil
 	completed = true
 	return c.val, c.err
 }
