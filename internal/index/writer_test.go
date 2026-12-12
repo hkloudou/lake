@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -120,6 +121,40 @@ func TestSnapRoundTrip(t *testing.T) {
 	}
 	if got.StopTsSeq != stop || got.URI != uri {
 		t.Fatalf("got %+v, want stop=%v uri=%q", got, stop, uri)
+	}
+}
+
+// TestLockSnap：快照保存锁同一时间只给一个调用方，一分钟后自己过期；
+// AddSnap 把它释放，不论那个快照有没有被记录——保存到了这一步就是结束了。
+// 锁是按 catalog 的。
+func TestLockSnap(t *testing.T) {
+	rdb, prefix := indexTestRedis(t)
+	x, ctx := New(rdb, prefix), context.Background()
+	stop := write(t, x, "users", 1)
+
+	if got, err := x.LockSnap(ctx, "users"); err != nil || !got {
+		t.Fatalf("the first LockSnap = %v, %v; want the lock", got, err)
+	}
+	if got, err := x.LockSnap(ctx, "users"); err != nil || got {
+		t.Fatalf("a second LockSnap = %v, %v; want it refused", got, err)
+	}
+	if got, err := x.LockSnap(ctx, "orders"); err != nil || !got {
+		t.Fatalf("LockSnap of another catalog = %v, %v; want the lock", got, err)
+	}
+	if ttl, err := rdb.TTL(ctx, prefix+":l:users").Result(); err != nil || ttl <= 0 || ttl > time.Minute {
+		t.Fatalf("the lock's ttl = %v, %v; want a minute at most", ttl, err)
+	}
+
+	for name, at := range map[string]TimeSeqID{
+		"a snapshot that is recorded":     stop,
+		"a snapshot that is not recorded": {Timestamp: stop.Timestamp, SeqID: stop.SeqID + 1}, // 日志里没有这个截止点
+	} {
+		if err := x.AddSnap(ctx, "users", at, snapURI("users", at)); err != nil {
+			t.Fatalf("%s: AddSnap: %v", name, err)
+		}
+		if got, err := x.LockSnap(ctx, "users"); err != nil || !got {
+			t.Fatalf("%s: LockSnap after it = %v, %v; want the lock, released by AddSnap", name, got, err)
+		}
 	}
 }
 

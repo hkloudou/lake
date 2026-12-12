@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
 // Notify 提交一个已经上传的 delta：它分配一个 TimeSeqID 并追加条目（见
@@ -32,8 +35,32 @@ func (x *Index) Notify(ctx context.Context, catalog, uri string) (TimeSeqID, err
 // score 最高的记录是当前快照，所以截止点更旧的记录会被记下，但永远不会被
 // 读到。被拒绝时是一次静默的空操作，刚写入的那个快照对象此后就没有任何
 // 地方指向它。
+//
+// 它同时释放 catalog 的快照保存锁（见 LockSnap）。
 func (x *Index) AddSnap(ctx context.Context, catalog string, stop TimeSeqID, uri string) error {
-	return luaAddSnap.Run(ctx, x.rdb, []string{x.snapKey(catalog), x.deltaKey(catalog)}, uri, scoreArg(stop)).Err()
+	return luaAddSnap.Run(ctx, x.rdb, []string{x.snapKey(catalog), x.deltaKey(catalog), x.lockKey(catalog)}, uri, scoreArg(stop)).Err()
+}
+
+// snapLockTTL 是快照保存锁多久之后自己过期。它是固定的。
+const snapLockTTL = time.Minute
+
+// LockSnap 为 catalog 的一次快照保存取锁，并返回有没有取到。锁是一个键，
+// 只在它不存在时才设置，一分钟后自己过期。
+//
+// 这把锁只是一项节省。Lake 被许多互不知晓的进程同时调用：它们同时读到同一次
+// 新写入，合并出同一份文档，也都想把它保存为快照。有了锁，只有一个进程
+// 上传那份文档。没有任何东西依赖它：锁丢了、过期了，最坏也只是同一个快照
+// 多存一次（见 README 的原则 8）。所以它没有持有者标识，也不续期。
+//
+// 保存结束时，AddSnap 把锁删掉。保存失败时锁留到过期：在那之前，不管是
+// 哪个进程，都不再为这个 catalog 尝试保存。这样，快照存储出故障时，不是
+// 每次读取都把整份文档再上传一遍。
+func (x *Index) LockSnap(ctx context.Context, catalog string) (bool, error) {
+	err := x.rdb.SetArgs(ctx, x.lockKey(catalog), 1, redis.SetArgs{Mode: "NX", TTL: snapLockTTL}).Err()
+	if err == redis.Nil {
+		return false, nil // 锁已经在了
+	}
+	return err == nil, err
 }
 
 // scoreArg 是作为 Redis 参数的 tsSeq 的 score：能读回同一个 double 的最短

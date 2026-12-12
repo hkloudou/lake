@@ -839,41 +839,52 @@ func TestCollect_RealWritesStayReadable(t *testing.T) {
 }
 
 // TestCollect_StopsDeletingWhenItsContextIsDone：被要求停止的 Collect
-// 不再删除任何东西。它还没处理到的对象不会去尝试，所以不计为失败；这次
-// 运行以 context 的错误结束，下一次运行从这次停下的地方接着做。
+// 不再删除任何东西。它还没处理到的对象不会去尝试，被叫停打断的那一次删除
+// 也不是“没删成”，所以都不计为失败；这次运行以 context 的错误结束，下一次
+// 运行从这次停下的地方接着做。
 func TestCollect_StopsDeletingWhenItsContextIsDone(t *testing.T) {
-	rdb := redisTestDB(t, 13)
-	prefix := testPrefix(t)
-	cleanupKeys(t, rdb, prefix+":*")
-	store := mem.New()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	deletes := 0
-	c := testClient(prefix, rdb, func(_ storage.Kind, _, bucket string) (storage.Storage, error) {
-		return guarded{Bucket: store.Bucket(bucket), deleteErr: func(string) error {
-			if deletes++; deletes == 3 {
-				cancel() // 第三次删除是最后一次：它照常完成，随后这次运行被要求停止
+	for name, interrupted := range map[string]bool{
+		"the stop comes after a delete": false, // 第三次删除照常完成，随后被要求停止
+		"the stop cuts a delete short":  true,  // 第三次删除进行到一半被打断，像网络请求那样返回 context 的错误
+	} {
+		t.Run(name, func(t *testing.T) {
+			rdb := redisTestDB(t, 13)
+			prefix := testPrefix(t)
+			cleanupKeys(t, rdb, prefix+":*")
+			store := mem.New()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			deletes := 0
+			c := testClient(prefix, rdb, func(_ storage.Kind, _, bucket string) (storage.Storage, error) {
+				return guarded{Bucket: store.Bucket(bucket), deleteErr: func(string) error {
+					if deletes++; deletes == 3 {
+						cancel()
+						if interrupted {
+							return ctx.Err()
+						}
+					}
+					return nil
+				}}, nil
+			}, WithSnapTarget("mem", "snaps"))
+			h := newHistory(t, c, store)
+			for i := 0; i < 10; i++ {
+				h.delta("users", "data", 5*day)
 			}
-			return nil
-		}}, nil
-	}, WithSnapTarget("mem", "snaps"))
-	h := newHistory(t, c, store)
-	for i := 0; i < 10; i++ {
-		h.delta("users", "data", 5*day)
-	}
-	h.snap("users", 2*day, 99, `{"k1":1}`, true)
+			h.snap("users", 2*day, 99, `{"k1":1}`, true)
 
-	res, err := c.Collect(ctx, "users", keepLeast)
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("err = %v, want the context's error", err)
-	}
-	if deletes != 3 || res.Failed != 0 {
-		t.Fatalf("%d objects were deleted and %d counted as failed; want 3 and 0 (result %+v)", deletes, res.Failed, res)
-	}
+			res, err := c.Collect(ctx, "users", keepLeast)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("err = %v, want the context's error", err)
+			}
+			if deletes != 3 || res.Failed != 0 {
+				t.Fatalf("%d deletes were tried and %d counted as failed; want 3 and 0 (result %+v)", deletes, res.Failed, res)
+			}
 
-	// 下一次运行把活干完：已经不在的三个对象计为已删除，剩下的七个现在删除。
-	res, err = c.Collect(context.Background(), "users", keepLeast)
-	if err != nil || res != (Collected{Deltas: 10}) {
-		t.Fatalf("the next run = %+v, %v; want all ten entries collected", res, err)
+			// 下一次运行把活干完：已经不在的对象计为已删除，剩下的现在删除。
+			res, err = c.Collect(context.Background(), "users", keepLeast)
+			if err != nil || res != (Collected{Deltas: 10}) {
+				t.Fatalf("the next run = %+v, %v; want all ten entries collected", res, err)
+			}
+		})
 	}
 }

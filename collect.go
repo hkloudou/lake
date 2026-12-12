@@ -214,12 +214,12 @@ func (c *Client) Collect(ctx context.Context, catalog string, k Keep) (res Colle
 			gone := make([]string, 0, len(page.Entries))
 			for _, e := range page.Entries {
 				if ctx.Err() != nil {
-					// 被要求停止：剩下的不再尝试，所以也不计为失败。（已知
-					// 并接受：被这次停止打断的那一次删除尝试过了，但没有
-					// 成功，会被计入。）
-					break
+					break // 被要求停止：剩下的不再尝试，所以也不计为失败
 				}
 				if err := c.deleteObject(ctx, kind, e.URI); err != nil {
+					if ctx.Err() != nil {
+						break // 这次删除是被叫停打断的，不是没删成：同样不计为失败
+					}
 					if res.Failed++; firstFailure == nil {
 						firstFailure = fmt.Errorf("%s: %w", e.URI, err)
 					}

@@ -35,6 +35,17 @@ func (c *Client) saveSnapshotAsync(catalog, shard string, stop index.TimeSeqID, 
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), snapSaveTimeout)
 	defer cancel()
+	// 别的进程可能正在保存同一份快照：先取锁，取不到就不保存（见
+	// index.LockSnap）。取到之后，保存结束时锁由 AddSnap 释放；保存失败则
+	// 留到它自己过期，这一分钟里不会再为这个 catalog 尝试保存。
+	locked, err := c.idx.LockSnap(ctx, catalog)
+	if err != nil {
+		c.emitEvent(catalog, "SnapshotError", map[string]any{"stop": stop.String(), "err": "snapshot lock: " + err.Error()})
+		return
+	}
+	if !locked {
+		return
+	}
 	_, _ = c.saveSnapshot(ctx, catalog, shard, stop, data)
 }
 

@@ -166,9 +166,13 @@ return {live[1], live[2], line, redis.call("ZRANGEBYSCORE", KEYS[2], ARGV[3], "(
 // 记录，但永远不会被读到。这个 score 是截止点的 TimeSeqID.Score，也就是
 // notifyScript 给它截止的那个 delta 的同一个 double，所以两者的 score 逐位
 // 相同。
-// KEYS[1] = 快照 zset，KEYS[2] = delta zset；ARGV[1] = uri，ARGV[2] = 截止点
-// 的 score。已记录则返回 1。
+//
+// 它同时释放快照保存锁（见 LockSnap），不论有没有记录：到这一步，这次保存
+// 已经结束了。到不了这一步的保存，也就是失败的保存，锁会留到自己过期。
+// KEYS[1] = 快照 zset，KEYS[2] = delta zset，KEYS[3] = 快照保存锁；
+// ARGV[1] = uri，ARGV[2] = 截止点的 score。已记录则返回 1。
 const addSnapScript = `
+redis.call("DEL", KEYS[3])
 if redis.call("ZCOUNT", KEYS[2], ARGV[2], ARGV[2]) == 0 then
   return 0
 end
