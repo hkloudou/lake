@@ -230,3 +230,14 @@ func TestWrap_DeleteGoesToTheBackend(t *testing.T) {
 		t.Errorf("Delete on a backend that cannot delete = %v, want ErrDeleteNotSupported", err)
 	}
 }
+
+// TestResolver_ANilStorageIsNotWrapped: a resolver that returns no storage
+// and no error has made a mistake, and Lake says so when it is handed nil.
+// Wrapped, the nil would look like a storage and fail at its first use.
+func TestResolver_ANilStorageIsNotWrapped(t *testing.T) {
+	inner := func(storage.Kind, string, string) (storage.Storage, error) { return nil, nil }
+	got, err := Resolver(inner, func(_, _ string) Cache { return newMapCache() })(storage.Snap, "oss", "snaps")
+	if got != nil || err != nil {
+		t.Fatalf("Resolver = %v, %v; want the nil it was given", got, err)
+	}
+}

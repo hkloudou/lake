@@ -228,6 +228,9 @@ func (c *Client) Collect(ctx context.Context, catalog string, k Keep) (res Colle
 			cut = cut || page.Line != (TimeSeqID{})
 			gone := make([]string, 0, len(page.Entries))
 			for _, e := range page.Entries {
+				if ctx.Err() != nil {
+					break // told to stop: what is left is not tried, and so not counted as failed
+				}
 				if err := c.deleteObject(ctx, kind, e.URI); err != nil {
 					if res.Failed++; firstFailure == nil {
 						firstFailure = fmt.Errorf("%s: %w", e.URI, err)

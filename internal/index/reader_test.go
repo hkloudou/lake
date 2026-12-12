@@ -2,6 +2,7 @@ package index
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -147,5 +148,29 @@ func TestWindowSeconds(t *testing.T) {
 		if got := windowSeconds(window); got != want {
 			t.Errorf("windowSeconds(%v) = %d, want %d", window, got, want)
 		}
+	}
+}
+
+// TestIterateSnapsStopsWhenItsContextIsDone: once the context is done the
+// walk ends with its error, and fn is not called for the catalogs that are
+// left in the batch — where each call would only fail the same way.
+func TestIterateSnapsStopsWhenItsContextIsDone(t *testing.T) {
+	rdb, prefix := indexTestRedis(t)
+	x := New(rdb, prefix)
+	for i := 0; i < 20; i++ {
+		catalog := fmt.Sprintf("c%02d", i)
+		stop := TimeSeqID{Timestamp: 1700000000, SeqID: int64(i + 1)}
+		record(t, x, catalog, stop, snapURI(catalog, stop))
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	calls := 0
+	err := x.IterateSnaps(ctx, func(string, SnapInfo) bool {
+		if calls++; calls == 3 {
+			cancel()
+		}
+		return true
+	})
+	if !errors.Is(err, context.Canceled) || calls != 3 {
+		t.Fatalf("IterateSnaps = %v after %d calls; want context.Canceled after 3", err, calls)
 	}
 }

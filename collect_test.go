@@ -856,3 +856,45 @@ func TestCollect_RealWritesStayReadable(t *testing.T) {
 		t.Errorf("snapshot records = %v, want the live one only", got)
 	}
 }
+
+// TestCollect_StopsDeletingWhenItsContextIsDone: a Collect that is told to
+// stop deletes nothing more. The objects it has not got to are not tried, so
+// they are not counted as failed; the run ends with the context's error, and
+// the next run picks up where this one stopped.
+func TestCollect_StopsDeletingWhenItsContextIsDone(t *testing.T) {
+	rdb := redisTestDB(t, 13)
+	prefix := testPrefix(t)
+	cleanupKeys(t, rdb, prefix+":*")
+	store := mem.New()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	deletes := 0
+	c := testClient(prefix, rdb, func(_ storage.Kind, _, bucket string) (storage.Storage, error) {
+		return guarded{Bucket: store.Bucket(bucket), deleteErr: func(string) error {
+			if deletes++; deletes == 3 {
+				cancel() // the third delete is the last one: it goes through, then the run is told to stop
+			}
+			return nil
+		}}, nil
+	}, WithSnapTarget("mem", "snaps"))
+	h := newHistory(t, c, store)
+	for i := 0; i < 10; i++ {
+		h.delta("users", "data", 5*day)
+	}
+	h.snap("users", 2*day, 99, `{"k1":1}`, true)
+
+	res, err := c.Collect(ctx, "users", keepLeast)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want the context's error", err)
+	}
+	if deletes != 3 || res.Failed != 0 {
+		t.Fatalf("%d objects were deleted and %d counted as failed; want 3 and 0 (result %+v)", deletes, res.Failed, res)
+	}
+
+	// The next run finishes the job: the three objects that are gone count
+	// as deleted, the seven that are left are deleted now.
+	res, err = c.Collect(context.Background(), "users", keepLeast)
+	if err != nil || res != (Collected{Deltas: 10}) {
+		t.Fatalf("the next run = %+v, %v; want all ten entries collected", res, err)
+	}
+}

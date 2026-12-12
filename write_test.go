@@ -521,3 +521,14 @@ func TestShard(t *testing.T) {
 		t.Fatalf("a sharded object of another catalog was committed: %v", err)
 	}
 }
+
+// TestNewWriteHandle_AResolverThatReturnsNothing: no storage and no error is
+// the resolver's mistake, and the error says so instead of saying the
+// backend cannot presign.
+func TestNewWriteHandle_AResolverThatReturnsNothing(t *testing.T) {
+	resolve := func(storage.Kind, string, string) (storage.Storage, error) { return nil, nil }
+	_, err := NewWriteHandle(context.Background(), WriteRequest{Catalog: "users", Path: "/", MergeType: MergeTypeReplace, Provider: "mem", Bucket: "data"}, resolve)
+	if err == nil || errors.Is(err, ErrPresignNotSupported) || !strings.Contains(err.Error(), "nil storage") {
+		t.Fatalf("NewWriteHandle = %v, want an error about the nil storage", err)
+	}
+}

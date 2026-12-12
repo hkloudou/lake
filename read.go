@@ -1,6 +1,7 @@
 package lake
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -143,7 +144,13 @@ func (c *Client) fetchSnap(ctx context.Context, uri string) (data []byte, err er
 	if err != nil {
 		return nil, err
 	}
-	return st.Get(ctx, path)
+	// An empty object is no document, and Lake never saves one. Merged as if
+	// it were nothing, the next write would become the whole catalog and be
+	// saved as its snapshot, with all that the lost one held gone for good.
+	if data, err = st.Get(ctx, path); err == nil && len(bytes.TrimSpace(data)) == 0 {
+		return nil, fmt.Errorf("snapshot %s is empty", uri)
+	}
+	return data, err
 }
 
 // locate resolves provider://bucket/path through the Resolver: the storage

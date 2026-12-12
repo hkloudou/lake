@@ -271,9 +271,16 @@ func (x *Index) IterateSnaps(ctx context.Context, fn func(catalog string, snap S
 			if len(top) == 0 {
 				continue // deleted since the scan saw it
 			}
+			if err := ctx.Err(); err != nil {
+				return err // not one call of fn more, where each would only fail
+			}
 			uri, _ := top[0].Member.(string)
 			stop, err := decodeEntry(uri, top[0].Score)
 			if err != nil {
+				// Known and accepted: a record that is not a URI is passed
+				// over. The walk is for maintenance, and one bad record must
+				// not end it for every catalog after it; a List of that
+				// catalog says what is wrong with it.
 				continue
 			}
 			if !fn(strings.TrimPrefix(key, prefix), SnapInfo{StopTsSeq: stop, URI: uri}) {

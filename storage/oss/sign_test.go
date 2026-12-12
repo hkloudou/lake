@@ -1,6 +1,7 @@
 package oss
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -79,5 +80,38 @@ func TestSignIsOfTheWholeRequest(t *testing.T) {
 	same := map[string]string{"content-type": "application/json", "X-Oss-Meta-Path": " /a ", "User-Agent": "anything", "Accept-Encoding": "gzip"}
 	if got := sign("PUT", "bkt", "users/x.dat", "cn-hangzhou", "ak", "sk", same, time.Minute, at).Get("x-oss-signature"); got != base {
 		t.Error("the case of a header name, spaces around a value or a header that is not signed changed the signature")
+	}
+}
+
+// TestSignOrdersHeadersByName: the signed headers go in the order of their
+// names. A name that is the beginning of another comes first, though the
+// line "name:value" of the longer one sorts before it when the next
+// character is less than ":" — a "-" or a digit. These signatures are the
+// official SDK's (aliyun-oss-go-sdk v3.0.2, signature version 4) for the
+// same request at the same moment.
+func TestSignOrdersHeadersByName(t *testing.T) {
+	at, err := time.Parse("20060102T150405Z", "20261212T050334Z")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		names []string
+		want  string
+	}{
+		{[]string{"path", "merge-type"}, "65138fe67bc2aa60d64bd9169e788744c71c420e7bf926de67543456f2598974"},
+		{[]string{"type", "user"}, "15ae36d8c1c9628fb7d042b672ee42eb50587611ce467ace3543b9dcf77a153e"},
+		{[]string{"a", "a-b"}, "58643e940a5c9bc8b7b4dfc87e504aea81f1e62c11c1de2167426d29fc647019"},
+		{[]string{"a", "a1"}, "47d27a12421bbba9b659c2e496a61628bd40d80955232e3818ea7ce8572c6ad8"},
+		{[]string{"foo", "foo-bar"}, "026904e1378e7dc457ea0d5bac16fe0fa951bb71448d034911ffa795f48cb6ab"},
+		{[]string{"a", "a-b", "a1", "ab", "b"}, "cdf5ca3cb8579661fb0ec2209fbdf525d93ab69cb3d7d0d4510e83bbcb3a6ee9"},
+	} {
+		headers := map[string]string{"x-oss-forbid-overwrite": "true"}
+		for i, name := range tc.names {
+			headers["x-oss-meta-"+name] = fmt.Sprintf("v%d", i)
+		}
+		q := sign("PUT", "bkt", "acme/c42/orders/0123456789abcdef0123456789abcdef.dat", "cn-hangzhou", "ak-example", "sk-example-secret", headers, 900*time.Second, at)
+		if got := q.Get("x-oss-signature"); got != tc.want {
+			t.Errorf("metadata %v: signature %s, want the SDK's %s", tc.names, got, tc.want)
+		}
 	}
 }

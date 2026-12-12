@@ -32,13 +32,22 @@ func sign(method, bucket, key, region, accessKey, secretKey string, headers map[
 		"x-oss-expires":           {strconv.FormatInt(int64(ttl/time.Second), 10)},
 	}
 
-	var signed []string
+	// The signed headers go in the order of their names. Sorting the lines
+	// "name:value" instead puts "x-oss-meta-a-b" before "x-oss-meta-a", a
+	// "-" being less than the ":" that ends the shorter name.
+	values := map[string]string{}
+	var names []string
 	for k, v := range headers {
 		if k = strings.ToLower(k); k == "content-type" || k == "content-md5" || strings.HasPrefix(k, "x-oss-") {
-			signed = append(signed, k+":"+strings.TrimSpace(v)+"\n")
+			values[k] = strings.TrimSpace(v)
+			names = append(names, k)
 		}
 	}
-	sort.Strings(signed)
+	sort.Strings(names)
+	signed := make([]string, len(names))
+	for i, name := range names {
+		signed[i] = name + ":" + values[name] + "\n"
+	}
 	params := make([]string, 0, len(q))
 	for k := range q {
 		params = append(params, escape(k)+"="+escape(q.Get(k)))

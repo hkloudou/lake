@@ -80,8 +80,8 @@ func Resolver(inner storage.Resolver, policy func(provider, bucket string) Cache
 	}
 	return func(kind storage.Kind, provider, bucket string) (storage.Storage, error) {
 		base, err := inner(kind, provider, bucket)
-		if err != nil || kind != storage.Snap {
-			return base, err
+		if err != nil || base == nil || kind != storage.Snap {
+			return base, err // a nil storage is left for Lake to refuse, not wrapped into one that looks like something
 		}
 		c := policy(provider, bucket)
 		if c == nil {

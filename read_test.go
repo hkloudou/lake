@@ -238,3 +238,43 @@ func TestRead_ABodyNestedTooDeepForItsPathFailsTheRead(t *testing.T) {
 		t.Fatalf("after the removal: %s, %v", got, err)
 	}
 }
+
+// TestRead_AnEmptySnapshotIsAnError: an empty object is no document, and Lake
+// never saves one. Read as if it were nothing, the catalog would be whatever
+// was written after it — and that would be saved as the next snapshot, with
+// all the lost one held gone for good. The read fails instead, with or
+// without writes after the snapshot, and nothing is saved.
+func TestRead_AnEmptySnapshotIsAnError(t *testing.T) {
+	for name, emptied := range map[string]string{"no bytes at all": "", "only white space": " \n"} {
+		t.Run(name, func(t *testing.T) {
+			c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
+			writeDelta(t, c, store, "doc", "/", MergeTypeReplace, `{"history":"all of it"}`)
+			if _, err := ReadString(ctx, c.List(ctx, "doc")); err != nil {
+				t.Fatal(err)
+			}
+			if !waitFor(func() bool { snap, _ := liveSnap(ctx, c, "doc"); return snap != nil }) {
+				t.Fatal("no snapshot was saved")
+			}
+			snap, _ := liveSnap(ctx, c, "doc")
+			_, _, path, err := objkey.ParseURI(snap.URI)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Bucket("snaps").Put(ctx, path, []byte(emptied)); err != nil {
+				t.Fatal(err)
+			}
+
+			if got, err := ReadString(ctx, c.List(ctx, "doc")); err == nil || !strings.Contains(err.Error(), "is empty") {
+				t.Fatalf("with nothing after the snapshot: %q, %v; want an error", got, err)
+			}
+			writeDelta(t, c, store, "doc", "/a", MergeTypeRFC7396, `{"b":1}`)
+			if got, err := ReadString(ctx, c.List(ctx, "doc")); err == nil || !strings.Contains(err.Error(), "is empty") {
+				t.Fatalf("with a write after the snapshot: %q, %v; want an error", got, err)
+			}
+			time.Sleep(50 * time.Millisecond) // a snapshot of the wrong document would be saved by now
+			if now, _ := liveSnap(ctx, c, "doc"); now == nil || now.URI != snap.URI {
+				t.Fatalf("the live snapshot changed: %+v", now)
+			}
+		})
+	}
+}

@@ -122,6 +122,9 @@ func NewWriteHandle(ctx context.Context, req WriteRequest, resolve storage.Resol
 	if err != nil {
 		return nil, fmt.Errorf("resolve %s://%s: %w", req.Provider, req.Bucket, err)
 	}
+	if st == nil {
+		return nil, fmt.Errorf("resolver returned nil storage for %s://%s", req.Provider, req.Bucket)
+	}
 	presigner, ok := st.(storage.Presigner)
 	if !ok {
 		return nil, ErrPresignNotSupported

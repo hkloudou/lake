@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -560,5 +561,91 @@ func TestError_AnAnswerThatIsNotFromOSS(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "502 Bad Gateway") || strings.Contains(err.Error(), "request )") {
 		t.Fatalf("the error does not say what happened: %v", err)
+	}
+}
+
+// TestNew_ARedirectIsNotFollowed: a signed URL is for one address. Go would
+// repeat a PUT or a DELETE that is sent elsewhere as a GET there, and that
+// GET's 200 would pass for the upload or the delete — a snapshot recorded
+// that was never stored, an entry trimmed whose object is still there. The
+// redirect is the answer, and it is not a success.
+func TestNew_ARedirectIsNotFollowed(t *testing.T) {
+	c, err := New(Config{Region: "cn-test", AccessKey: "ak", SecretKey: "sk"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seen []string
+	c.http.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		seen = append(seen, r.Method+" "+r.URL.Path)
+		if r.URL.Path == "/landing" {
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("welcome")), Request: r}, nil
+		}
+		return &http.Response{StatusCode: http.StatusFound, Header: http.Header{"Location": {"https://elsewhere.example/landing"}}, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+	})
+	ctx, b := context.Background(), c.Bucket("bkt")
+	if err := b.Put(ctx, "orders/1_1.snap", []byte(`{}`)); err == nil || !strings.Contains(err.Error(), "302") {
+		t.Errorf("Put through a redirect = %v, want an error that says 302", err)
+	}
+	if err := b.(storage.Deleter).Delete(ctx, "orders/1_1.snap"); err == nil {
+		t.Error("Delete through a redirect reported success")
+	}
+	if _, err := b.Get(ctx, "orders/1_1.snap"); err == nil {
+		t.Error("Get through a redirect returned what was at the other address")
+	}
+	if want := []string{"PUT /orders/1_1.snap", "DELETE /orders/1_1.snap", "GET /orders/1_1.snap"}; !slices.Equal(seen, want) {
+		t.Errorf("requests sent: %v, want %v", seen, want)
+	}
+}
+
+// TestNew_AProgramsOwnDefaultTransportIsKept: a program that has put a
+// transport of its own in http.DefaultTransport — a proxy, tracing — has
+// Lake's requests go through it, as every other request of the program does.
+func TestNew_AProgramsOwnDefaultTransportIsKept(t *testing.T) {
+	was := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = was })
+	var through int
+	http.DefaultTransport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		through++
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{}`)), Request: r}, nil
+	})
+	c, err := New(Config{Region: "cn-test", AccessKey: "ak", SecretKey: "sk"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Bucket("bkt").Get(context.Background(), "users/x.dat"); err != nil || through != 1 {
+		t.Fatalf("Get = %v, with %d requests through the program's transport; want 1", err, through)
+	}
+}
+
+// TestPresignPut_OnlyWhatCanBeAHeaderIsSigned: what is signed is sent as
+// headers. A value with a line break in it would be signed as a second
+// header — here a copy from another bucket — which whoever holds the URL
+// could then send with Lake's signature on it. It is refused, and so is a
+// metadata name that is not one.
+func TestPresignPut_OnlyWhatCanBeAHeaderIsSigned(t *testing.T) {
+	c, err := New(Config{Region: "cn-hangzhou", AccessKey: "ak", SecretKey: "sk"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, ctx := c.Bucket("bkt").(storage.Presigner), context.Background()
+	for name, opts := range map[string]storage.PresignOptions{
+		"a content type that brings a header":   {ContentType: "application/json\nx-oss-copy-source:/private/secret.json"},
+		"a content type with a carriage return": {ContentType: "application/json\r\nx-oss-object-acl:public-read"},
+		"a metadata value that brings a header": {UserMetadata: map[string]string{"path": "/a\nx-oss-copy-source:/private/secret.json"}},
+		"a metadata name with a colon":          {UserMetadata: map[string]string{"a:b": "v"}},
+		"a metadata name with a line break":     {UserMetadata: map[string]string{"a\nx-oss-object-acl": "public-read"}},
+		"a metadata name with a space":          {UserMetadata: map[string]string{"a b": "v"}},
+		"an empty metadata name":                {UserMetadata: map[string]string{"": "v"}},
+	} {
+		if up, err := p.PresignPut(ctx, "users/x.dat", opts); err == nil {
+			t.Errorf("%s was signed: %v", name, up.Headers)
+		}
+	}
+	up, err := p.PresignPut(ctx, "users/x.dat", storage.PresignOptions{
+		ContentType:  "application/json; charset=utf-8",
+		UserMetadata: map[string]string{"Path": "/profile/name_$1.v2-a", "merge-type": "2"},
+	})
+	if err != nil || up.Headers["x-oss-meta-path"] != "/profile/name_$1.v2-a" || up.Headers["x-oss-meta-merge-type"] != "2" || up.Headers["Content-Type"] != "application/json; charset=utf-8" {
+		t.Fatalf("an ordinary upload: %v, %v", up.Headers, err)
 	}
 }

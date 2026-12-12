@@ -100,7 +100,7 @@ func New(cfg Config) (*Client, error) {
 	if !regionRegex.MatchString(cfg.Region) || strings.HasPrefix(cfg.Region, "oss-") {
 		return nil, fmt.Errorf("oss: Region %q is not a region id such as %q (without \"oss-\" in front of it)", cfg.Region, "cn-hangzhou")
 	}
-	c := &Client{region: cfg.Region, accessKey: cfg.AccessKey, secretKey: cfg.SecretKey, http: &http.Client{Transport: newTransport()}}
+	c := &Client{region: cfg.Region, accessKey: cfg.AccessKey, secretKey: cfg.SecretKey, http: newHTTPClient()}
 	c.host = c.publicHost()
 	if os.Getenv("FC_REGION") == cfg.Region {
 		c.host = "oss-" + cfg.Region + "-internal.aliyuncs.com"
@@ -108,22 +108,30 @@ func New(cfg Config) (*Client, error) {
 	return c, nil
 }
 
-// newTransport is Go's default transport with room to keep the connections
-// of a read. A read fetches a snapshot and up to ten deltas at once, all
-// from one bucket, and a bucket is one host; the default keeps two idle
-// connections per host, so every read would open nine and close them again,
-// a TCP and a TLS handshake each. Here a host may keep as many as the pool
-// holds in all.
-func newTransport() *http.Transport {
-	t := &http.Transport{}
+// newHTTPClient is the client every request of one Client goes through.
+//
+// It follows no redirect. A signed URL is for one address; Go would repeat a
+// PUT or a DELETE that is sent elsewhere as a GET there, and that GET's 200
+// would pass for the upload or the delete. A redirect is returned as the
+// answer it is, which is not a success.
+//
+// Its transport is Go's default one with room to keep the connections of a
+// read. A read fetches a snapshot and up to ten deltas at once, all from one
+// bucket, and a bucket is one host; the default keeps two idle connections
+// per host, so every read would open nine and close them again, a TCP and a
+// TLS handshake each. Here a host may keep as many as the pool holds in all.
+// A program that has put a transport of its own in http.DefaultTransport — a
+// proxy, tracing — keeps it: that one is used as it is.
+func newHTTPClient() *http.Client {
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	if d, ok := http.DefaultTransport.(*http.Transport); ok {
-		t = d.Clone()
+		t := d.Clone()
+		if t.MaxIdleConnsPerHost = t.MaxIdleConns; t.MaxIdleConnsPerHost <= 0 {
+			t.MaxIdleConnsPerHost = 100 // no limit in all: a hundred a host is plenty
+		}
+		client.Transport = t
 	}
-	if t.MaxIdleConns <= 0 {
-		t.MaxIdleConns = 100
-	}
-	t.MaxIdleConnsPerHost = t.MaxIdleConns
-	return t
+	return client
 }
 
 // publicHost is where anyone reaches the region.
@@ -214,6 +222,20 @@ func (b *bucket) GetWithMeta(ctx context.Context, path string) ([]byte, map[stri
 	return data, meta, nil
 }
 
+// metaNameRegex is what OSS takes as the name of a piece of user metadata.
+var metaNameRegex = regexp.MustCompile(`^[a-z0-9-]+$`)
+
+// headerValue reports whether s can be the value of a header: no control
+// character, a line break above all.
+func headerValue(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 // metaPrefix is what OSS puts in front of a user metadata key, in a request
 // header and in a response header alike.
 const metaPrefix = "x-oss-meta-"
@@ -273,12 +295,23 @@ func (b *bucket) PresignPut(_ context.Context, path string, opts storage.Presign
 	if ttl > 7*24*time.Hour {
 		return storage.PresignedUpload{}, fmt.Errorf("oss: a signed URL is valid for seven days at most, not %v", ttl)
 	}
+	// What is signed here is sent as headers, one line each. A value with a
+	// line break in it would be signed as a header of its own — an
+	// "x-oss-copy-source", say — and whoever holds the URL could then send
+	// that header with Lake's signature on it. No header can hold one, so
+	// such a value is refused; and so is a metadata name that is not one.
 	headers := map[string]string{"x-oss-forbid-overwrite": "true"}
 	if opts.ContentType != "" {
+		if !headerValue(opts.ContentType) {
+			return storage.PresignedUpload{}, fmt.Errorf("oss: the content type %q cannot be a header's value", opts.ContentType)
+		}
 		headers["Content-Type"] = opts.ContentType
 	}
 	for k, v := range opts.UserMetadata {
-		headers[metaPrefix+strings.ToLower(k)] = v
+		if k = strings.ToLower(k); !metaNameRegex.MatchString(k) || !headerValue(v) {
+			return storage.PresignedUpload{}, fmt.Errorf("oss: user metadata %q=%q: a name is lower-case letters, digits and \"-\", a value has no control character", k, v)
+		}
+		headers[metaPrefix+k] = v
 	}
 	return storage.PresignedUpload{URL: b.url(b.c.publicHost(), http.MethodPut, path, headers, ttl), Method: "PUT", Headers: headers}, nil
 }
