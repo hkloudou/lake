@@ -61,6 +61,14 @@ type WriteRequest struct {
 // client can do the upload and ship it back to a notify endpoint. Who may
 // mint or notify is not Lake's concern: authenticate those endpoints at the
 // HTTP layer.
+//
+// Known and accepted: that includes the provider and the bucket in URI.
+// WriteNotify checks that the URI is a delta object of Catalog and nothing
+// about where it is; Lake resolves whatever provider and bucket a handle
+// names. A handle is meant to come back as it was issued — signed by the
+// endpoint that minted it, a JWT for instance — so there is no list of
+// allowed buckets here, and no parser of URIs for a caller to check one
+// with.
 type WriteHandle struct {
 	Catalog string `json:"catalog"`
 	URI     string `json:"uri"` // provider://bucket/key: the write's entry in the index

@@ -77,6 +77,10 @@ func (c *Client) fillBodies(ctx context.Context, deltas []index.DeltaInfo) error
 		if len(d.Body) > 0 {
 			continue
 		}
+		// Known and accepted: the slot is waited for before ctx is looked at.
+		// A fetch under way returns as soon as ctx is cancelled, so after a
+		// failure or a cancellation that wait is the time one of them takes
+		// to notice.
 		sem <- struct{}{}
 		if ctx.Err() != nil {
 			break

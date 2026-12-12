@@ -119,6 +119,9 @@ func (c *Client) storageFor(kind storage.Kind, provider, bucket string) (storage
 	if provider == "" || bucket == "" {
 		return nil, fmt.Errorf("lake: empty provider/bucket (%q/%q)", provider, bucket)
 	}
+	// Known and accepted: a formatted key and one lock for every object
+	// fetched. Beside the request to the object store that follows, neither
+	// can be measured.
 	key := fmt.Sprintf("%d|%s|%s", kind, provider, bucket)
 	c.storMu.Lock()
 	defer c.storMu.Unlock()
