@@ -154,9 +154,14 @@ func (b *bucket) url(host, method, path string, headers map[string]string, ttl t
 	return "https://" + b.name + "." + host + "/" + escapePath(path) + "?" + q.Encode()
 }
 
-// do sends one request and returns its response when OSS accepted it. What
-// OSS refuses comes back as an *Error.
-func (b *bucket) do(ctx context.Context, method, path string, body []byte) (*http.Response, error) {
+// do sends one request and returns its response when OSS did what was asked.
+// Every other answer comes back as an *Error.
+//
+// OSS says so with one status for each request, done: 200 for a whole object
+// and for a PUT, 204 for a DELETE, the ones its own SDK takes. No other 2xx
+// counts. A 206 is a part of the object: read as all of it, the part would
+// be merged, and saved as the catalog's snapshot.
+func (b *bucket) do(ctx context.Context, method, path string, body []byte, done int) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, b.url(b.c.host, method, path, nil, requestTTL), bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("oss: %s %s: %w", strings.ToLower(method), path, err)
@@ -169,7 +174,7 @@ func (b *bucket) do(ctx context.Context, method, path string, body []byte) (*htt
 		}
 		return nil, fmt.Errorf("oss: %s %s: %w", strings.ToLower(method), path, err)
 	}
-	if resp.StatusCode/100 == 2 {
+	if resp.StatusCode == done {
 		return resp, nil
 	}
 	defer resp.Body.Close()
@@ -204,7 +209,7 @@ func (b *bucket) Get(ctx context.Context, path string) ([]byte, error) {
 // GetWithMeta is one GET: OSS returns an object's user metadata as
 // x-oss-meta-* headers of the same response that carries its body.
 func (b *bucket) GetWithMeta(ctx context.Context, path string) ([]byte, map[string]string, error) {
-	resp, err := b.do(ctx, http.MethodGet, path, nil)
+	resp, err := b.do(ctx, http.MethodGet, path, nil, http.StatusOK)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -241,7 +246,7 @@ func headerValue(s string) bool {
 const metaPrefix = "x-oss-meta-"
 
 func (b *bucket) Put(ctx context.Context, path string, data []byte) error {
-	resp, err := b.do(ctx, http.MethodPut, path, data)
+	resp, err := b.do(ctx, http.MethodPut, path, data, http.StatusOK)
 	if err != nil {
 		return err
 	}
@@ -253,7 +258,7 @@ func (b *bucket) Put(ctx context.Context, path string, data []byte) error {
 // there, which is what was asked for. Every other failure — AccessDenied,
 // NoSuchBucket, the network — is returned.
 func (b *bucket) Delete(ctx context.Context, path string) error {
-	resp, err := b.do(ctx, http.MethodDelete, path, nil)
+	resp, err := b.do(ctx, http.MethodDelete, path, nil, http.StatusNoContent)
 	var refused *Error
 	if errors.As(err, &refused) && refused.Status == http.StatusNotFound && refused.Code == "NoSuchKey" {
 		return nil

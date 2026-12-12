@@ -118,6 +118,45 @@ func TestWrap_ReadThroughCachesMiss(t *testing.T) {
 	}
 }
 
+// TestWrap_AnEmptyAnswerIsNotKept: no snapshot is empty, so Lake refuses an
+// empty one. Kept in a cache, it would go on being refused after the backend
+// answers rightly again: a directory keeps a file for good, and Redis for as
+// long as it is read. It is refused here already and stored nowhere, so the
+// next read asks the backend, and what that answers is kept.
+func TestWrap_AnEmptyAnswerIsNotKept(t *testing.T) {
+	for name, open := range map[string]func(*testing.T) (Cache, string){
+		"a map":       func(*testing.T) (Cache, string) { return newMapCache(), "oss/snaps" },
+		"a directory": func(t *testing.T) (Cache, string) { return file.NewCache(t.TempDir(), 0), "oss/snaps" },
+		"redis":       func(t *testing.T) (Cache, string) { c, ns := redisCacheForTest(t); return c, ns },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cache, namespace := open(t)
+			ctx := context.Background()
+			for i, emptied := range []string{"", " \n"} {
+				base, path := newCountingStore(), fmt.Sprintf("orders/170000000%d_1.snap", i)
+				w := Wrap(namespace, base, cache)
+				if err := base.Put(ctx, path, []byte(emptied)); err != nil {
+					t.Fatal(err)
+				}
+				if got, err := w.Get(ctx, path); err == nil || !strings.Contains(err.Error(), "is empty") {
+					t.Fatalf("Get of %q = %q, %v; want an error that says it is empty", emptied, got, err)
+				}
+				if err := base.Put(ctx, path, []byte(`{"total":7}`)); err != nil { // the backend answers rightly again
+					t.Fatal(err)
+				}
+				for range 2 {
+					if got, err := w.Get(ctx, path); err != nil || string(got) != `{"total":7}` {
+						t.Fatalf("Get after %q = %q, %v; want the snapshot", emptied, got, err)
+					}
+				}
+				if n := base.gets.Load(); n != 2 {
+					t.Fatalf("backend gets = %d, want 2: the empty answer, then the snapshot once", n)
+				}
+			}
+		})
+	}
+}
+
 // TestResolver_PolicyRoutesCache: the combinator wraps a snapshot backend
 // only when policy returns a non-nil cache, and a nil policy returns inner
 // unchanged.

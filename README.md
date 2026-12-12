@@ -154,13 +154,18 @@ func main() {
         log.Fatal(err)
     }
 
-    // 3. Upload the body yourself, with every header of h.Upload.Headers.
+    // 3. Upload the body yourself, with every header of h.Upload.Headers,
+    //    and follow no redirect: Go repeats a redirected PUT as a GET, and
+    //    that GET's 200 would pass for the upload's.
     body := []byte(`{"name":"Alice","age":30}`)
     req, _ := http.NewRequestWithContext(ctx, h.Upload.Method, h.Upload.URL, bytes.NewReader(body))
     for k, v := range h.Upload.Headers {
         req.Header.Set(k, v)
     }
-    resp, err := http.DefaultClient.Do(req)
+    uploader := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+        return http.ErrUseLastResponse
+    }}
+    resp, err := uploader.Do(req)
     if err != nil {
         log.Fatal(err)
     }
@@ -482,6 +487,9 @@ provider and bucket in its URI: authorize them there as at begin.
 
 - `Provider` and `Bucket` are ASCII `[a-zA-Z0-9][a-zA-Z0-9._-]*`, at most 128
   bytes each. The object store's own, tighter rules still apply.
+- **An uploader follows no redirect.** The URL is signed for one address. A
+  client that follows one may repeat the PUT as a GET at the other address,
+  and take that GET's `200` for the upload's.
 - **An object is created once.** The OSS URL is signed with
   `x-oss-forbid-overwrite`. An upload retry that gets
   `409 FileAlreadyExists` has succeeded: go on to `WriteNotify`. This holds
@@ -608,8 +616,8 @@ answer.
 
 **`RemoveDelta`** is for the delta that fails every read. Lake does not
 look at a body when it is committed, so one that cannot be applied — invalid
-JSON, a patch under an array — fails the merge on every read, and no snapshot
-gets past it. The error names the entry; pass its `tsSeq`
+JSON, a body nested too deep for its path — fails the merge on every read,
+and no snapshot gets past it. The error names the entry; pass its `tsSeq`
 (`1700000000_42`) as it is. There the removal is exact: nothing can hold a
 delta that never merged.
 
@@ -729,6 +737,11 @@ credentials need permission to delete.
   objects of a catalog removed with `DeleteCatalog`, uploads that were never
   notified, and a snapshot object whose save was never recorded. Nothing in
   the index names them.
+- *A run that is stopped leaves its last deletes indexed* (known and
+  accepted). Objects are deleted first and their entries removed from the
+  index after; a `Collect` whose context ends in between has deleted the
+  objects and not the entries. They are below the line, so no read asks for
+  them, and the next run finds the objects gone and removes the entries.
 - *One run may leave a superseded snapshot for the next* (known and
   accepted). Entries are read 1000 at a time, each page after the last
   score of the one before. Two records of one stop — saved by two processes

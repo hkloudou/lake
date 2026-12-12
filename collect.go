@@ -239,6 +239,12 @@ func (c *Client) Collect(ctx context.Context, catalog string, k Keep) (res Colle
 				}
 				gone = append(gone, e.URI)
 			}
+			// Known and accepted: when ctx has ended, this trim fails with it
+			// and the objects just deleted stay indexed. It is not run under
+			// a context of its own: told to stop, Collect stops. Nothing
+			// reads those entries — they are below the line — and to the
+			// next run their objects are gone already, which is a delete
+			// that succeeded, so it trims them.
 			n, err := trim(ctx, catalog, gone)
 			*removed += int(n)
 			if err != nil {

@@ -24,21 +24,30 @@ func (c *Client) readData(ctx context.Context, list *ListResult) ([]byte, error)
 		return nil, list.Err
 	}
 
+	// The first fetch to fail ends the read: it cancels the others, and its
+	// error is the one returned, not what the cancelling made of theirs. A
+	// delta that cannot be used is then reported as that, and at once, also
+	// while the snapshot is slow to come.
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	var (
-		base    = []byte("{}")
-		baseErr error
-		wg      sync.WaitGroup
+		base = []byte("{}")
+		wg   sync.WaitGroup
 	)
 	if list.LatestSnap != nil {
-		wg.Go(func() { base, baseErr = c.fetchSnap(ctx, list.LatestSnap.URI) })
+		wg.Go(func() {
+			var err error
+			if base, err = c.fetchSnap(ctx, list.LatestSnap.URI); err != nil {
+				cancel(fmt.Errorf("load snapshot: %w", err))
+			}
+		})
 	}
-	deltaErr := c.fillBodies(ctx, list.Entries)
+	if err := c.fillBodies(ctx, list.Entries); err != nil {
+		cancel(fmt.Errorf("load deltas: %w", err))
+	}
 	wg.Wait()
-	if baseErr != nil {
-		return nil, fmt.Errorf("load snapshot: %w", baseErr)
-	}
-	if deltaErr != nil {
-		return nil, fmt.Errorf("load deltas: %w", deltaErr)
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
 	}
 	result, err := merge.Merge(base, list.Entries)
 	if err != nil {

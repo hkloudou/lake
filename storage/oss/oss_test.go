@@ -400,7 +400,11 @@ func TestNew_InsideFunctionCompute(t *testing.T) {
 		}
 		c.http = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
 			own = append(own, r.URL.Scheme+"://"+r.URL.Host)
-			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+			status := http.StatusOK
+			if r.Method == http.MethodDelete {
+				status = http.StatusNoContent // what OSS answers a delete with
+			}
+			return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
 		})}
 		b := c.Bucket("bkt")
 		if _, err := b.Get(ctx, "users/x.dat"); err != nil {
@@ -561,6 +565,41 @@ func TestError_AnAnswerThatIsNotFromOSS(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "502 Bad Gateway") || strings.Contains(err.Error(), "request )") {
 		t.Fatalf("the error does not say what happened: %v", err)
+	}
+}
+
+// TestDo_ARequestIsDoneAtOneStatus: OSS answers the GET of a whole object and
+// a PUT with 200, and a DELETE with 204. No other answer means the request
+// was done, a 206 least of all: it carries a part of the object, which a read
+// would merge — and save as the catalog's snapshot — as if it were all of it.
+func TestDo_ARequestIsDoneAtOneStatus(t *testing.T) {
+	c, err := New(Config{Region: "cn-test", AccessKey: "ak", SecretKey: "sk"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var status int
+	c.http.Transport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("1")), Request: r}, nil
+	})
+	ctx, b := context.Background(), c.Bucket("bkt")
+	for _, request := range []struct {
+		method string
+		done   int
+		send   func() error
+	}{
+		{"GET", http.StatusOK, func() error { _, err := b.Get(ctx, "orders/1_1.snap"); return err }},
+		{"PUT", http.StatusOK, func() error { return b.Put(ctx, "orders/1_1.snap", []byte("123")) }},
+		{"DELETE", http.StatusNoContent, func() error { return b.(storage.Deleter).Delete(ctx, "orders/1_1.snap") }},
+	} {
+		for _, status = range []int{200, 201, 202, 203, 204, 206} {
+			err := request.send()
+			if status == request.done && err != nil {
+				t.Errorf("%s answered %d: %v, want it done", request.method, status, err)
+			}
+			if status != request.done && (err == nil || !strings.Contains(err.Error(), http.StatusText(status))) {
+				t.Errorf("%s answered %d: %v, want an error that says %q", request.method, status, err, http.StatusText(status))
+			}
+		}
 	}
 }
 

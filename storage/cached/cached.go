@@ -1,7 +1,9 @@
 package cached
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 
 	"github.com/hkloudou/lake/v3/storage"
 )
@@ -16,9 +18,18 @@ type cachedStorage struct {
 
 // Get is read-through: a cache hit skips the backend; a miss loads from the
 // backend and stores the result.
+//
+// An empty answer is an error here already, and so is not stored. No
+// snapshot is empty, and Lake refuses one; kept in a cache, it would go on
+// being refused after the backend answers rightly again — for good in a
+// directory, and in Redis for as long as it is read.
 func (s cachedStorage) Get(ctx context.Context, path string) ([]byte, error) {
 	return s.cache.Take(ctx, s.namespace, path, func() ([]byte, error) {
-		return s.base.Get(ctx, path)
+		data, err := s.base.Get(ctx, path)
+		if err == nil && len(bytes.TrimSpace(data)) == 0 {
+			return nil, fmt.Errorf("cached: %s/%s is empty", s.namespace, path)
+		}
+		return data, err
 	})
 }
 

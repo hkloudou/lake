@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/hkloudou/lake/v3/internal/index"
 	"github.com/hkloudou/lake/v3/internal/objkey"
 	"github.com/hkloudou/lake/v3/storage"
+	"github.com/hkloudou/lake/v3/storage/mem"
 )
 
 func TestFillBodies_CanceledContextDoesNotHang(t *testing.T) {
@@ -277,4 +279,105 @@ func TestRead_AnEmptySnapshotIsAnError(t *testing.T) {
 			}
 		})
 	}
+}
+
+// stalling is a bucket whose fetches, once on is set, wait for their context
+// to end, as a backend that does not answer.
+type stalling struct {
+	presignBucket
+	on *atomic.Bool
+}
+
+func (s stalling) wait(ctx context.Context) error {
+	if !s.on.Load() {
+		return nil
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (s stalling) Get(ctx context.Context, path string) ([]byte, error) {
+	if err := s.wait(ctx); err != nil {
+		return nil, err
+	}
+	return s.presignBucket.Get(ctx, path)
+}
+
+func (s stalling) GetWithMeta(ctx context.Context, path string) ([]byte, map[string]string, error) {
+	if err := s.wait(ctx); err != nil {
+		return nil, nil, err
+	}
+	return s.presignBucket.GetWithMeta(ctx, path)
+}
+
+// TestRead_TheFirstFailureEndsTheRead: a read fetches its snapshot and its
+// deltas at once, and the first fetch to fail ends it. The others are
+// cancelled, not waited for, and the error is that first failure's. So a
+// delta that cannot be used is reported as such, with the entry to remove,
+// even while the snapshot does not come: behind the snapshot's timeout
+// nobody would find it. And a snapshot that cannot be had is reported at
+// once, not after every delta has been fetched for nothing.
+func TestRead_TheFirstFailureEndsTheRead(t *testing.T) {
+	// A catalog with a snapshot, and backends that can be made to stall.
+	setup := func(t *testing.T) (c *Client, store *mem.Store, snaps, deltas *atomic.Bool) {
+		rdb, prefix := redisTestDB(t, 13), testPrefix(t)
+		cleanupKeys(t, rdb, prefix+":*")
+		store, snaps, deltas = mem.New(), new(atomic.Bool), new(atomic.Bool)
+		c = testClient(prefix, rdb, func(kind storage.Kind, _, bucket string) (storage.Storage, error) {
+			if kind == storage.Snap {
+				return stalling{presignBucket{store.Bucket(bucket)}, snaps}, nil
+			}
+			return stalling{presignBucket{store.Bucket(bucket)}, deltas}, nil
+		}, WithSnapTarget("mem", "snaps"))
+		ctx := context.Background()
+		writeDelta(t, c, store, "doc", "/", MergeTypeReplace, `{"a":1}`)
+		if _, err := ReadString(ctx, c.List(ctx, "doc")); err != nil {
+			t.Fatal(err)
+		}
+		if !waitFor(func() bool { snap, _ := liveSnap(ctx, c, "doc"); return snap != nil }) {
+			t.Fatal("no snapshot was saved")
+		}
+		return c, store, snaps, deltas
+	}
+	// read is one read that gives up after two seconds, and how long it took.
+	read := func(c *Client) (time.Duration, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		start := time.Now()
+		_, err := ReadString(ctx, c.List(ctx, "doc"))
+		return time.Since(start), err
+	}
+
+	t.Run("a delta that cannot be used, and a snapshot that does not come", func(t *testing.T) {
+		c, store, snaps, _ := setup(t)
+		bad := writeDelta(t, c, store, "doc", "/b", MergeTypeReplace, ``)
+		snaps.Store(true)
+		took, err := read(c)
+		if err == nil || !strings.Contains(err.Error(), "is empty") || !strings.Contains(err.Error(), bad.URI) || !strings.Contains(err.Error(), "RemoveDelta") {
+			t.Errorf("the read = %v; want the error of the delta at %s, which says how to remove it", err, bad.URI)
+		}
+		if took > time.Second {
+			t.Errorf("the read took %v: it waited for the snapshot after the delta had failed", took)
+		}
+	})
+	t.Run("a snapshot that is gone, and deltas that do not come", func(t *testing.T) {
+		c, store, _, deltas := setup(t)
+		writeDelta(t, c, store, "doc", "/b", MergeTypeReplace, `2`)
+		snap, _ := liveSnap(context.Background(), c, "doc")
+		_, _, path, err := objkey.ParseURI(snap.URI)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Bucket("snaps").Delete(context.Background(), path); err != nil {
+			t.Fatal(err)
+		}
+		deltas.Store(true)
+		took, err := read(c)
+		if err == nil || !strings.Contains(err.Error(), "load snapshot") || errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("the read = %v; want the error of the snapshot", err)
+		}
+		if took > time.Second {
+			t.Errorf("the read took %v: it waited for the deltas after the snapshot had failed", took)
+		}
+	})
 }
