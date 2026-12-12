@@ -320,6 +320,39 @@ func TestCache_SweepEdges(t *testing.T) {
 	}
 }
 
+// TestCache_SweepCountsWhatItCouldNotRemove: a file that is old enough and
+// cannot be removed, here because its directory is read-only, still takes
+// its space, so it is in the bytes that remain and not among the removed.
+func TestCache_SweepCountsWhatItCouldNotRemove(t *testing.T) {
+	root, ctx := t.TempDir(), context.Background()
+	c := NewCache(root, time.Hour)
+	if err := c.Set(ctx, "ns", "users/1_1.snap", []byte("12345")); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "ns", "users")
+	onDisk := filepath.Join(dir, "1_1.snap")
+	age(t, onDisk, 1000*time.Hour)
+	info, err := os.Stat(onDisk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+	if err := os.Remove(onDisk); err == nil {
+		t.Skip("this user can remove a file from a read-only directory")
+	}
+
+	removed, remaining, err := c.Sweep(ctx, time.Hour)
+	if err != nil || removed != 0 || remaining != info.Size() {
+		t.Fatalf("Sweep = %d removed, %d bytes, %v; want 0 removed and the %d bytes still there", removed, remaining, err, info.Size())
+	}
+	if _, err := os.Stat(onDisk); err != nil {
+		t.Fatalf("the file is gone: %v", err)
+	}
+}
+
 // TestCache_LoaderErrorIsNotStored: a failed load is returned and leaves no
 // entry behind.
 func TestCache_LoaderErrorIsNotStored(t *testing.T) {

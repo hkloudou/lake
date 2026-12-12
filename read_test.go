@@ -200,3 +200,41 @@ func TestAnObjectWithoutItsMetadataFailsLoudly(t *testing.T) {
 		})
 	}
 }
+
+// TestRead_ABodyNestedTooDeepForItsPathFailsTheRead: a body nested as deep
+// as encoding/json reads is valid on its own, and one key above it makes the
+// document one level too deep. Such a write fails the read like any body
+// that cannot be used: every Read* returns the error, which names the write,
+// no snapshot is saved from it, and RemoveDelta brings the catalog back.
+// Merged and snapshotted instead, it would have failed every decoding read
+// from then on, with nothing left to remove.
+func TestRead_ABodyNestedTooDeepForItsPathFailsTheRead(t *testing.T) {
+	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
+	writeDelta(t, c, store, "doc", "/", MergeTypeReplace, `{"ok":1}`)
+	deep := writeDelta(t, c, store, "doc", "/a", MergeTypeReplace, strings.Repeat("[", 10000)+"0"+strings.Repeat("]", 10000))
+
+	for name, read := range map[string]func(*ListResult) error{
+		"ReadBytes":  func(l *ListResult) error { _, err := ReadBytes(ctx, l); return err },
+		"ReadString": func(l *ListResult) error { _, err := ReadString(ctx, l); return err },
+		"ReadMap":    func(l *ListResult) error { _, err := ReadMap(ctx, l); return err },
+	} {
+		err := read(c.List(ctx, "doc"))
+		if err == nil || !strings.Contains(err.Error(), "nested too deep") || !strings.Contains(err.Error(), deep.URI) {
+			t.Errorf("%s: %v; want an error that says the body is nested too deep and names %s", name, err, deep.URI)
+		}
+	}
+	if snap, err := liveSnap(ctx, c, "doc"); err != nil || snap != nil {
+		t.Fatalf("a snapshot was saved from a document that cannot be read: %+v, %v", snap, err)
+	}
+
+	list := c.List(ctx, "doc")
+	if len(list.Entries) != 2 {
+		t.Fatalf("entries = %d, want 2", len(list.Entries))
+	}
+	if removed, err := c.RemoveDelta(ctx, "doc", list.Entries[1].TsSeq.String()); err != nil || !removed {
+		t.Fatalf("RemoveDelta: %v, %v", removed, err)
+	}
+	if got, err := ReadString(ctx, c.List(ctx, "doc")); err != nil || got != `{"ok":1}` {
+		t.Fatalf("after the removal: %s, %v", got, err)
+	}
+}

@@ -206,7 +206,8 @@ func TestRequestsCarryWhatWasSigned(t *testing.T) {
 // and what a request is signed for. Anything that is not an id is refused,
 // the old way of writing an endpoint above all.
 func TestNew_Region(t *testing.T) {
-	for _, region := range []string{"cn-hangzhou", "ap-southeast-1", "cn-shanghai-finance-1", "us-west-1", "cn-hzjbp"} {
+	t.Setenv("FC_REGION", "") // whatever the machine running the test says
+	for _, region := range []string{"cn-hangzhou", "ap-southeast-1", "us-west-1", "cn-north-2-gov-1"} {
 		c, err := New(Config{Region: region, AccessKey: "ak", SecretKey: "sk"})
 		if err != nil {
 			t.Errorf("region %q: %v", region, err)
@@ -376,8 +377,8 @@ func TestRealBucket_AnUploadKeepsItsMetadata(t *testing.T) {
 // TestNew_InsideFunctionCompute: which network Lake's own requests take is
 // not a setting. FC_REGION names the region a function runs in; a Client of
 // that same region sends its requests to the region's internal host, and one
-// of any other region — one whose name merely begins with it included — to
-// the public host. An upload URL is for a client, who is anywhere, so it
+// of any other region — one whose id merely begins with it included, here a
+// made-up one — to the public host. An upload URL is for a client, who is anywhere, so it
 // names the public host either way.
 func TestNew_InsideFunctionCompute(t *testing.T) {
 	ctx := context.Background()
@@ -423,11 +424,12 @@ func TestNew_InsideFunctionCompute(t *testing.T) {
 		}
 	}
 
+	t.Setenv("FC_REGION", "") // whatever the machine running the test says
 	check("outside Function Compute", "cn-shanghai", "oss-cn-shanghai.aliyuncs.com")
 
 	t.Setenv("FC_REGION", "cn-shanghai")
 	check("in a function of cn-shanghai", "cn-shanghai", "oss-cn-shanghai-internal.aliyuncs.com")
-	check("in a function of cn-shanghai", "cn-shanghai-finance-1", "oss-cn-shanghai-finance-1.aliyuncs.com")
+	check("in a function of cn-shanghai", "cn-shanghai-2", "oss-cn-shanghai-2.aliyuncs.com")
 	check("in a function of cn-shanghai", "cn-hangzhou", "oss-cn-hangzhou.aliyuncs.com")
 }
 

@@ -191,6 +191,58 @@ func TestMerge_ABodyThatIsNotJSONFails(t *testing.T) {
 	}
 }
 
+// TestMerge_ADocumentIsNeverNestedDeeperThanItCanBeRead: encoding/json reads
+// a document 10000 levels deep and no further. A body that deep is valid on
+// its own, and a write puts it below the keys of its path: the write is
+// refused, as any body that cannot be used is, so that no document is merged
+// — and no snapshot saved — that a decoding read could not read.
+func TestMerge_ADocumentIsNeverNestedDeeperThanItCanBeRead(t *testing.T) {
+	arrays := func(n int) string { return strings.Repeat("[", n) + "0" + strings.Repeat("]", n) }
+	objects := func(n int) string { return strings.Repeat(`{"k":`, n) + "0" + strings.Repeat("}", n) }
+	for _, tt := range []struct {
+		name  string
+		write index.DeltaInfo
+		fits  bool
+	}{
+		{"the deepest document there is, as the document", replace("/", arrays(maxDepth)), true},
+		{"one level more is not JSON to the decoder", replace("/", arrays(maxDepth+1)), false},
+		{"a field takes one level", replace("/a", arrays(maxDepth-1)), true},
+		{"so the deepest value does not fit under it", replace("/a", arrays(maxDepth)), false},
+		{"three keys take three", replace("/a/b/c", arrays(maxDepth-3)), true},
+		{"and no less", replace("/a/b/c", arrays(maxDepth-2)), false},
+		{"a patch at a field", patch("/a", objects(200)), true},
+		{"a patch too deep for its field", patch("/a", objects(maxDepth)), false},
+		{"an array in a patch counts too", patch("/a/b", `{"x":`+arrays(maxDepth-2)+`}`), false},
+	} {
+		out, err := Merge([]byte(`{"z":1}`), []index.DeltaInfo{tt.write})
+		switch {
+		case tt.fits && err != nil:
+			t.Errorf("%s: %v", tt.name, err)
+		case tt.fits:
+			var doc any
+			if err := json.Unmarshal(out, &doc); err != nil {
+				t.Errorf("%s: merged, and the document cannot be read: %v", tt.name, err)
+			}
+		case err == nil:
+			t.Errorf("%s: merged into a document of %d bytes; json.Valid says %v", tt.name, len(out), json.Valid(out))
+		}
+	}
+	// A patch goes where the target's members are, so it is measured the same
+	// way. (Merging one this deep is slow — it is opened level by level — so
+	// only the measuring is done here.)
+	if !fits([]byte(objects(maxDepth-1)), 1) || fits([]byte(objects(maxDepth)), 1) || !fits([]byte(objects(maxDepth)), 0) {
+		t.Error("a patch is not measured as a replace of the same depth is")
+	}
+	// The error says what is wrong with the body, and Merge says whose it is.
+	_, err := Merge([]byte(`{}`), []index.DeltaInfo{{MergeType: index.MergeTypeReplace, Path: "/a", Body: []byte(arrays(maxDepth)),
+		TsSeq: index.TimeSeqID{Timestamp: 1700000000, SeqID: 2}, URI: "oss://b/deep.dat"}})
+	for _, want := range []string{"nested too deep", "1700000000_2", "oss://b/deep.dat"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("the error must say %q: %v", want, err)
+		}
+	}
+}
+
 // A single unappliable delta fails the whole merge (it is replayed on every
 // read). The error must name the offending delta — tsSeq and uri — so an
 // operator can locate it and remove it with RemoveDelta.

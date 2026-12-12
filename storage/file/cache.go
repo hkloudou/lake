@@ -3,6 +3,7 @@ package file
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -230,7 +231,8 @@ func (c *Cache) trim(dir, incoming string) (store bool) {
 // written or read, so a long-lived cache needs it now and then; the program
 // decides when, for example nightly. It may run beside readers and writers.
 // The walk visits every file once, so its cost grows with the number of
-// entries. Directories are left in place.
+// entries. Directories are left in place. A file that is old enough and
+// cannot be removed is still there, so it is counted among what remains.
 func (c *Cache) Sweep(ctx context.Context, olderThan time.Duration) (removed int, remaining int64, err error) {
 	err = filepath.WalkDir(c.root, func(path string, d fs.DirEntry, walkErr error) error {
 		if err := ctx.Err(); err != nil {
@@ -244,10 +246,14 @@ func (c *Cache) Sweep(ctx context.Context, olderThan time.Duration) (removed int
 			return nil
 		}
 		if olderThan > 0 && time.Since(info.ModTime()) > olderThan {
-			if os.Remove(path) == nil {
+			switch err := os.Remove(path); {
+			case err == nil:
 				removed++
+				return nil
+			case errors.Is(err, fs.ErrNotExist):
+				return nil // another sweep, or a writer, was faster
 			}
-			return nil
+			// It could not be removed, so it is still there, taking its space.
 		}
 		remaining += info.Size()
 		return nil
