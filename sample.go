@@ -165,6 +165,11 @@ func (s *Sampler[K, T]) Batch(ctx context.Context, c *Client, keys []K) map[K]*S
 	for i, j := range ready {
 		raw, _ := vals[i].(string)
 		var hit sampleMemo[T]
+		// Known and accepted: a hit is decoded here, in the caller's own
+		// goroutine, so a panic in T's JSON methods reaches the caller as a
+		// panic of its own code does. Lake turns a panic into an error only
+		// in the goroutines it starts, below, where no recover of the
+		// caller's could reach it.
 		if json.Unmarshal([]byte(raw), &hit) == nil && hit.Version == j.version {
 			j.res.Value = hit.Data
 			continue

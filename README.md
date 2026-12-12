@@ -246,7 +246,9 @@ SDK clients once, outside the closure, and only look them up inside.
 of the region (`cn-hangzhou`, `ap-southeast-1`): it is what a request is
 signed for, and it is the address too, the bucket in front of
 `oss-{region}.aliyuncs.com`. There is no endpoint to give, so a domain of
-your own, the acceleration endpoint and any other address are not supported.
+your own, the acceleration endpoint and any other address are not supported;
+nor are the regions whose hosts are not of that form, the finance cloud's
+(`oss-cn-hzfinance`, `oss-cn-shanghai-finance-1-pub`).
 
 Which network Lake's own requests take is not a setting either. Inside
 Alibaba Cloud Function Compute, when `FC_REGION` names the same region, they
@@ -475,7 +477,9 @@ provider and bucket in its URI: authorize them there as at begin.
   bytes each. The object store's own, tighter rules still apply.
 - **An object is created once.** The OSS URL is signed with
   `x-oss-forbid-overwrite`. An upload retry that gets
-  `409 FileAlreadyExists` has succeeded: go on to `WriteNotify`.
+  `409 FileAlreadyExists` has succeeded: go on to `WriteNotify`. This holds
+  only on a bucket whose versioning was never turned on (see
+  [Limitations](#-limitations)).
 - **Bodies are stored as uploaded.** Encrypt at rest with the object store
   (OSS SSE); compress on the client if you want to.
 - **Lake does not bound the upload size** and does not look at the body: see
@@ -908,6 +912,19 @@ belong to the design as a whole.
   or copied by a tool that drops user metadata, fails every read of its
   catalog like any other unusable delta. (A server-side copy keeps metadata
   by default on OSS and S3; a download and re-upload does not.)
+- **A bucket that holds deltas must never have had versioning turned on.**
+  What makes a delta's body final is the upload URL's
+  `x-oss-forbid-overwrite`, and OSS ignores that header on a bucket whose
+  versioning is enabled or suspended: whoever holds the URL can then upload
+  another body until it expires, and the write changes after it was
+  committed. Lake does not look at the bucket's settings.
+- **OSS's default public host is closed to newer accounts in mainland
+  China.** Since 2025-03-20 OSS refuses uploads, downloads and deletes at
+  `oss-{region}.aliyuncs.com` with `PublicEndpointForbidden` for accounts
+  that activated OSS from that day on and buckets in mainland regions; it
+  asks for a custom domain bound to the bucket, which this backend does not
+  take. Such an account can use it only where Lake reaches the internal host
+  (see [Storage](#storage)), and its upload URLs do not work.
 - **Stored data is trusted.** A snapshot altered behind Lake's back yields a
   wrong document without an error, and the next snapshot is built on it.
 - **No transaction across catalogs, no conditional write.** Order is notify

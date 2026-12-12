@@ -35,6 +35,16 @@ import (
 // Region is OSS's id of the region, "cn-hangzhou" or "ap-southeast-1". It is
 // what a request is signed for, and it is the address too: OSS serves a
 // region at oss-{region}.aliyuncs.com, so there is no endpoint to give.
+//
+// Known and accepted, the price of that one rule:
+//   - The finance cloud's hosts are not of that form ("oss-cn-hzfinance",
+//     "oss-cn-shanghai-finance-1-pub"), so its regions are not supported.
+//   - Since 2025-03-20 OSS refuses data requests at a region's default public
+//     host (PublicEndpointForbidden) for accounts that activated OSS from
+//     that day on and buckets in mainland China, and asks for a custom domain
+//     bound to the bucket. There is none to give here: such an account can
+//     use this backend only where Lake reaches the internal host, and its
+//     upload URLs do not work.
 type Config struct {
 	Region    string `json:"region"`
 	AccessKey string `json:"accessKey"`
@@ -220,6 +230,13 @@ func (b *bucket) Delete(ctx context.Context, path string) error {
 // PUT could rewrite the body of a delta the index already references. A
 // client whose upload retry gets 409 FileAlreadyExists should treat it as
 // success (an earlier attempt landed) and proceed to WriteNotify.
+//
+// Known and accepted: OSS ignores x-oss-forbid-overwrite on a bucket whose
+// versioning is enabled or suspended, so there a second PUT does rewrite
+// the body. A bucket that holds deltas must never have had versioning
+// turned on; that is a rule for whoever sets the bucket up, and Lake does
+// not ask OSS about it. The body is not signed either (UNSIGNED-PAYLOAD),
+// as in every presigned upload: the header is the whole of the protection.
 //
 // The URL names the region's public host, whichever host Lake's own
 // requests go to: it is handed to a client, and a client is anywhere.
