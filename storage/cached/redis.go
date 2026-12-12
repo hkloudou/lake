@@ -16,12 +16,20 @@ type RedisCache struct {
 	flight xsync.SingleFlight[[]byte]
 }
 
+// NewRedisCache returns a cache in the given Redis. It panics on a nil
+// client, as lake.New does: that is a mistake of the program, to be seen
+// where it is made and not at the first read.
 func NewRedisCache(client *redis.Client, ttl time.Duration) *RedisCache {
+	if client == nil {
+		panic("cached: NewRedisCache requires a *redis.Client")
+	}
 	return &RedisCache{client: client, ttl: ttl}
 }
 
+// cacheKey is "lake3:c:{namespace}:{path}". Like every Redis key of Lake's
+// it starts with "lake3", whichever Redis the cache is in.
 func (c *RedisCache) cacheKey(namespace, key string) string {
-	return "lake_cache:" + namespace + ":" + key
+	return "lake3:c:" + namespace + ":" + key
 }
 
 // Take is read-through. A hit is served directly (GetEx also slides the

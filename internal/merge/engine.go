@@ -36,7 +36,6 @@ func Merge(baseData []byte, entries []index.DeltaInfo) ([]byte, error) {
 	if len(doc.raw) == 0 {
 		doc.raw = null
 	}
-	size := len(doc.raw)
 	for _, e := range entries {
 		if len(e.Body) == 0 {
 			return nil, fmt.Errorf("missing body data for delta entry: path=%s, tsSeq=%s", e.Path, e.TsSeq)
@@ -47,10 +46,12 @@ func Merge(baseData []byte, entries []index.DeltaInfo) ([]byte, error) {
 			return nil, fmt.Errorf("merge failed (path=%s tsSeq=%s uri=%s type=%d): %w",
 				e.Path, e.TsSeq, e.URI, e.MergeType, err)
 		}
-		size += len(e.Body)
 	}
+	// The buffer is made the size of what goes into it, and not of everything
+	// that came in: a write that replaces what earlier ones wrote would
+	// otherwise leave the caller holding all of their bodies' worth of memory.
 	var out bytes.Buffer
-	out.Grow(size)
+	out.Grow(doc.size())
 	doc.write(&out)
 	return out.Bytes(), nil
 }

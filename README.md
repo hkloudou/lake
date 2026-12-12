@@ -838,6 +838,10 @@ lake3:m:{indicator}  Hash    the sample memo: field = the key as JSON
 lake3:providers      Hash    provider settings, if lake.Providers is used
   field = the provider's name; value = {"type": …, and what that type needs}
   Written by you, read by Lake once at start. Never written by Lake.
+
+lake3:c:{namespace}:{path}  String  a cached object, if cached.NewRedisCache is used
+  namespace = "{provider}/{bucket}"; value = the object's bytes; TTL = the cache's
+  In the Redis given to the cache, which need not be the index's.
 ```
 
 ### Events

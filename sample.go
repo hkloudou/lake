@@ -174,7 +174,18 @@ func (s *Sampler[K, T]) Batch(ctx context.Context, c *Client, keys []K) map[K]*S
 			j.res.Value = hit.Data
 			continue
 		}
-		sem <- struct{}{}
+		// A slot is waited for only while the caller still wants an answer:
+		// once ctx is done no further loader is started, and the keys that
+		// are left get its error.
+		if j.res.Err = ctx.Err(); j.res.Err != nil {
+			continue
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			j.res.Err = ctx.Err()
+			continue
+		}
 		wg.Go(func() {
 			defer func() { <-sem }()
 			// This goroutine is Batch's own, where the caller's recover
@@ -217,6 +228,11 @@ func (s *Sampler[K, T]) loadAndCache(ctx context.Context, c *Client, j *sampleJo
 		if err != nil {
 			return "", fmt.Errorf("marshal sample: %w", err)
 		}
+		// Known and accepted: the write-back runs under the context of the
+		// caller that leads this load. If that caller gives up between the
+		// loader's return and this line, the entry is not written, the event
+		// below says so, and the next call computes it again. The write-back
+		// is best-effort either way.
 		if err := c.sampleRdb.HSet(ctx, c.idx.SampleKey(s.indicator), j.field, data).Err(); err != nil {
 			c.emitEvent("", "SampleCacheError", map[string]any{"indicator": s.indicator, "key": j.key, "op": "hset", "err": err.Error()})
 		}

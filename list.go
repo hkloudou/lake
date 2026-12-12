@@ -60,12 +60,14 @@ func (c *Client) BatchList(ctx context.Context, catalogs []string) map[string]*L
 	out := make(map[string]*ListResult, len(catalogs))
 	valid := make([]string, 0, len(catalogs))
 	for _, cat := range catalogs {
-		c.emitEvent(cat, "BatchList", nil)
-		if err := utils.ValidateCatalog(cat); err != nil {
-			out[cat] = &ListResult{client: c, catalog: cat, Err: err}
-			continue
+		if _, twice := out[cat]; twice {
+			continue // named twice: one listing, one event, one entry
 		}
-		valid = append(valid, cat)
+		c.emitEvent(cat, "BatchList", nil)
+		out[cat] = &ListResult{client: c, catalog: cat, Err: utils.ValidateCatalog(cat)}
+		if out[cat].Err == nil {
+			valid = append(valid, cat)
+		}
 	}
 	for cat, l := range c.idx.BatchList(ctx, valid) {
 		out[cat] = c.toListResult(cat, l)

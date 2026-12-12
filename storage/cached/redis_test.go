@@ -31,7 +31,7 @@ func redisCacheForTest(t *testing.T) (*RedisCache, string) {
 	ns := fmt.Sprintf("cachetest_%d_%s", os.Getpid(), t.Name())
 	t.Cleanup(func() {
 		c := context.Background()
-		keys, _ := rdb.Keys(c, "lake_cache:"+ns+":*").Result()
+		keys, _ := rdb.Keys(c, "lake3:c:"+ns+":*").Result()
 		if len(keys) > 0 {
 			rdb.Del(c, keys...)
 		}
@@ -114,5 +114,25 @@ func TestRedisCacheHitDoesNotSerialize(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("hit blocked behind an unrelated in-flight miss")
+	}
+}
+
+// TestNewRedisCache_NilClientPanics: a missing Redis is a mistake of the
+// program, reported where it is passed and not at the first read.
+func TestNewRedisCache_NilClientPanics(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Fatal("NewRedisCache(nil, ...) did not panic")
+		}
+	}()
+	NewRedisCache(nil, time.Minute)
+}
+
+// TestRedisCache_KeysStartWithLake3: every Redis key of Lake's starts with
+// "lake3", the cache's included, whichever Redis it is in.
+func TestRedisCache_KeysStartWithLake3(t *testing.T) {
+	c := &RedisCache{}
+	if got, want := c.cacheKey("oss/snaps", "acme/orders/1_1.snap"), "lake3:c:oss/snaps:acme/orders/1_1.snap"; got != want {
+		t.Fatalf("cache key = %q, want %q", got, want)
 	}
 }

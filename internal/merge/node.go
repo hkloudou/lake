@@ -116,6 +116,21 @@ func (n *node) write(out *bytes.Buffer) {
 	out.WriteByte('}')
 }
 
+// size is how many bytes write appends, a few short where a key needs
+// escaping.
+func (n *node) size() int {
+	if n.raw != nil {
+		return len(n.raw)
+	}
+	size := len("{}")
+	for _, m := range n.members {
+		if m.value != nil {
+			size += len(`"":,`) + len(m.key) + m.value.size()
+		}
+	}
+	return size
+}
+
 // writeKey appends a key as a JSON string: as it stands when nothing in it
 // needs escaping, which is nearly every key there is.
 func writeKey(out *bytes.Buffer, key string) {

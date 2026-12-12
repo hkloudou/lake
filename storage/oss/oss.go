@@ -100,12 +100,30 @@ func New(cfg Config) (*Client, error) {
 	if !regionRegex.MatchString(cfg.Region) || strings.HasPrefix(cfg.Region, "oss-") {
 		return nil, fmt.Errorf("oss: Region %q is not a region id such as %q (without \"oss-\" in front of it)", cfg.Region, "cn-hangzhou")
 	}
-	c := &Client{region: cfg.Region, accessKey: cfg.AccessKey, secretKey: cfg.SecretKey, http: &http.Client{}}
+	c := &Client{region: cfg.Region, accessKey: cfg.AccessKey, secretKey: cfg.SecretKey, http: &http.Client{Transport: newTransport()}}
 	c.host = c.publicHost()
 	if os.Getenv("FC_REGION") == cfg.Region {
 		c.host = "oss-" + cfg.Region + "-internal.aliyuncs.com"
 	}
 	return c, nil
+}
+
+// newTransport is Go's default transport with room to keep the connections
+// of a read. A read fetches a snapshot and up to ten deltas at once, all
+// from one bucket, and a bucket is one host; the default keeps two idle
+// connections per host, so every read would open nine and close them again,
+// a TCP and a TLS handshake each. Here a host may keep as many as the pool
+// holds in all.
+func newTransport() *http.Transport {
+	t := &http.Transport{}
+	if d, ok := http.DefaultTransport.(*http.Transport); ok {
+		t = d.Clone()
+	}
+	if t.MaxIdleConns <= 0 {
+		t.MaxIdleConns = 100
+	}
+	t.MaxIdleConnsPerHost = t.MaxIdleConns
+	return t
 }
 
 // publicHost is where anyone reaches the region.
@@ -163,6 +181,10 @@ type Error struct {
 }
 
 func (e *Error) Error() string {
+	if e.Code == "" {
+		// Not OSS's answer: a proxy or a gateway on the way said it.
+		return fmt.Sprintf("%d %s, and no OSS error in the answer", e.Status, http.StatusText(e.Status))
+	}
 	return fmt.Sprintf("%s: %s (status %d, request %s)", e.Code, e.Message, e.Status, e.RequestID)
 }
 

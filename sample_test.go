@@ -633,9 +633,9 @@ func TestCacheTier(t *testing.T) {
 	idx := redisTestDB(t, 13)   // index tier
 	cache := redisTestDB(t, 14) // cache tier
 	prefix := testPrefix(t)
-	snapNS := prefix + "|snaps" // cached.Wrap namespace → keys are lake_cache:<snapNS>:*
-	cleanupKeys(t, idx, prefix+":*", "lake_cache:"+snapNS+":*")
-	cleanupKeys(t, cache, prefix+":*", "lake_cache:"+snapNS+":*")
+	snapNS := prefix + "|snaps" // cached.Wrap namespace → keys are lake3:c:<snapNS>:*
+	cleanupKeys(t, idx, prefix+":*", "lake3:c:"+snapNS+":*")
+	cleanupKeys(t, cache, prefix+":*", "lake3:c:"+snapNS+":*")
 
 	ctx := context.Background()
 
@@ -656,7 +656,7 @@ func TestCacheTier(t *testing.T) {
 		t.Fatalf("Sample: %v", err)
 	}
 
-	snapKey := "lake_cache:" + snapNS + ":" + snapPath
+	snapKey := "lake3:c:" + snapNS + ":" + snapPath
 	memoKey := c.idx.SampleKey("daily")
 
 	// Both land on the cache tier (DB 14)...
@@ -678,5 +678,47 @@ func TestCacheTier(t *testing.T) {
 	}
 	if ttl, _ := cache.TTL(ctx, memoKey).Result(); ttl >= 0 {
 		t.Errorf("sample memo TTL = %v, want < 0 (no expiry — resists LRU, grows unbounded)", ttl)
+	}
+}
+
+// TestBatchSample_ACancelledBatchStartsNoMoreLoaders: Batch runs ten loaders
+// at a time. Once its context is done it starts no further one: the keys
+// that are left get the context's error, and the call returns when the
+// loaders already running do.
+func TestBatchSample_ACancelledBatchStartsNoMoreLoaders(t *testing.T) {
+	c, store, _ := newMemClient(t)
+	var keys []string
+	for i := 0; i < 40; i++ {
+		keys = append(keys, fmt.Sprintf("c%d", i))
+		writeDelta(t, c, store, keys[i], "/", MergeTypeReplace, `{"n":1}`)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var started atomic.Int64
+	running := make(chan struct{}, len(keys))
+	slow := NewSampler("slow", oneCatalog, func(ctx context.Context, _ string, _ []*ListResult) (int, error) {
+		started.Add(1)
+		running <- struct{}{}
+		<-ctx.Done() // a loader that ends when it is told to
+		return 0, ctx.Err()
+	})
+	go func() {
+		for i := 0; i < 10; i++ {
+			<-running // the first ten are under way
+		}
+		cancel()
+	}()
+
+	out := slow.Batch(ctx, c, keys)
+	if got := started.Load(); got != 10 {
+		t.Errorf("%d loaders were started, want the 10 that ran before the cancellation", got)
+	}
+	if len(out) != len(keys) {
+		t.Fatalf("%d results, want %d", len(out), len(keys))
+	}
+	for key, r := range out {
+		if !errors.Is(r.Err, context.Canceled) {
+			t.Errorf("key %s: %v, want the context's error", key, r.Err)
+		}
 	}
 }

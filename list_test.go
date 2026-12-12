@@ -31,3 +31,19 @@ func TestCatalogValidation_BatchListMixesGoodAndBad(t *testing.T) {
 		t.Fatalf("good name should not get a validation error, got %v", out["good"].Err)
 	}
 }
+
+// TestBatchList_ACatalogNamedTwiceIsListedOnce: the answer is a map by
+// catalog, so a name given twice is one entry, and it is one listing and one
+// event too, the name being valid or not.
+func TestBatchList_ACatalogNamedTwiceIsListedOnce(t *testing.T) {
+	c, spy := newClientWithSpy(t)
+	out := c.BatchList(context.Background(), []string{"a", "b", "a", "bad|name", "a", "bad|name"})
+	if len(out) != 3 || out["a"] == nil || out["b"] == nil || !isValidationErr(out["bad|name"].Err) {
+		t.Fatalf("results = %v", out)
+	}
+	spy.mu.Lock()
+	defer spy.mu.Unlock()
+	if len(spy.events) != 3 {
+		t.Fatalf("events = %v, want one BatchList for each of the three names", spy.events)
+	}
+}

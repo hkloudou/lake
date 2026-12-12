@@ -3,6 +3,7 @@ package merge
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -332,6 +333,34 @@ func TestKeysOf(t *testing.T) {
 	} {
 		if got := keysOf(path); !reflect.DeepEqual(got, want) {
 			t.Errorf("keysOf(%q) = %q, want %q", path, got, want)
+		}
+	}
+}
+
+// TestMerge_TheResultHoldsNoMoreMemoryThanItIs: the result is the caller's
+// to keep, so its capacity is its length, give or take a little — not the
+// size of everything that was merged. Fifty writes that each replace the
+// document leave one document's worth, not fifty.
+func TestMerge_TheResultHoldsNoMoreMemoryThanItIs(t *testing.T) {
+	body := `{"blob":"` + strings.Repeat("x", 10_000) + `"}`
+	var replaced, patched, grown []index.DeltaInfo
+	for i := 0; i < 50; i++ {
+		replaced = append(replaced, replace("/", body))
+		patched = append(patched, patch("/k", body))
+		grown = append(grown, replace(fmt.Sprintf("/k%d", i), body))
+	}
+	for name, writes := range map[string][]index.DeltaInfo{
+		"the document replaced fifty times": replaced,
+		"one field patched fifty times":     patched,
+		"fifty fields added":                grown,
+		"a key that needs escaping":         {patch("/", `{"a \"quoted\" key":1,"plain":2}`)},
+	} {
+		out, err := Merge([]byte(body), writes)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if spare := cap(out) - len(out); spare > len(out)/2 {
+			t.Errorf("%s: %d bytes long in %d bytes of memory", name, len(out), cap(out))
 		}
 	}
 }

@@ -2,14 +2,17 @@ package oss
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -41,12 +44,18 @@ func TestPresignPut_ForbidsOverwrite(t *testing.T) {
 // toFake sends a request to the fake server whatever host it names, and
 // leaves the name in the Host header: that is where OSS, and the fake, read
 // the bucket from.
-type toFake struct{ server *url.URL }
+type toFake struct {
+	server  *url.URL
+	through http.RoundTripper // nil: Go's default transport
+}
 
 func (f toFake) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
 	r.Host = r.URL.Host
 	r.URL.Scheme, r.URL.Host = f.server.Scheme, f.server.Host
+	if f.through != nil {
+		return f.through.RoundTrip(r)
+	}
 	return http.DefaultTransport.RoundTrip(r)
 }
 
@@ -133,7 +142,7 @@ func fakeOSS(t *testing.T) *Client {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.http = &http.Client{Transport: toFake{server}}
+	c.http = &http.Client{Transport: toFake{server: server}}
 	return c
 }
 
@@ -469,5 +478,87 @@ func TestType(t *testing.T) {
 		if _, err := Type.Open([]byte(settings)); err == nil || strings.Contains(err.Error(), secret) {
 			t.Errorf("%s: Open = %v; want an error that does not repeat the key", name, err)
 		}
+	}
+}
+
+// TestNew_ConnectionsAreKeptForTheNextRead: one read fetches a snapshot and
+// up to ten deltas at once, all from one bucket, which is one host. Go's
+// default transport keeps two idle connections per host, so each read would
+// open nine new ones — a TCP and a TLS handshake each — and close them
+// again. The client's own transport keeps them: a second burst of the same
+// size opens none.
+func TestNew_ConnectionsAreKeptForTheNextRead(t *testing.T) {
+	const burst = 11
+	var opened atomic.Int32
+	arrived, release := make(chan struct{}, burst), make(chan struct{})
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		arrived <- struct{}{}
+		<-release // hold every request of a burst until all of them are here
+		fmt.Fprint(w, `{}`)
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			opened.Add(1)
+		}
+	}
+	srv.Start()
+	t.Cleanup(srv.Close)
+	server, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c, err := New(Config{Region: "cn-test", AccessKey: "ak", SecretKey: "sk"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The client's own transport, with only the address changed on the way.
+	c.http.Transport = toFake{server: server, through: c.http.Transport}
+	b := c.Bucket("bkt")
+
+	read := func() {
+		t.Helper()
+		var wg sync.WaitGroup
+		for i := 0; i < burst; i++ {
+			wg.Go(func() {
+				if _, err := b.Get(context.Background(), fmt.Sprintf("users/%d.dat", i)); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		for i := 0; i < burst; i++ {
+			<-arrived
+		}
+		for i := 0; i < burst; i++ {
+			release <- struct{}{}
+		}
+		wg.Wait()
+	}
+	read()
+	first := opened.Load()
+	read()
+	if second := opened.Load() - first; first != burst || second != 0 {
+		t.Fatalf("connections opened: %d by the first read, %d by the second; want %d and 0", first, second, burst)
+	}
+}
+
+// TestError_AnAnswerThatIsNotFromOSS: a proxy or a gateway on the way answers
+// without OSS's XML. The error then says the status in words, not a line of
+// empty fields.
+func TestError_AnAnswerThatIsNotFromOSS(t *testing.T) {
+	c, err := New(Config{Region: "cn-test", AccessKey: "ak", SecretKey: "sk"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.http = &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusBadGateway, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("<html>bad gateway</html>"))}, nil
+	})}
+	_, err = c.Bucket("bkt").Get(context.Background(), "users/x.dat")
+	var refused *Error
+	if !errors.As(err, &refused) || refused.Status != http.StatusBadGateway || refused.Code != "" {
+		t.Fatalf("Get = %v", err)
+	}
+	if !strings.Contains(err.Error(), "502 Bad Gateway") || strings.Contains(err.Error(), "request )") {
+		t.Fatalf("the error does not say what happened: %v", err)
 	}
 }
