@@ -25,6 +25,12 @@ const (
 // 不是 provider://bucket/path 的 member 是一个错误，于是它所在 catalog 的
 // 读取会失败：它绝不会被跳过，而一条这样的当前快照记录也绝不会被当作
 // “没有快照”。
+//
+// 已知并接受：只检查 member，不检查 score 是不是一个合法的 tsSeq。score 只
+// 由 Lake 自己的脚本写入，总在范围之内；检查 member，是因为早期版本在同样
+// 的键里存过另一种格式。Lake 之外写进索引的记录不在防范之列：索引是可信
+// 的。那样一条记录解出的 tsSeq 可能是 RemoveDelta 不接受的（比如 seqid 为
+// 0），要移除它只能直接对 Redis 用 ZREM。
 func decodeEntry(member string, score float64) (TimeSeqID, error) {
 	provider, bucket, _, err := objkey.ParseURI(member)
 	if err == nil {

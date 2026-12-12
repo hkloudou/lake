@@ -266,6 +266,11 @@ func TestMerge_ErrorIdentifiesOffendingDelta(t *testing.T) {
 // 信任它，所以不会事先检查；但如果一次写入进入了一份损坏的 base，结果必须
 // 是一个说明问题出在文档上的错误，而不是 panic，也不是一份坏文档和写入
 // 各占一半的文档。
+//
+// 这只说到写入打开的那些对象的内部为止。已知并接受的两种损坏不在其内
+// （见 node.open），测试的后半段把它们现在的结果固定下来：不以 "{" 开头的
+// base 像任何不是对象的值一样被替换，不看它是不是合法 JSON；对象的 "}"
+// 之后多出来的内容被丢掉。存储里的数据是可信的。
 func TestMerge_ADocumentThatIsNotJSONFails(t *testing.T) {
 	for _, base := range []string{`{"a":`, `{"a":1`, `{"a" 1}`, `{"a":1,}`, `{1:2}`, `{"a":{"b":}}`, `{`} {
 		for _, write := range []index.DeltaInfo{replace("/f", `1`), patch("/", `{"f":1}`), patch("/f", `{"g":1}`)} {
@@ -273,6 +278,14 @@ func TestMerge_ADocumentThatIsNotJSONFails(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "the document before this write is not valid JSON") {
 				t.Errorf("type %d at %s into %q: %s, %v", write.MergeType, write.Path, base, out, err)
 			}
+		}
+	}
+	for base, want := range map[string]string{
+		`[1,2,`:          `{"f":1}`,
+		`{"a":1}corrupt`: `{"a":1,"f":1}`,
+	} {
+		if out, err := Merge([]byte(base), []index.DeltaInfo{replace("/f", `1`)}); err != nil || string(out) != want {
+			t.Errorf("a write into %q: %s, %v; want %s and no error (known and accepted)", base, out, err, want)
 		}
 	}
 }
