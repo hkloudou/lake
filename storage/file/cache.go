@@ -52,6 +52,11 @@ import (
 // and each is still only ever given its own snapshot, because the name is
 // part of what is checked. There is no version field: a file in any other
 // layout fails the check and is rewritten on its next load.
+//
+// Known and accepted: on such a filesystem those two catalogs also share
+// their window, since it is kept per directory. The one written less may
+// then never stay cached, and every read of it goes to the backend. What it
+// reads is right either way; the cache is only less of one.
 type Cache struct {
 	root   string
 	window uint64 // seconds
@@ -233,6 +238,9 @@ func (c *Cache) trim(dir, incoming string) (store bool) {
 // The walk visits every file once, so its cost grows with the number of
 // entries. Directories are left in place. A file that is old enough and
 // cannot be removed is still there, so it is counted among what remains.
+// Known and accepted: a directory that cannot be read is passed over, and
+// what is in it is neither removed nor counted. Sweep is housekeeping for a
+// cache: it does what it can and does not fail over the rest.
 func (c *Cache) Sweep(ctx context.Context, olderThan time.Duration) (removed int, remaining int64, err error) {
 	err = filepath.WalkDir(c.root, func(path string, d fs.DirEntry, walkErr error) error {
 		if err := ctx.Err(); err != nil {

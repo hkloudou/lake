@@ -176,7 +176,9 @@ func (s *Sampler[K, T]) Batch(ctx context.Context, c *Client, keys []K) map[K]*S
 		}
 		// A slot is waited for only while the caller still wants an answer:
 		// once ctx is done no further loader is started, and the keys that
-		// are left get its error.
+		// are left get its error. (Known and accepted: a loader already
+		// handed to its goroutine may still begin after that. It is given
+		// the context, and stopping is its part.)
 		if j.res.Err = ctx.Err(); j.res.Err != nil {
 			continue
 		}
@@ -213,7 +215,11 @@ func (s *Sampler[K, T]) loadAndCache(ctx context.Context, c *Client, j *sampleJo
 	raw, err := c.sampleFlight.Do(ctx, s.indicator+"\x00"+j.field+"\x00"+j.version, func() (string, error) {
 		// One listing can feed several keys' loaders at once, and a Read*
 		// stores the bodies it fetches on the ListResult it is given — so
-		// every run reads from copies of its own.
+		// every run reads from copies of its own. (Known and accepted: each
+		// of them then fetches the deltas of a catalog they share for
+		// itself. That lasts until the first read saves a snapshot, and the
+		// sample is memoised after it; sharing the fetches was weighed and
+		// left out.)
 		in := make([]*ListResult, len(j.inputs))
 		for i, l := range j.inputs {
 			cp := *l

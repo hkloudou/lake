@@ -12,6 +12,13 @@ import (
 // its TsSeq and URI; a Read* call fetches the objects and stores on Entries
 // what they hold — Path, MergeType, Body — so one ListResult must not be read
 // from several goroutines at once.
+//
+// Known and accepted: the fields are exported to be looked at, not changed.
+// A read takes them as the state of the catalog. One whose Entries or
+// LatestSnap were altered merges a document that never was — and, with a
+// snapshot target, saves it as the catalog's snapshot, which a later Collect
+// then cuts at. Nothing checks for it: the caller is trusted (see the
+// principles in the README), and to read something else it lists again.
 type ListResult struct {
 	client     *Client
 	catalog    string

@@ -82,6 +82,13 @@ Each one removes something; together they explain what is not in the API.
 6. **Nothing runs in the background, nothing is deleted unasked.** No
    compaction, no timers; the only goroutine that outlives a call is the
    snapshot save a read hands off.
+7. **Whoever calls Lake is trusted.** The program that calls it holds the
+   storage keys and the index, so nothing it could do through Lake is beyond
+   what it can do without. Lake checks what comes from outside — a handle
+   that went through a client, a body a client uploaded, an answer from the
+   network — and does not guard against its own caller. A `ListResult`
+   changed before it is read, a resolver that returns nothing, a loader
+   that ignores its context: those are that program's to get right.
 7. **When in doubt, leave it to the caller.** Authentication, tenancy,
    retention, body validation, upload size: the embedding program already
    has a policy for each. The price is written down under
