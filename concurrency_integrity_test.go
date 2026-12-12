@@ -13,25 +13,23 @@ import (
 	"github.com/hkloudou/lake/v3/storage/mem"
 )
 
-// TestConcurrentReadsSeeWholeWritesAndNeverGoBack runs everything at
-// once: several writers, several readers, snapshots being saved by every
-// read, two instances with a snapshot cache directory each, and a sweep
-// deleting cache files in a loop. Whatever interleaving that produces, a
-// read must return a state the catalog really was in:
+// TestConcurrentReadsSeeWholeWritesAndNeverGoBack 让所有事情同时进行：
+// 多个写入方、多个读取方、每次读取都在保存快照、两个实例各有一个快照缓存
+// 目录，还有一个清扫在循环里删除缓存文件。不管由此产生怎样的交错，一次
+// 读取返回的必须是 catalog 确实处于过的状态：
 //
-//   - never half of a write: each write sets two fields to one number, and
-//     a reader must always find the two equal;
-//   - never an older state than it has already seen: a writer's number only
-//     grows, so no reader may see it shrink;
-//   - and once the writers have stopped, exactly the last write of each.
+//   - 绝不是半次写入：每次写入把两个字段设为同一个数，读取方必须总是发现
+//     这两个字段相等；
+//   - 绝不是比它已经见过的更旧的状态：每个写入方的数只增不减，所以任何
+//     读取方都不能看到它变小；
+//   - 而写入方都停止之后，恰好是每个写入方的最后一次写入。
 func TestConcurrentReadsSeeWholeWritesAndNeverGoBack(t *testing.T) {
 	rdb := redisTestDB(t, 13)
 	prefix := testPrefix(t)
 	cleanupKeys(t, rdb, prefix+":*")
 	store, ctx := mem.New(), context.Background()
 
-	// Two instances of one deployment: the same index and buckets, and a
-	// snapshot cache directory of their own.
+	// 同一个部署的两个实例：相同的索引和 bucket，各有自己的快照缓存目录。
 	var (
 		clients []*Client
 		caches  []*file.Cache
@@ -78,8 +76,8 @@ func TestConcurrentReadsSeeWholeWritesAndNeverGoBack(t *testing.T) {
 					return
 				}
 				written[w].Store(i)
-				// A short pause, or the writers leave the readers thousands of
-				// deltas behind and hardly any read meets a fresh snapshot.
+				// 稍停一下，否则写入方会把读取方甩开几千个 delta，几乎没有哪次读取能
+				// 遇上一个新的快照。
 				time.Sleep(time.Millisecond)
 			}
 		})

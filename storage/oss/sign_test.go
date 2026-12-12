@@ -6,16 +6,15 @@ import (
 	"time"
 )
 
-// TestSignMatchesTheOfficialSDK: these signatures were produced by Aliyun's
-// own Go SDK (aliyun-oss-go-sdk v3.0.2, signature version 4), which this
-// package used to wrap, for the same request at the same moment. sign has to
-// arrive at them exactly: a signature is right or OSS refuses the request,
-// and nothing but OSS's own arithmetic says which.
+// TestSignMatchesTheOfficialSDK：这些签名是阿里云自己的 Go SDK
+// （aliyun-oss-go-sdk v3.0.2，签名版本 4）针对同一时刻的同一个请求算出来的，
+// 本包以前封装的就是这个 SDK。sign 必须算出完全相同的结果：签名要么正确，
+// 要么 OSS 拒绝请求，而到底是哪一种，只有 OSS 自己的算法说了算。
 //
-// Between them the cases cover each method Lake uses, a request with no
-// header and one with every kind that is signed — an x-oss-* option, user
-// metadata, a Content-Type — and a key with a shard prefix, a "." segment
-// and a value with "/", "_" and "$".
+// 这些用例合起来覆盖了 Lake 用到的每种方法、一个不带请求头的请求和一个带有
+// 每种被签名请求头的请求——一个 x-oss-* 选项、用户元数据、一个
+// Content-Type——以及一个带分片前缀和 "." 段的键，和一个带 "/"、"_"、"$"
+// 的值。
 func TestSignMatchesTheOfficialSDK(t *testing.T) {
 	at, err := time.Parse("20060102T150405Z", "20261211T150706Z")
 	if err != nil {
@@ -52,9 +51,8 @@ func TestSignMatchesTheOfficialSDK(t *testing.T) {
 	}
 }
 
-// TestSignIsOfTheWholeRequest: change any one thing that is signed and the
-// signature changes; headers that are not signed, and the case and order of
-// those that are, do not matter.
+// TestSignIsOfTheWholeRequest：被签名的内容只要改动任何一处，签名就会变；
+// 没有被签名的请求头，以及被签名的请求头的大小写和顺序，都无关紧要。
 func TestSignIsOfTheWholeRequest(t *testing.T) {
 	at := time.Unix(1796990000, 0)
 	headers := map[string]string{"x-oss-meta-path": "/a", "Content-Type": "application/json"}
@@ -83,12 +81,10 @@ func TestSignIsOfTheWholeRequest(t *testing.T) {
 	}
 }
 
-// TestSignOrdersHeadersByName: the signed headers go in the order of their
-// names. A name that is the beginning of another comes first, though the
-// line "name:value" of the longer one sorts before it when the next
-// character is less than ":" — a "-" or a digit. These signatures are the
-// official SDK's (aliyun-oss-go-sdk v3.0.2, signature version 4) for the
-// same request at the same moment.
+// TestSignOrdersHeadersByName：被签名的请求头按名称的顺序排列。一个名称如果
+// 是另一个名称的开头，它就排在前面，尽管当下一个字符小于 ":"（"-" 或数字）
+// 时，较长名称的 "name:value" 行会排在它前面。这些签名是官方 SDK
+// （aliyun-oss-go-sdk v3.0.2，签名版本 4）针对同一时刻的同一个请求给出的。
 func TestSignOrdersHeadersByName(t *testing.T) {
 	at, err := time.Parse("20060102T150405Z", "20261212T050334Z")
 	if err != nil {

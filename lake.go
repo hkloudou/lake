@@ -12,24 +12,23 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// Client is the entry point for Lake v3. Everything is wired explicitly at
-// New: the authoritative index Redis and a storage Resolver.
-// Lake core never imports a cloud SDK; it only calls the Storage the Resolver
-// returns. A Client has no background goroutines and nothing to close.
+// Client 是 Lake v3 的入口。所有东西都在 New 的时候显式接好：权威的索引
+// Redis 和一个存储 Resolver。Lake 核心从不导入云 SDK；它只调用 Resolver
+// 返回的 Storage。Client 没有后台 goroutine，也没有需要关闭的东西。
 type Client struct {
-	idx       *index.Index  // the index, in the durable Redis
-	sampleRdb *redis.Client // sample memo hashes; defaults to the index Redis
+	idx       *index.Index  // 索引，在持久的 Redis 里
+	sampleRdb *redis.Client // 派生值缓存 hash；默认用索引 Redis
 	resolve   storage.Resolver
 
-	snapProvider  string // WithSnapTarget; "" disables auto-snapshotting
+	snapProvider  string // WithSnapTarget；"" 表示关闭自动快照
 	snapBucket    string
 	snapMinDeltas int
 
 	storMu sync.Mutex
-	stores map[string]storage.Storage // memoised per (kind, provider, bucket)
+	stores map[string]storage.Storage // 按 (kind, provider, bucket) 缓存
 
-	snapSaving   sync.Map                   // per-catalog gate: one async snapshot save at a time
-	sampleFlight xsync.SingleFlight[string] // dedupes concurrent sample loaders
+	snapSaving   sync.Map                   // 每个 catalog 一道闸：同一时间只有一次异步快照保存
+	sampleFlight xsync.SingleFlight[string] // 给并发的派生值 loader 去重
 
 	handlers atomic.Pointer[[]EventHandler]
 	useMu    sync.Mutex
@@ -42,21 +41,20 @@ type option struct {
 	snapMinDeltas int
 }
 
-// keyPrefix starts every Redis key Lake writes. It is fixed, so one Redis DB
-// holds one Lake: separate deployments (test and production, say) use
-// separate Redis DBs — for the index and for the sample cache alike.
+// keyPrefix 是 Lake 写入的每个 Redis 键的开头。它是固定的，所以一个
+// Redis DB 里放一个 Lake：不同的部署（比如测试和生产）用不同的
+// Redis DB——索引和派生值缓存都是如此。
 const keyPrefix = "lake3"
 
-// New creates a Lake client. rdb is the durable index Redis; resolve maps
-// (kind, provider, bucket) to a Storage. Panics on a nil argument
-// (programmer error).
+// New 创建一个 Lake 客户端。rdb 是持久的索引 Redis；resolve 把
+// (kind, provider, bucket) 映射到一个 Storage。参数为 nil 时 panic
+// （程序员的错误）。
 func New(rdb *redis.Client, resolve storage.Resolver, opts ...func(*option)) *Client {
 	return newClient(keyPrefix, rdb, resolve, opts...)
 }
 
-// newClient is New with the key prefix as an argument. Only tests pass one of
-// their own: it lets them share a developer's Redis without touching its
-// other keys and without flushing it.
+// newClient 是把键前缀作为参数的 New。只有测试会传自己的前缀：这让测试
+// 可以共用开发者的 Redis，既不碰它里面别的键，也不用清空它。
 func newClient(prefix string, rdb *redis.Client, resolve storage.Resolver, opts ...func(*option)) *Client {
 	if rdb == nil || resolve == nil {
 		panic("lake: New requires an index *redis.Client and a storage.Resolver")
@@ -76,10 +74,9 @@ func newClient(prefix string, rdb *redis.Client, resolve storage.Resolver, opts 
 	}
 }
 
-// WithSnapTarget sets where reads persist the snapshots they generate. Omit
-// it, or pass both empty, to disable snapshotting (reads replay all deltas).
-// Panics on an invalid provider/bucket: both are embedded in every snapshot
-// URI, and one-empty-one-set can only be a config mistake.
+// WithSnapTarget 设置读取把它们生成的快照保存到哪里。不传它，或者两个都
+// 传空，就关闭快照（读取会重放全部 delta）。provider/bucket 无效时
+// panic：两者都会嵌进每个快照的 URI，一个为空一个有值只可能是配置错误。
 func WithSnapTarget(provider, bucket string) func(*option) {
 	if provider == "" && bucket == "" {
 		return func(*option) {}
@@ -93,10 +90,10 @@ func WithSnapTarget(provider, bucket string) func(*option) {
 	return func(o *option) { o.snapProvider, o.snapBucket = provider, bucket }
 }
 
-// WithSnapMinDeltas sets how many deltas must accumulate past the current
-// snapshot before a read persists a new one (default 1). A snapshot uploads
-// the whole document, so on a large, hot catalog a higher n trades that
-// write amplification for replaying up to n-1 deltas per read. Panics on n < 1.
+// WithSnapMinDeltas 设置当前快照之后要累积多少个 delta，读取才保存一个
+// 新快照（默认 1）。一次快照要上传整个文档，所以在又大又热的 catalog 上，
+// 调高 n 是用每次读取最多重放 n-1 个 delta，换掉这种写放大。n < 1 时
+// panic。
 func WithSnapMinDeltas(n int) func(*option) {
 	if n < 1 {
 		panic(fmt.Sprintf("lake: WithSnapMinDeltas requires n >= 1, got %d", n))
@@ -104,8 +101,8 @@ func WithSnapMinDeltas(n int) func(*option) {
 	return func(o *option) { o.snapMinDeltas = n }
 }
 
-// WithSampleCacheRedis routes the sample memo hashes ("lake3:m:*") to a
-// separate, evictable Redis. Defaults to the index Redis. Panics on nil.
+// WithSampleCacheRedis 把派生值缓存 hash（"lake3:m:*"）放到一个单独的、
+// 可淘汰的 Redis 上。默认用索引 Redis。传 nil 时 panic。
 func WithSampleCacheRedis(rdb *redis.Client) func(*option) {
 	if rdb == nil {
 		panic("lake: WithSampleCacheRedis requires a *redis.Client")
@@ -113,15 +110,14 @@ func WithSampleCacheRedis(rdb *redis.Client) func(*option) {
 	return func(o *option) { o.sampleRdb = rdb }
 }
 
-// storageFor resolves and memoises the Storage for (kind, provider, bucket);
-// the Resolver runs at most once per distinct triple.
+// storageFor 解析并缓存 (kind, provider, bucket) 对应的 Storage；对每个
+// 不同的三元组，Resolver 最多运行一次。
 func (c *Client) storageFor(kind storage.Kind, provider, bucket string) (storage.Storage, error) {
 	if provider == "" || bucket == "" {
 		return nil, fmt.Errorf("lake: empty provider/bucket (%q/%q)", provider, bucket)
 	}
-	// Known and accepted: a formatted key and one lock for every object
-	// fetched. Beside the request to the object store that follows, neither
-	// can be measured.
+	// 已知并接受：每获取一个对象，就要格式化一次键、加一次锁。与随后发给
+	// 对象存储的那个请求相比，这两样都小到测不出来。
 	key := fmt.Sprintf("%d|%s|%s", kind, provider, bucket)
 	c.storMu.Lock()
 	defer c.storMu.Unlock()

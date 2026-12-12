@@ -6,10 +6,9 @@ import (
 	"testing"
 )
 
-// Event contract under test: emitEvent fires before any early return,
-// including a failed Redis call (the index Redis is unreachable). Without
-// this guarantee, EventHandlers cannot reliably observe every API call
-// attempt, which breaks audit / metrics / tracing use cases.
+// 被测的事件约定：emitEvent 在任何提前返回之前触发，包括 Redis 调用失败的
+// 情况（索引 Redis 不可达）。没有这个保证，EventHandler 就无法可靠地观察到
+// 每一次 API 调用尝试，审计 / 指标 / 链路追踪这些用途就会失效。
 
 type spyHandler struct {
 	mu     sync.Mutex
@@ -37,8 +36,8 @@ func (s *spyHandler) seen(event string) bool {
 
 func newClientWithSpy(t *testing.T) (*Client, *spyHandler) {
 	t.Helper()
-	// Unreachable Redis → operations fail past the event emit → exercises the
-	// "emit before early return" contract for every API.
+	// Redis 不可达 → 操作在事件发出之后才失败 → 对每个 API 检验“先发出事件，
+	// 再提前返回”的约定。
 	c := newDeadClient(t)
 	spy := &spyHandler{}
 	c.Use(spy.handler())
@@ -69,8 +68,7 @@ func TestEmit_BatchListFiresWhenRedisFails(t *testing.T) {
 func TestEmit_SampleFiresWhenTheListingFails(t *testing.T) {
 	c, spy := newClientWithSpy(t)
 
-	// The index Redis is unreachable, so the listing fails and the loader
-	// never runs; emit must still fire.
+	// 索引 Redis 不可达，所以列出失败，loader 也不会运行；事件仍必须发出。
 	sampler := NewSampler("report", oneCatalog,
 		func(context.Context, string, []*ListResult) (map[string]any, error) { return nil, nil })
 	_, err := sampler.Sample(context.Background(), c, "users")

@@ -5,9 +5,8 @@ import (
 	"testing"
 )
 
-// TestDelete: a bucket deletes one object at a time and nothing else — not
-// the object of the same path in another bucket — and deleting what is not
-// there is not an error.
+// TestDelete：bucket 一次只删除一个对象，不动别的——不会删掉另一个 bucket 里
+// 相同路径的对象——而且删除不存在的东西不算错误。
 func TestDelete(t *testing.T) {
 	ctx, s := context.Background(), New()
 	b, other := s.Bucket("snaps"), s.Bucket("other")
@@ -35,9 +34,8 @@ func TestDelete(t *testing.T) {
 	}
 }
 
-// TestMetadata: an object put with metadata gives it back with its body, a
-// plain Put has none, and neither the stored nor the returned map is the
-// caller's.
+// TestMetadata：带元数据 put 进去的对象会把元数据连同 body 一起交回，普通的
+// Put 没有元数据，而且保存的 map 和返回的 map 都不是调用方的那个 map。
 func TestMetadata(t *testing.T) {
 	ctx, b := context.Background(), New().Bucket("data")
 	meta := map[string]string{"path": "/profile", "merge-type": "2"}

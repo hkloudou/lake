@@ -1,6 +1,5 @@
-// Package mem is an in-memory storage backend for tests and local dev.
-// One Store vends many buckets. It does not presign; a test stands in for the
-// client's upload with PutWithMeta.
+// Package mem 是一个内存存储后端，用于测试和本地开发。一个 Store 可以给出
+// 多个 bucket。它不做预签名；测试用 PutWithMeta 来代替客户端的上传。
 package mem
 
 import (
@@ -12,10 +11,10 @@ import (
 	"github.com/hkloudou/lake/v3/storage"
 )
 
-// Store is a process-local object store.
+// Store 是一个进程内的对象存储。
 type Store struct {
 	mu sync.RWMutex
-	m  map[string]object // "bucket/path" -> object
+	m  map[string]object // "bucket/path" -> 对象
 }
 
 type object struct {
@@ -25,12 +24,12 @@ type object struct {
 
 func New() *Store { return &Store{m: map[string]object{}} }
 
-// Bucket returns a bucket-scoped Storage; use it inside a storage.Resolver.
-// It also deletes (storage.Deleter) and returns an object's metadata
-// (storage.MetaGetter).
+// Bucket 返回一个限定在单个 bucket 上的 Storage；在 storage.Resolver 里使用
+// 它。它还能删除（storage.Deleter），并能返回对象的元数据
+// （storage.MetaGetter）。
 func (s *Store) Bucket(name string) *Bucket { return &Bucket{s: s, bucket: name} }
 
-// Bucket is one bucket of a Store.
+// Bucket 是 Store 的一个 bucket。
 type Bucket struct {
 	s      *Store
 	bucket string
@@ -63,8 +62,8 @@ func (v *Bucket) Put(ctx context.Context, path string, data []byte) error {
 	return v.PutWithMeta(ctx, path, data, nil)
 }
 
-// PutWithMeta stores an object with user metadata, as an upload through a
-// presigned URL does in a real object store.
+// PutWithMeta 保存一个带用户元数据的对象，就像在真实的对象存储里通过预签名
+// URL 上传那样。
 func (v *Bucket) PutWithMeta(_ context.Context, path string, data []byte, meta map[string]string) error {
 	o := object{data: append([]byte(nil), data...), meta: maps.Clone(meta)}
 	v.s.mu.Lock()
@@ -73,7 +72,7 @@ func (v *Bucket) PutWithMeta(_ context.Context, path string, data []byte, meta m
 	return nil
 }
 
-// Delete removes the object; one that is not there is not an error.
+// Delete 删除对象；对象不在那里不算错误。
 func (v *Bucket) Delete(_ context.Context, path string) error {
 	v.s.mu.Lock()
 	delete(v.s.m, v.key(path))

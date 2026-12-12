@@ -1,7 +1,6 @@
-# CI: gofmt + go vet + tests, twice (plain and -race), against a real Redis 7
-# service so the integration tests (which skip without a reachable
-# 127.0.0.1:6379) actually run — including the notify Lua path that only a
-# live Redis exercises.
+# CI：gofmt + go vet + 测试，测试跑两遍（普通和 -race），对着一个真实的 Redis 7
+# 服务，这样集成测试（连不上 127.0.0.1:6379 就会跳过）才真的会跑，包括只有真实
+# Redis 才能走到的 notify Lua 路径。
 name: CI
 
 on:
@@ -16,9 +15,9 @@ jobs:
   test:
     runs-on: ubuntu-latest
     env:
-      # The service Redis below is dedicated to this job, so the one test
-      # that issues a server-wide SCRIPT FLUSH may run here (it is skipped
-      # by default to keep `go test ./...` safe against a shared Redis).
+      # 下面的 Redis 服务是这个 job 专用的，所以那个会发出全服务器
+      # SCRIPT FLUSH 的测试可以在这里跑（它默认跳过，好让 `go test ./...`
+      # 在共用的 Redis 上也是安全的）。
       LAKE_TEST_SCRIPT_FLUSH: "1"
     services:
       redis:

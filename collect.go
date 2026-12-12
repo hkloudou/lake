@@ -10,27 +10,23 @@ import (
 	"github.com/hkloudou/lake/v3/storage"
 )
 
-// Keep says what Collectable and Collect leave in place. The zero value is
-// the default: the two newest snapshots, and the last seven days.
+// Keep 说明 Collectable 和 Collect 保留什么。零值就是默认值：最新的两个
+// 快照，以及最近七天。
 type Keep struct {
-	// Snaps is how many of the catalog's newest snapshots stay, whatever
-	// their age, together with every delta after the oldest of them. It
-	// counts stops: two snapshots that stop at the same write, saved by two
-	// processes to two places, are one snapshot twice and count once, and
-	// both stay. Below 1 means DefaultKeepSnaps.
+	// Snaps 是 catalog 最新的快照中保留多少个，不论它们多旧，连同其中最旧
+	// 那个之后的每个 delta。它按截止点计数：两个快照截止于同一次写入、由
+	// 两个进程保存到两个位置，是同一个快照存了两份，只计一次，两份都保留。
+	// 小于 1 表示 DefaultKeepSnaps。
 	Snaps int
-	// Window is how far back from now nothing is collected, now being the
-	// clock of Redis: a minute, an hour, a month, counted in whole seconds
-	// and rounded up. The newest snapshot from
-	// before the window stays too: it is where the cut is made, and what the
-	// window can be replayed from. Below one second means DefaultKeepWindow,
-	// which covers the zero value and a bare number (Window: 60 is sixty
-	// nanoseconds, not sixty seconds).
+	// Window 是从现在往回多长时间之内什么都不回收，“现在”以 Redis 的时钟
+	// 为准：一分钟、一小时、一个月，按整秒计，向上取整。窗口之前最新的那个
+	// 快照也保留：切割就在它那里进行，窗口内的内容也可以从它重放。小于一秒
+	// 表示 DefaultKeepWindow，这涵盖了零值和裸数字（Window: 60 是六十纳秒，
+	// 不是六十秒）。
 	//
-	// The window is also how long a write's handle may still be notified
-	// again: a retry that arrives after its entry was collected is committed
-	// as a new write whose object is gone. Keep it longer than any client
-	// retries.
+	// 窗口也是一次写入的 handle 还可以再次 notify 的时长：在条目被回收之后
+	// 才到达的重试，会被提交为一次新的写入，而这次写入的对象已经不在了。
+	// 窗口要设得比任何客户端的重试都久。
 	Window time.Duration
 }
 
@@ -39,7 +35,7 @@ const (
 	DefaultKeepWindow = 7 * 24 * time.Hour
 )
 
-// rule is k with the defaults filled in.
+// rule 是填上默认值之后的 k。
 func (k Keep) rule() (snaps int, window time.Duration) {
 	if snaps = k.Snaps; snaps < 1 {
 		snaps = DefaultKeepSnaps
@@ -50,64 +46,60 @@ func (k Keep) rule() (snaps int, window time.Duration) {
 	return snaps, window
 }
 
-// collectPage is how many index entries one round reads, deletes and trims.
+// collectPage 是一轮读取、删除并修剪多少个索引条目。
 const collectPage = 1000
 
-// Collectable is what a catalog no longer needs.
+// Collectable 是一个 catalog 不再需要的东西。
 //
-// Every snapshot is a line that is safe to cut at: it holds every write up
-// to its stop, so nothing before it is needed to read the catalog. Line is
-// the last one that leaves enough behind it. It is the stop of the newest
-// snapshot that is both
+// 每个快照都是一条可以安全切割的线：它包含到它的截止点为止的每次写入，
+// 所以读取 catalog 不需要它之前的任何东西。Line 是其中切下去之后还留有
+// 足够内容的最后一条。它是同时满足下面两条的最新快照的截止点：
 //
-//   - the Keep.Snaps-th newest or an older one, so that many snapshots stay,
-//     whatever their age — counted by stop, so that a snapshot saved twice
-//     is one; and
-//   - from before Keep.Window: it stops more than the window back from now.
+//   - 是第 Keep.Snaps 新的快照或更旧的快照，这样就有那么多个快照留下来，
+//     不论它们多旧——按截止点计数，所以保存了两份的快照算一个；并且
+//   - 早于 Keep.Window：它的截止点距现在超过一个窗口。
 //
-// Dead are the delta entries and the snapshot records before the line, by
-// tsSeq, each with the object it names. The line's snapshot stays, with
-// every delta after it. So no write is ever lost, every kept snapshot can
-// still be brought up to date, and everything from inside the window can be
-// replayed from a snapshot that is older than the window.
+// 已失效的，是按 tsSeq 排在切割线之前的 delta 条目和快照记录，各自连同
+// 它指向的对象。切割线所在的快照保留，它之后的每个 delta 也保留。所以
+// 任何一次写入都不会丢，每个保留的快照仍然可以补到最新，窗口内的一切都
+// 可以从一个比窗口更旧的快照重放出来。
 //
-// A catalog with fewer snapshots than Keep.Snaps has nothing dead, and
-// neither has one without a snapshot from before the window: old deltas
-// stay until a snapshot that holds them has aged past it.
+// 快照数少于 Keep.Snaps 的 catalog 没有任何已失效的东西，窗口之前没有
+// 快照的 catalog 也没有：旧 delta 一直保留，直到某个包含它们的快照旧到
+// 越过窗口。
 //
-// Times are the timestamps of tsSeqs — a delta's own, a snapshot's stop —
-// and now is the clock of Redis, which issues them. Nothing is asked of
-// object storage: the answer is in the index alone.
+// 时间指 tsSeq 里的时间戳——delta 用它自己的，快照用它的截止点——“现在”
+// 是 Redis 的时钟，tsSeq 就是 Redis 发放的。不向对象存储询问任何东西：
+// 答案全在索引里。
 //
-// The lists are read a page at a time, and each page under the line of its
-// own moment. Line is that of the first. On a catalog that is written and
-// snapshotted meanwhile the line moves forward, and a later page can list
-// entries past Line. Each of them was dead when it was listed; a Collect
-// decides anew for every page it deletes.
+// 这些列表一次读一页，每一页都按读它那一刻的切割线来读。Line 是第一页的
+// 那条。如果 catalog 在此期间有写入并生成了快照，切割线会前移，后面的页
+// 可能列出 Line 之后的条目。其中每一条在被列出时都已失效；Collect 对它
+// 删除的每一页都重新判定。
 type Collectable struct {
 	Catalog string
-	Snap    *SnapInfo   // the live snapshot; nil when there is none, and then nothing is dead
-	Line    TimeSeqID   // the stop of the snapshot cut at; zero when nothing can be dead
-	Deltas  []DeadDelta // oldest first
-	Snaps   []SnapInfo  // superseded snapshots, oldest first
+	Snap    *SnapInfo   // 当前快照；没有时为 nil，此时没有任何东西已失效
+	Line    TimeSeqID   // 切割线所在快照的截止点；不可能有东西已失效时为零值
+	Deltas  []DeadDelta // 最旧的在前
+	Snaps   []SnapInfo  // 被取代的快照，最旧的在前
 }
 
-// DeadDelta is one committed write that the live snapshot has absorbed: an
-// entry of the index, and the body object at URI.
+// DeadDelta 是一次已提交、且已被当前快照吸收的写入：索引里的一个条目，
+// 以及 URI 处的 body 对象。
 type DeadDelta struct {
 	TsSeq TimeSeqID
 	URI   string
 }
 
-// Collected is what one Collect did.
+// Collected 是一次 Collect 做了什么。
 type Collected struct {
-	Deltas int // delta entries removed, each after its object was deleted
-	Snaps  int // snapshot records removed, each after its object was deleted
-	Failed int // objects that could not be deleted; the index entries naming them are kept
+	Deltas int // 移除的 delta 条目，每条都在它的对象删除之后才移除
+	Snaps  int // 移除的快照记录，每条都在它的对象删除之后才移除
+	Failed int // 没能删除的对象；指向它们的索引条目保留
 }
 
-// Collectable lists what Collect would delete for the catalog, and deletes
-// nothing. See the Collectable type for what is dead.
+// Collectable 列出 Collect 会为这个 catalog 删除什么，自己什么都不删。
+// 什么算已失效，见 Collectable 类型。
 func (c *Client) Collectable(ctx context.Context, catalog string, keep Keep) (*Collectable, error) {
 	if err := utils.ValidateCatalog(catalog); err != nil {
 		return nil, err
@@ -135,23 +127,21 @@ func (c *Client) Collectable(ctx context.Context, catalog string, keep Keep) (*C
 	return out, err
 }
 
-// deadPager is index.DeadSnaps or index.DeadDeltas.
+// deadPager 是 index.DeadSnaps 或 index.DeadDeltas。
 type deadPager func(ctx context.Context, catalog string, keep int, window time.Duration, after float64, limit int) (index.Dead, error)
 
-// eachDeadPage hands fn one page after another of what next finds dead,
-// until a page comes back short. Every page is an observation of its own:
-// the line it was read under is the one of that moment.
+// eachDeadPage 把 next 找出的已失效内容一页接一页地交给 fn，直到有一页
+// 没有读满为止。每一页都是一次独立的观察：读它时所依据的切割线，是那
+// 一刻的切割线。
 //
-// Known and accepted, not a bug: the next page starts after the last score
-// of this one, and two snapshot records can share a score (one stop, saved
-// by two processes to two places). When a page ends between the two, this
-// run does not reach the second. Nothing that should stay is deleted; the
-// record is only left dead a while longer, and the next Collect, which
-// starts from the lowest score, deletes it. Delta scores are unique, so
-// deltas are never left this way. Closing the gap would take a cursor of
-// score and member, or a page that grows past its size, for a case that
-// needs such a pair to straddle exactly the collectPage-th entry; it was
-// weighed and declined.
+// 已知并接受，不是 bug：下一页从本页最后一个 score 之后开始，而两条快照
+// 记录可以共用一个 score（同一个截止点，由两个进程保存到两个位置）。如果
+// 一页正好在这两条之间结束，本次运行就到不了第二条。该保留的东西一样都
+// 不会被删；那条记录只是以已失效的状态多留一阵子，下一次 Collect 从最低
+// 的 score 开始，会把它删掉。delta 的 score 是唯一的，所以 delta 不会
+// 这样被落下。要补上这个缺口，需要一个由 score 和 member 组成的游标，
+// 或者让一页可以超出它的大小，而这只是为了一种情况：这样的一对记录恰好
+// 跨在第 collectPage 个条目上；权衡之后没有采纳。
 func eachDeadPage(ctx context.Context, catalog string, keep int, window time.Duration, next deadPager, fn func(index.Dead) error) error {
 	for after := 0.0; ; {
 		page, err := next(ctx, catalog, keep, window, after, collectPage)
@@ -171,49 +161,44 @@ func eachDeadPage(ctx context.Context, catalog string, keep int, window time.Dur
 	}
 }
 
-// Collect deletes what Collectable lists: the only call with which Lake
-// deletes anything from object storage.
+// Collect 删除 Collectable 列出的东西：它是 Lake 从对象存储里删除任何
+// 东西的唯一调用。
 //
-// An object goes first and its index entry after it, and only when the
-// delete succeeded. "The object does not exist" is a success — that is the
-// state asked for, and what a second run after an interrupted one finds. Any
-// other failure (no permission, no such bucket, a backend that cannot
-// delete) leaves the entry in the index, is counted in Failed and makes
-// Collect return an error after it has gone through the rest.
+// 先删对象，后删它的索引条目，而且只在删除成功时才删条目。“对象不存在”
+// 算成功——那正是想要的状态，也是一次运行被中断之后第二次运行会碰到的
+// 情况。任何其他失败（没有权限、没有这个 bucket、后端不能删除）都会把
+// 条目留在索引里，计入 Failed，并让 Collect 在处理完其余部分之后返回
+// 一个错误。
 //
-// What it guards against by itself:
-//   - Entries are chosen in one atomic step with the snapshots to keep, and
-//     removed one by one by their exact content, so no live write and none
-//     of the kept snapshots is touched, whatever happens to the catalog
-//     meanwhile.
-//   - A read in flight keeps everything it listed if the snapshot it listed
-//     is the one cut at or a later one: any of the newest kept, any from
-//     inside the window, and the last one from before it. With two
-//     snapshots kept, a read that listed the catalog just before its
-//     current snapshot was published is covered: it listed the one before.
+// 它自己能防住的：
+//   - 条目是和要保留的快照在同一个原子步骤里选出的，再按它们的确切内容
+//     逐条移除，所以无论 catalog 在此期间发生什么，都不会碰到任何未失效
+//     的写入，也不会碰到任何保留的快照。
+//   - 一次进行中的读取，只要它列出的快照是切割线所在的那个或更新的，它
+//     列出的一切就都还在：保留的最新几个中的任何一个，窗口内的任何一个，
+//     以及窗口之前的最后一个。保留两个快照时，一次恰好在 catalog 的当前
+//     快照发布之前列出 catalog 的读取是有保障的：它列出的是前一个快照。
 //
-// What it does not guard against: a read still fetching under a snapshot
-// older than that. With one snapshot kept, that is a read of a catalog
-// whose last write is older than the window, overtaken by one new snapshot
-// and a Collect — with a window of minutes, an ordinary pair of overlapping
-// reads; with two kept, it takes two new snapshots and a Collect. That read
-// fails with an error, never with part of the catalog, and the next one
-// succeeds. A short window wants at least two snapshots kept.
+// 它防不住的：一次读取仍在按一个比那更旧的快照获取对象。只保留一个快照
+// 时，这是对一个最后一次写入早于窗口的 catalog 的读取，被一个新快照和
+// 一次 Collect 赶上——窗口只有几分钟时，普通的一对重叠读取就是这样；
+// 保留两个时，要两个新快照和一次 Collect 才会发生。那次读取以错误失败，
+// 绝不会返回 catalog 的一部分，下一次读取会成功。窗口短，就至少要保留
+// 两个快照。
 //
-// What it changes: the history from before the line exists only in the
-// snapshot cut at from then on. It can no longer be rebuilt from the
-// deltas.
+// 它改变的：切割线之前的历史，从此只存在于切割线所在的快照里，再也不能
+// 从 delta 重建。
 //
-// Collect runs in the caller's goroutine, one object at a time. Catalogs are
-// independent: collect several at once from goroutines of your own. Run it
-// from one place at a time per catalog.
+// Collect 在调用方的 goroutine 里运行，一次处理一个对象。各个 catalog
+// 互相独立：要同时回收几个，就用你自己的 goroutine。对每个 catalog，
+// 同一时间只从一个地方运行它。
 func (c *Client) Collect(ctx context.Context, catalog string, k Keep) (res Collected, err error) {
 	if err := utils.ValidateCatalog(catalog); err != nil {
 		return res, err
 	}
 	keep, window := k.rule()
 	var (
-		cut          bool // there was a line to cut at
+		cut          bool // 有切割线可切
 		firstFailure error
 	)
 	defer func() {
@@ -221,17 +206,17 @@ func (c *Client) Collect(ctx context.Context, catalog string, k Keep) (res Colle
 			c.emitEvent(catalog, "Collect", map[string]any{"deltas": res.Deltas, "snaps": res.Snaps, "failed": res.Failed})
 		}
 	}()
-	// sweep goes through one kind page by page: it deletes each object and
-	// then removes from the index the entries whose object is gone.
+	// sweep 逐页处理一类对象：它删除每个对象，然后把对象已经不在的条目
+	// 从索引里移除。
 	sweep := func(kind storage.Kind, next deadPager, trim func(context.Context, string, []string) (int64, error), removed *int) error {
 		return eachDeadPage(ctx, catalog, keep, window, next, func(page index.Dead) error {
 			cut = cut || page.Line != (TimeSeqID{})
 			gone := make([]string, 0, len(page.Entries))
 			for _, e := range page.Entries {
 				if ctx.Err() != nil {
-					// Told to stop: what is left is not tried, and so not counted
-					// as failed. (Known and accepted: the one delete the stop cut
-					// short was tried and did not succeed, and is counted.)
+					// 被要求停止：剩下的不再尝试，所以也不计为失败。（已知
+					// 并接受：被这次停止打断的那一次删除尝试过了，但没有
+					// 成功，会被计入。）
 					break
 				}
 				if err := c.deleteObject(ctx, kind, e.URI); err != nil {
@@ -242,12 +227,11 @@ func (c *Client) Collect(ctx context.Context, catalog string, k Keep) (res Colle
 				}
 				gone = append(gone, e.URI)
 			}
-			// Known and accepted: when ctx has ended, this trim fails with it
-			// and the objects just deleted stay indexed. It is not run under
-			// a context of its own: told to stop, Collect stops. Nothing
-			// reads those entries — they are below the line — and to the
-			// next run their objects are gone already, which is a delete
-			// that succeeded, so it trims them.
+			// 已知并接受：ctx 已经结束时，这次修剪随之失败，刚删除的
+			// 对象仍留在索引里。它不在自己单独的 context 下运行：被要求
+			// 停止，Collect 就停止。没有谁读这些条目——它们在切割线
+			// 之下——而对下一次运行来说，它们的对象已经不在了，这算
+			// 一次成功的删除，所以它会修剪掉这些条目。
 			n, err := trim(ctx, catalog, gone)
 			*removed += int(n)
 			if err != nil {
@@ -257,7 +241,7 @@ func (c *Client) Collect(ctx context.Context, catalog string, k Keep) (res Colle
 		})
 	}
 	if err := sweep(storage.Snap, c.idx.DeadSnaps, c.idx.TrimSnaps, &res.Snaps); err != nil || !cut {
-		return res, err // failed, or no snapshot to cut at
+		return res, err // 失败了，或者没有可供切割的快照
 	}
 	if err := sweep(storage.Delta, c.idx.DeadDeltas, c.idx.TrimDeltas, &res.Deltas); err != nil {
 		return res, err
@@ -271,8 +255,8 @@ func (c *Client) Collect(ctx context.Context, catalog string, k Keep) (res Colle
 	return res, nil
 }
 
-// deleteObject deletes the object at uri through the Resolver. A backend
-// that says the object is not there has succeeded.
+// deleteObject 通过 Resolver 删除 uri 处的对象。后端说对象不在，就算
+// 成功。
 func (c *Client) deleteObject(ctx context.Context, kind storage.Kind, uri string) error {
 	st, path, err := c.locate(kind, uri)
 	if err != nil {

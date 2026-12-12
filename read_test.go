@@ -42,12 +42,11 @@ func TestFillBodies_CanceledContextDoesNotHang(t *testing.T) {
 	}
 }
 
-// TestReadBytesMutationDoesNotCorruptSnapshot pins the isolation between the
-// bytes ReadBytes hands the caller and the bytes the async snapshot save
-// persists: the caller owns its slice and may mutate it immediately, and the
-// snapshot must still capture the original merged document. (A shared slice
-// here once meant a caller mutation could persist a corrupt snapshot, which
-// then poisoned every later read of the catalog.)
+// TestReadBytesMutationDoesNotCorruptSnapshot 固定 ReadBytes 交给调用方的
+// 字节与异步快照保存所持久化的字节之间的隔离：调用方拥有自己的切片，可以
+// 立即修改它，而快照仍必须保存原始的合并文档。（这里曾经共用一个切片，
+// 调用方的修改因此可能让一份损坏的快照被持久化，进而污染此后对该 catalog
+// 的每次读取。）
 func TestReadBytesMutationDoesNotCorruptSnapshot(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 	const doc = `{"name":"Alice"}`
@@ -61,8 +60,7 @@ func TestReadBytesMutationDoesNotCorruptSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadBytes: %v", err)
 	}
-	// Caller mutates its result right away, while the snapshot save may still
-	// be running in the background.
+	// 调用方立刻修改自己拿到的结果，此时快照保存可能还在后台运行。
 	for i := range got {
 		got[i] = 'X'
 	}
@@ -84,16 +82,14 @@ func TestReadBytesMutationDoesNotCorruptSnapshot(t *testing.T) {
 	}
 }
 
-// TestPoisonBodyFailsLoudly pins the contract for a body Lake never
-// inspects: a client uploads garbage to its presigned location, Notify
-// records the delta, and the read must FAIL with the offending delta
-// identified — not silently splice the garbage into the merged document and
-// then persist that corruption as the catalog's snapshot (which would poison
-// every later read).
+// TestPoisonBodyFailsLoudly 固定 Lake 从不检查的 body 的约定：客户端向它的
+// 预签名位置上传了垃圾数据，Notify 记录了这个 delta，读取必须失败，并指明
+// 出问题的 delta——而不是悄悄把垃圾数据拼进合并文档，再把这份损坏持久化为
+// 该 catalog 的快照（那会污染此后的每次读取）。
 func TestPoisonBodyFailsLoudly(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
-	// The "upload": invalid JSON, exactly what a buggy or malicious client
-	// can put at the presigned URL.
+	// 这次“上传”：无效的 JSON，正是有 bug 的或恶意的客户端能放到预签名 URL 上
+	// 的东西。
 	h := writeDelta(t, c, store, "users", "/profile", MergeTypeReplace, `{invalid`)
 
 	list := c.List(ctx, "users")
@@ -104,20 +100,20 @@ func TestPoisonBodyFailsLoudly(t *testing.T) {
 	if err == nil {
 		t.Fatal("read of a poison body must fail, not return a corrupt document")
 	}
-	// The error must carry what an operator needs to locate the delta.
+	// 错误必须带上运维人员定位这个 delta 所需的信息。
 	for _, want := range []string{list.Entries[0].TsSeq.String(), h.URI} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error should identify the offending delta (%s): %v", want, err)
 		}
 	}
 
-	// The failed read must not have snapshotted anything.
+	// 失败的读取不得生成任何快照。
 	if snap, _ := liveSnap(ctx, c, "users"); snap != nil {
 		t.Fatalf("a failed read must not persist a snapshot, got %+v", snap)
 	}
 
-	// Recovery: RemoveDelta with the tsSeq the merge error names clears the
-	// poison entry, and the catalog reads again.
+	// 恢复：用合并错误指明的 tsSeq 调用 RemoveDelta，清掉这个坏条目，catalog
+	// 就又能读取了。
 	removed, err := c.RemoveDelta(ctx, "users", list.Entries[0].TsSeq.String())
 	if err != nil {
 		t.Fatalf("RemoveDelta: %v", err)
@@ -140,9 +136,9 @@ func (panickingStore) GetWithMeta(context.Context, string) ([]byte, map[string]s
 	panic("backend boom")
 }
 
-// TestReadStoragePanicIsReturned: bodies are fetched on goroutines the
-// read started, where the caller's recover cannot reach them. A panic in a
-// storage backend must come back as the read's error, not end the process.
+// TestReadStoragePanicIsReturned：body 是在读取自己启动的 goroutine 上获取
+// 的，调用方的 recover 够不到那里。存储后端里的 panic 必须作为这次读取的
+// 错误返回，而不是终止进程。
 func TestReadStoragePanicIsReturned(t *testing.T) {
 	c, store, ctx := newMemClient(t)
 	writeDelta(t, c, store, "users", "/", MergeTypeReplace, `{"a":1}`)
@@ -154,12 +150,11 @@ func TestReadStoragePanicIsReturned(t *testing.T) {
 	}
 }
 
-// TestAnObjectWithoutItsMetadataFailsLoudly: where a write goes and
-// how it merges is in the metadata of its object and nowhere else. An object
-// that does not carry it — put there some other way than through the
-// presigned URL, or copied by a tool that dropped it — must fail the read
-// with the delta named. It is never merged at a guessed place: a body with a
-// merge type and no path would otherwise replace the whole document.
+// TestAnObjectWithoutItsMetadataFailsLoudly：一次写入写到哪里、如何合并，
+// 只记在它的对象的元数据里，别处都没有。不带这份元数据的对象——不是通过
+// 预签名 URL 而是用别的办法放进去的，或者是被某个丢掉了元数据的工具复制
+// 过来的——必须让读取失败，并指明是哪个 delta。它绝不会被合并到一个猜出来
+// 的位置：否则，一个有合并类型而没有路径的 body 会替换掉整个文档。
 func TestAnObjectWithoutItsMetadataFailsLoudly(t *testing.T) {
 	for name, meta := range map[string]map[string]string{
 		"no metadata":        nil,
@@ -175,7 +170,7 @@ func TestAnObjectWithoutItsMetadataFailsLoudly(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			h.Upload.Headers = meta // the upload that did not send what was signed
+			h.Upload.Headers = meta // 这次上传没有发送被签名的那些内容
 			if err := upload(store, h, `{"wiped":true}`); err != nil {
 				t.Fatal(err)
 			}
@@ -208,13 +203,12 @@ func TestAnObjectWithoutItsMetadataFailsLoudly(t *testing.T) {
 	}
 }
 
-// TestRead_ABodyNestedTooDeepForItsPathFailsTheRead: a body nested as deep
-// as encoding/json reads is valid on its own, and one key above it makes the
-// document one level too deep. Such a write fails the read like any body
-// that cannot be used: every Read* returns the error, which names the write,
-// no snapshot is saved from it, and RemoveDelta brings the catalog back.
-// Merged and snapshotted instead, it would have failed every decoding read
-// from then on, with nothing left to remove.
+// TestRead_ABodyNestedTooDeepForItsPathFailsTheRead：嵌套深度达到
+// encoding/json 所能读取的上限的 body，单独看是有效的；在它上面再加一层键，
+// 文档就超深了一层。这样的一次写入会像任何无法使用的 body 一样让读取失败：
+// 每个 Read* 都返回这个错误，错误里指明是哪次写入，不会由它保存出快照，
+// RemoveDelta 能让 catalog 恢复。假如反过来把它合并并存成了快照，此后每次
+// 需要解码的读取都会失败，而且已经没有可以移除的东西了。
 func TestRead_ABodyNestedTooDeepForItsPathFailsTheRead(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 	writeDelta(t, c, store, "doc", "/", MergeTypeReplace, `{"ok":1}`)
@@ -246,11 +240,10 @@ func TestRead_ABodyNestedTooDeepForItsPathFailsTheRead(t *testing.T) {
 	}
 }
 
-// TestRead_AnEmptySnapshotIsAnError: an empty object is no document, and Lake
-// never saves one. Read as if it were nothing, the catalog would be whatever
-// was written after it — and that would be saved as the next snapshot, with
-// all the lost one held gone for good. The read fails instead, with or
-// without writes after the snapshot, and nothing is saved.
+// TestRead_AnEmptySnapshotIsAnError：空对象不是文档，Lake 也从不保存这样的
+// 对象。如果把它当作什么都没有来读，catalog 就成了它之后写入的那些内容——
+// 而这又会被存为下一个快照，丢失的那个快照里保存的一切就彻底没了。所以
+// 读取会失败，不论快照之后有没有写入，也不保存任何东西。
 func TestRead_AnEmptySnapshotIsAnError(t *testing.T) {
 	for name, emptied := range map[string]string{"no bytes at all": "", "only white space": " \n"} {
 		t.Run(name, func(t *testing.T) {
@@ -278,7 +271,7 @@ func TestRead_AnEmptySnapshotIsAnError(t *testing.T) {
 			if got, err := ReadString(ctx, c.List(ctx, "doc")); err == nil || !strings.Contains(err.Error(), "is empty") {
 				t.Fatalf("with a write after the snapshot: %q, %v; want an error", got, err)
 			}
-			time.Sleep(50 * time.Millisecond) // a snapshot of the wrong document would be saved by now
+			time.Sleep(50 * time.Millisecond) // 若要保存错误文档的快照，到这时也该保存完了
 			if now, _ := liveSnap(ctx, c, "doc"); now == nil || now.URI != snap.URI {
 				t.Fatalf("the live snapshot changed: %+v", now)
 			}
@@ -286,8 +279,8 @@ func TestRead_AnEmptySnapshotIsAnError(t *testing.T) {
 	}
 }
 
-// stalling is a bucket whose fetches, once on is set, wait for their context
-// to end, as a backend that does not answer.
+// stalling 是这样一个 bucket：on 一旦被置位，它的每次获取都一直等到自己的
+// context 结束，就像一个不应答的后端。
 type stalling struct {
 	presignBucket
 	on *atomic.Bool
@@ -315,15 +308,14 @@ func (s stalling) GetWithMeta(ctx context.Context, path string) ([]byte, map[str
 	return s.presignBucket.GetWithMeta(ctx, path)
 }
 
-// TestRead_TheFirstFailureEndsTheRead: a read fetches its snapshot and its
-// deltas at once, and the first fetch to fail ends it. The others are
-// cancelled, not waited for, and the error is that first failure's. So a
-// delta that cannot be used is reported as such, with the entry to remove,
-// even while the snapshot does not come: behind the snapshot's timeout
-// nobody would find it. And a snapshot that cannot be had is reported at
-// once, not after every delta has been fetched for nothing.
+// TestRead_TheFirstFailureEndsTheRead：一次读取同时获取它的快照和它的各个
+// delta，第一个失败的获取就结束这次读取。其余的获取被取消，不再等待，返回
+// 的错误就是第一个失败的那个。因此，即使快照迟迟不来，无法使用的 delta 也
+// 会被如实报告，并带上要移除的条目：要是它被压在快照的超时后面，就没人能
+// 发现它。同样，拿不到的快照会立刻报告，而不是等每个 delta 都白白获取完
+// 之后。
 func TestRead_TheFirstFailureEndsTheRead(t *testing.T) {
-	// A catalog with a snapshot, and backends that can be made to stall.
+	// 一个有快照的 catalog，以及可以让其卡住的后端。
 	setup := func(t *testing.T) (c *Client, store *mem.Store, snaps, deltas *atomic.Bool) {
 		rdb, prefix := redisTestDB(t, 13), testPrefix(t)
 		cleanupKeys(t, rdb, prefix+":*")
@@ -344,7 +336,7 @@ func TestRead_TheFirstFailureEndsTheRead(t *testing.T) {
 		}
 		return c, store, snaps, deltas
 	}
-	// read is one read that gives up after two seconds, and how long it took.
+	// read 是一次两秒后就放弃的读取，连同它花了多长时间。
 	read := func(c *Client) (time.Duration, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
@@ -387,12 +379,12 @@ func TestRead_TheFirstFailureEndsTheRead(t *testing.T) {
 	})
 }
 
-// heldSnaps is a snapshot bucket whose first fetch stays under way until its
-// context ends, and then says why the way net/http does: with the context's
-// cause. Every later fetch is answered.
+// heldSnaps 是一个快照 bucket：它的第一次获取一直处于进行中，直到其 context
+// 结束，然后像 net/http 那样说明原因：用 context 的 cause。此后的每次获取
+// 都会得到应答。
 type heldSnaps struct {
 	storage.Storage
-	entered chan struct{} // closed when the first fetch is under way
+	entered chan struct{} // 第一次获取处于进行中时关闭
 	fetches atomic.Int32
 }
 
@@ -405,7 +397,7 @@ func (s *heldSnaps) Get(ctx context.Context, path string) ([]byte, error) {
 	return nil, context.Cause(ctx)
 }
 
-// heldDeltas is a delta bucket whose fetches wait to be released.
+// heldDeltas 是一个 delta bucket，它的获取要等到被放行才继续。
 type heldDeltas struct {
 	presignBucket
 	release <-chan struct{}
@@ -420,18 +412,17 @@ func (s heldDeltas) GetWithMeta(ctx context.Context, path string) ([]byte, map[s
 	return s.presignBucket.GetWithMeta(ctx, path)
 }
 
-// TestRead_AReadsFailureStaysItsOwn: two reads of one catalog may share the
-// fetch of its snapshot, in the single flight of a cache. When one of them
-// fails on a delta and cancels what it has under way, the other — which
-// listed the catalog before that delta was written, and wants the snapshot
-// alone — fetches the snapshot itself and succeeds. It is not handed the
-// first one's error, about a delta it never listed.
+// TestRead_AReadsFailureStaysItsOwn：对同一个 catalog 的两次读取，可能在
+// 缓存的 single flight 里共用对其快照的一次获取。当其中一次读取因某个 delta
+// 失败并取消它进行中的操作时，另一次读取——它在那个 delta 写入之前就列出了
+// catalog，只需要快照——会自己去获取快照并成功。它不会收到前一次读取的
+// 错误，那个错误说的是一个它从未列出过的 delta。
 func TestRead_AReadsFailureStaysItsOwn(t *testing.T) {
 	rdb, prefix := redisTestDB(t, 13), testPrefix(t)
 	cleanupKeys(t, rdb, prefix+":*")
 	store, ctx := mem.New(), context.Background()
 
-	// A catalog with a snapshot, written and read by a client of its own.
+	// 一个有快照的 catalog，由它自己的一个 Client 写入和读取。
 	w := testClient(prefix, rdb, presignResolver(store), WithSnapTarget("mem", "snaps"))
 	writeDelta(t, w, store, "doc", "/", MergeTypeReplace, `{"a":1}`)
 	if _, err := ReadString(ctx, w.List(ctx, "doc")); err != nil {
@@ -441,9 +432,8 @@ func TestRead_AReadsFailureStaysItsOwn(t *testing.T) {
 		t.Fatal("no snapshot was saved")
 	}
 
-	// The readers' client: a cache in front of the snapshots, a first
-	// snapshot fetch that stays under way until it is cancelled, and deltas
-	// that come when they are released.
+	// 读取方的 Client：快照前面有一层缓存，第一次快照获取一直处于进行中，直到
+	// 被取消，delta 则在被放行时才返回。
 	held := &heldSnaps{Storage: store.Bucket("snaps"), entered: make(chan struct{})}
 	release := make(chan struct{})
 	cache := file.NewCache(t.TempDir(), 0)
@@ -454,9 +444,9 @@ func TestRead_AReadsFailureStaysItsOwn(t *testing.T) {
 		return heldDeltas{presignBucket{store.Bucket(bucket)}, release}, nil
 	}, func(_, _ string) cached.Cache { return cache }))
 
-	early := r.List(ctx, "doc") // the snapshot, and nothing after it
+	early := r.List(ctx, "doc") // 快照，之后什么都没有
 	bad := writeDelta(t, w, store, "doc", "/b", MergeTypeReplace, ``)
-	late := r.List(ctx, "doc") // the snapshot, and a delta that cannot be used
+	late := r.List(ctx, "doc") // 快照，外加一个无法使用的 delta
 
 	var (
 		wg                sync.WaitGroup
@@ -464,10 +454,10 @@ func TestRead_AReadsFailureStaysItsOwn(t *testing.T) {
 		earlyErr, lateErr error
 	)
 	wg.Go(func() { _, lateErr = ReadString(ctx, late) })
-	<-held.entered // the late read is fetching the snapshot
+	<-held.entered // 较晚的读取正在获取快照
 	wg.Go(func() { got, earlyErr = ReadString(ctx, early) })
-	time.Sleep(50 * time.Millisecond) // let the early read join that fetch; if it did not, it fetches by itself
-	close(release)                    // the late read's delta comes, and fails it
+	time.Sleep(50 * time.Millisecond) // 让较早的读取加入那次获取；如果没加入，它就自己获取
+	close(release)                    // 较晚的读取的 delta 到了，并让它失败
 	wg.Wait()
 
 	if lateErr == nil || !strings.Contains(lateErr.Error(), bad.URI) {
@@ -478,10 +468,9 @@ func TestRead_AReadsFailureStaysItsOwn(t *testing.T) {
 	}
 }
 
-// racingDeltas is a delta bucket for one interleaving: the object at slow is
-// under way until its context ends, says so on noticed, and takes a moment
-// more to return; every other object waits until that one is under way, and
-// then comes.
+// racingDeltas 是为某一种交错准备的 delta bucket：位于 slow 的对象一直处于
+// 进行中，直到其 context 结束，这时它通过 noticed 告知，再过片刻才返回；
+// 其他每个对象都等到那个对象处于进行中之后才返回。
 type racingDeltas struct {
 	presignBucket
 	slow             string
@@ -504,8 +493,7 @@ func (s racingDeltas) GetWithMeta(ctx context.Context, path string) ([]byte, map
 	return s.presignBucket.GetWithMeta(ctx, path)
 }
 
-// lateSnaps is a snapshot bucket that fails, with an error of its own, once
-// after is closed.
+// lateSnaps 是一个快照 bucket，after 一旦关闭，它就以自己的错误失败。
 type lateSnaps struct {
 	storage.Storage
 	after <-chan struct{}
@@ -519,11 +507,11 @@ func (s lateSnaps) Get(ctx context.Context, _ string) ([]byte, error) {
 	return nil, errors.New("late snapshot failure")
 }
 
-// TestRead_ADeltasFailureEndsTheReadAtOnce: the first failure is the first
-// in time, whichever fetch it is. With the snapshot and two deltas under
-// way, a delta that cannot be used ends the read the moment it fails — not
-// once the other delta has wound up, by when a snapshot that failed after it
-// would have been taken for the first, and the entry to remove not named.
+// TestRead_ADeltasFailureEndsTheReadAtOnce：第一个失败指的是时间上最先发生
+// 的那个，不论它是哪一次获取。快照和两个 delta 都在进行中时，一个无法使用
+// 的 delta 在失败的那一刻就结束这次读取——而不是等另一个 delta 收尾之后；
+// 到那时，一个在它之后才失败的快照会被当成第一个失败，要移除的条目也就
+// 不会被指明。
 func TestRead_ADeltasFailureEndsTheReadAtOnce(t *testing.T) {
 	rdb, prefix := redisTestDB(t, 13), testPrefix(t)
 	cleanupKeys(t, rdb, prefix+":*")
@@ -557,11 +545,10 @@ func TestRead_ADeltasFailureEndsTheReadAtOnce(t *testing.T) {
 	}
 }
 
-// TestRead_ACallersCancellationIsReturnedAsTheStorageSaysIt: when the caller
-// gives up, the read's error is what its fetches made of that, and Lake puts
-// nothing in its place. A caller may cancel with a reason of its own
-// (context.WithCancelCause); a storage that answers with the context's
-// error is then still recognised as a cancellation.
+// TestRead_ACallersCancellationIsReturnedAsTheStorageSaysIt：调用方放弃时，
+// 读取的错误就是它的各次获取对此给出的结果，Lake 不会拿别的东西替换它。
+// 调用方可以带着自己的原因取消（context.WithCancelCause）；这时，以
+// context 的错误作答的存储仍会被认作一次取消。
 func TestRead_ACallersCancellationIsReturnedAsTheStorageSaysIt(t *testing.T) {
 	rdb, prefix := redisTestDB(t, 13), testPrefix(t)
 	cleanupKeys(t, rdb, prefix+":*")

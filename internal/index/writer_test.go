@@ -9,10 +9,9 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// TestNotifyScoreConsistency pins the Lua↔Go contract: the notify
-// script stores the uri as the member, untouched, at the score
-// ts + seq/1e6, and TimeSeqIDOfScore takes the tsSeq back out of it. Only a
-// real Redis catches a drift between the two.
+// TestNotifyScoreConsistency 固定 Lua↔Go 之间的契约：notify 脚本把 uri
+// 原封不动地存为 member，放在 score ts + seq/1e6 上，TimeSeqIDOfScore 再从
+// 这个 score 里把 tsSeq 取回来。只有真实的 Redis 才能发现两者之间的偏差。
 func TestNotifyScoreConsistency(t *testing.T) {
 	rdb, prefix := indexTestRedis(t)
 	x := New(rdb, prefix)
@@ -45,12 +44,10 @@ func TestNotifyScoreConsistency(t *testing.T) {
 	}
 }
 
-// TestNotifyCommitsAHandleOnce: notifying a write again finds its entry in
-// the log and returns the tsSeq it has, without appending and without a
-// record of its own anywhere else — whatever was written in between, and
-// whether or not a snapshot has absorbed it since. What makes two calls the
-// same write is the uri. Once the entry is gone from the log, the same call
-// is a new write.
+// TestNotifyCommitsAHandleOnce：再次 notify 一次写入，会在日志里找到它的
+// 条目并返回它已有的 tsSeq，既不追加，也不在别处留任何它自己的记录——不管
+// 这期间写入了什么，也不管此后是否有快照吸收了它。让两次调用成为同一次
+// 写入的是 uri。条目一旦不在日志里，同样的调用就是一次新的写入。
 func TestNotifyCommitsAHandleOnce(t *testing.T) {
 	rdb, prefix := indexTestRedis(t)
 	x := New(rdb, prefix)
@@ -71,7 +68,7 @@ func TestNotifyCommitsAHandleOnce(t *testing.T) {
 		t.Fatalf("the repeat got %v with %d entries; want the original %v and still 2", again, entries(), a)
 	}
 
-	// A snapshot absorbs both; the entries stay in the log until a Collect.
+	// 一个快照把两者都吸收了；条目留在日志里，直到一次 Collect。
 	if err := x.AddSnap(ctx, "users", b, "oss://bucket/users/"+b.String()+".snap"); err != nil {
 		t.Fatal(err)
 	}
@@ -82,14 +79,14 @@ func TestNotifyCommitsAHandleOnce(t *testing.T) {
 		t.Fatalf("List = %+v; want nothing past the snapshot", l)
 	}
 
-	// The index holds the log, the snapshots and the allocator: nothing else.
+	// 索引里有日志、快照和分配器：别无其他。
 	keys, _ := rdb.Keys(ctx, prefix+":*").Result()
 	slices.Sort(keys)
 	if want := []string{x.deltaKey("users"), x.snapKey("users"), x.allocKey("users")}; !slices.Equal(keys, want) {
 		t.Fatalf("keys = %v, want %v", keys, want)
 	}
 
-	// Removed from the log, the handle commits again, as the newest write.
+	// 条目从日志里移除之后，这个 handle 会再次提交，成为最新的写入。
 	if removed, err := x.RemoveDelta(ctx, "users", a); err != nil || !removed {
 		t.Fatalf("RemoveDelta = %v, %v", removed, err)
 	}
@@ -98,10 +95,9 @@ func TestNotifyCommitsAHandleOnce(t *testing.T) {
 	}
 }
 
-// TestSnapRoundTrip: AddSnap records a snapshot as a member of the catalog's
-// own zset, "<prefix>:s:<catalog>": the member is the URI and nothing else,
-// the score is the stop. A List reads it back as the live snapshot, with the
-// stop taken from the score.
+// TestSnapRoundTrip：AddSnap 把快照记录为 catalog 自己的 zset
+// "<prefix>:s:<catalog>" 的一个 member：member 就是 URI，别无其他，score
+// 是截止点。一次 List 把它读回为当前快照，截止点取自 score。
 func TestSnapRoundTrip(t *testing.T) {
 	rdb, prefix := indexTestRedis(t)
 	x := New(rdb, prefix)
@@ -127,12 +123,10 @@ func TestSnapRoundTrip(t *testing.T) {
 	}
 }
 
-// TestSnapLiveIsTheHighestStop: every snapshot saved is recorded, and the
-// live one is the record with the highest stop. Saves are asynchronous and
-// race across processes, so one computed at an OLDER stop may land late: it
-// is recorded, which is what lets a Collect find its object, and it never
-// becomes the snapshot reads use. Saving the same snapshot twice records it
-// once.
+// TestSnapLiveIsTheHighestStop：每个保存的快照都会被记录，当前快照是截止点
+// 最高的那条记录。保存是异步的，并且在进程之间竞争，所以一个按更旧的截止点
+// 算出的快照可能落地得晚：它会被记录，Collect 正是靠这一点才能找到它的
+// 对象，而它永远不会成为读取使用的快照。同一个快照保存两次，只记录一次。
 func TestSnapLiveIsTheHighestStop(t *testing.T) {
 	rdb, prefix := indexTestRedis(t)
 	x := New(rdb, prefix)
@@ -142,8 +136,8 @@ func TestSnapLiveIsTheHighestStop(t *testing.T) {
 
 	for _, step := range []struct{ add, wantLive TimeSeqID }{
 		{newer, newer},
-		{older, newer}, // lands late: recorded, not live
-		{newer, newer}, // the same snapshot again
+		{older, newer}, // 落地得晚：被记录，但不是当前快照
+		{newer, newer}, // 同一个快照再存一次
 		{newest, newest},
 	} {
 		if err := x.AddSnap(ctx, "users", step.add, snapURI("users", step.add)); err != nil {
@@ -164,12 +158,10 @@ func TestSnapLiveIsTheHighestStop(t *testing.T) {
 	}
 }
 
-// TestAddSnapNeedsTheDeltaItStopsAt: a snapshot is saved some time after the
-// read that computed it, and is recorded only if the write it stops at is
-// still in the catalog's log. That one condition keeps three things from
-// coming back through a late save: a write that was removed, a catalog that
-// was deleted, and the old content of a catalog that was deleted and written
-// again.
+// TestAddSnapNeedsTheDeltaItStopsAt：快照是在算出它的那次读取之后过一段
+// 时间才保存的，而且只有当它截止的那次写入还在 catalog 的日志里时才会被
+// 记录。就这一个条件，挡住了三样东西借一次晚到的保存回来：被移除的写入、
+// 被删除的 catalog，以及被删除后又重新写入的 catalog 的旧内容。
 func TestAddSnapNeedsTheDeltaItStopsAt(t *testing.T) {
 	rdb, prefix := indexTestRedis(t)
 	x := New(rdb, prefix)
@@ -184,13 +176,13 @@ func TestAddSnapNeedsTheDeltaItStopsAt(t *testing.T) {
 
 	first, second := write(t, x, "users", 1), write(t, x, "users", 2)
 
-	// A stop no write of the catalog has.
+	// 一个不属于 catalog 任何一次写入的截止点。
 	add(TimeSeqID{Timestamp: second.Timestamp + 3600, SeqID: 1})
 	if recorded() != 0 {
 		t.Fatal("a snapshot that stops at no write of the catalog was recorded")
 	}
 
-	// A read lists both writes; the newest is removed before its save lands.
+	// 一次读取列出了两次写入；在它的保存落地之前，最新的那次写入被移除。
 	if removed, err := x.RemoveDelta(ctx, "users", second); err != nil || !removed {
 		t.Fatalf("RemoveDelta = %v, %v", removed, err)
 	}
@@ -198,13 +190,13 @@ func TestAddSnapNeedsTheDeltaItStopsAt(t *testing.T) {
 	if snap, _ := liveSnap(ctx, x, "users"); snap != nil {
 		t.Fatalf("a snapshot holding the removed write was recorded: %+v", snap)
 	}
-	// A read after the removal stops at the first write.
+	// 移除之后的一次读取截止于第一次写入。
 	add(first)
 	if snap, err := liveSnap(ctx, x, "users"); err != nil || snap == nil || snap.StopTsSeq != first {
 		t.Fatalf("the live snapshot = %+v, %v; want the one at %v", snap, err, first)
 	}
 
-	// The catalog is deleted; the save of a read from before lands after.
+	// catalog 被删除；删除之前的一次读取，它的保存在删除之后才落地。
 	if deleted, err := x.DeleteCatalog(ctx, "users"); err != nil || !deleted {
 		t.Fatalf("DeleteCatalog = %v, %v", deleted, err)
 	}
@@ -213,7 +205,7 @@ func TestAddSnapNeedsTheDeltaItStopsAt(t *testing.T) {
 		t.Fatal("a snapshot of the deleted catalog was recorded")
 	}
 
-	// Written again, the catalog has no write at any stop it had before.
+	// 重新写入之后，catalog 在它以前有过的任何截止点上都没有写入。
 	again := write(t, x, "users", 3)
 	if again.Score() <= second.Score() {
 		t.Fatalf("the catalog written again got %v, not later than %v from before the delete", again, second)
@@ -229,18 +221,17 @@ func TestAddSnapNeedsTheDeltaItStopsAt(t *testing.T) {
 	}
 }
 
-// TestSnapScoresLikeTheDeltaItStopsAt: a snapshot stops at a delta, and the
-// read lists the deltas strictly after the snapshot's score. The two scores
-// are computed by the same Lua expression and must be the same number to the
-// last bit: a snapshot scored a hair lower would have the read apply its
-// last delta twice, and AddSnap would not find the delta it stops at.
-// Checked at the largest seq of a second, where a score has the most digits.
+// TestSnapScoresLikeTheDeltaItStopsAt：快照截止于一个 delta，而读取列出的
+// 是严格位于快照 score 之后的 delta。这两个 score 由同一个 Lua 表达式算出，
+// 必须是直到最后一位都相同的数：快照的 score 哪怕低一丁点，读取就会把它的
+// 最后一个 delta 应用两次，AddSnap 也会找不到它截止的那个 delta。
+// 在一秒内最大的 seq 上检查，那里 score 的位数最多。
 func TestSnapScoresLikeTheDeltaItStopsAt(t *testing.T) {
 	rdb, prefix := indexTestRedis(t)
 	x := New(rdb, prefix)
 	ctx := context.Background()
 
-	// The allocator continues from the last pair it issued.
+	// 分配器从它上次签发的那一对接着往下分配。
 	if err := rdb.Set(ctx, x.allocKey("users"), "8589934590_999998", 0).Err(); err != nil {
 		t.Fatal(err)
 	}
@@ -268,9 +259,9 @@ func TestSnapScoresLikeTheDeltaItStopsAt(t *testing.T) {
 	}
 }
 
-// TestRemoveDelta pins the surgical-removal contract against live Redis:
-// exactly the entry with the given tsSeq goes away, neighbours at other
-// scores survive, and a second call (or a bogus tsSeq) removes nothing.
+// TestRemoveDelta 在真实的 Redis 上固定精确移除的契约：恰好是给定 tsSeq 的
+// 那个条目消失，其他 score 上的相邻条目保留，第二次调用（或一个假的
+// tsSeq）什么也不移除。
 func TestRemoveDelta(t *testing.T) {
 	rdb, prefix := indexTestRedis(t)
 	x := New(rdb, prefix)
@@ -288,24 +279,24 @@ func TestRemoveDelta(t *testing.T) {
 		stops = append(stops, ts)
 	}
 
-	// Nonexistent tsSeq → false, nothing touched.
+	// 不存在的 tsSeq → false，什么都没动。
 	removed, err := x.RemoveDelta(ctx, catalog, TimeSeqID{Timestamp: stops[0].Timestamp + 1000, SeqID: 1})
 	if err != nil || removed {
 		t.Fatalf("bogus tsSeq: removed=%v err=%v, want false/nil", removed, err)
 	}
 
-	// Remove the middle entry.
+	// 移除中间的条目。
 	removed, err = x.RemoveDelta(ctx, catalog, stops[1])
 	if err != nil || !removed {
 		t.Fatalf("RemoveDelta: removed=%v err=%v, want true/nil", removed, err)
 	}
-	// Second call: already gone.
+	// 第二次调用：已经不在了。
 	removed, err = x.RemoveDelta(ctx, catalog, stops[1])
 	if err != nil || removed {
 		t.Fatalf("second RemoveDelta: removed=%v err=%v, want false/nil", removed, err)
 	}
 
-	// Neighbours survive, in order.
+	// 相邻条目还在，顺序不变。
 	rr := x.List(ctx, catalog)
 	if rr.Err != nil {
 		t.Fatalf("List: %v", rr.Err)
@@ -315,9 +306,9 @@ func TestRemoveDelta(t *testing.T) {
 	}
 }
 
-// TestDeleteCatalog: DeleteCatalog removes the delta log and every snapshot
-// record, and nothing of a catalog that holds nothing. The tsSeq allocator
-// stays, so that the catalog written again never repeats a tsSeq.
+// TestDeleteCatalog：DeleteCatalog 移除 delta 日志和每一条快照记录；对一个
+// 什么都没有的 catalog，它什么也不移除。tsSeq 分配器留下，这样重新写入的
+// catalog 永远不会重复一个 tsSeq。
 func TestDeleteCatalog(t *testing.T) {
 	rdb, prefix := indexTestRedis(t)
 	x := New(rdb, prefix)

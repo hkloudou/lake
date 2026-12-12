@@ -17,10 +17,9 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// history builds a catalog's past at chosen times, which real writes cannot
-// do: every real write is stamped "now". Bodies go into the store and
-// entries into the index exactly where WriteNotify and a snapshot save
-// would have put them.
+// history 在选定的时间点上构造一个 catalog 的过去，这是真实写入做不到的：
+// 每次真实写入都打上“现在”的时间戳。body 放进 store，条目放进索引，
+// 位置正是 WriteNotify 和一次快照保存会把它们放到的地方。
 type history struct {
 	t     *testing.T
 	c     *Client
@@ -33,8 +32,8 @@ func newHistory(t *testing.T, c *Client, store *mem.Store) *history {
 	return &history{t: t, c: c, store: store, now: time.Now().Unix()}
 }
 
-// delta commits `{"k<n>":<n>}` as a merge patch to the catalog root, at
-// `ago` before now, and returns its URI.
+// delta 把 `{"k<n>":<n>}` 作为合并补丁提交到 catalog 的根，时间在现在之前
+// `ago`，并返回它的 URI。
 func (h *history) delta(catalog, bucket string, ago time.Duration) string {
 	h.t.Helper()
 	h.n++
@@ -51,10 +50,9 @@ func (h *history) delta(catalog, bucket string, ago time.Duration) string {
 	return uri
 }
 
-// snap stores a snapshot object holding doc, with its stop at `ago` before
-// now, and returns its URI. With record it is also put into the index where
-// a save records it; the recorded snapshot with the latest stop is the live
-// one.
+// snap 存入一个内容为 doc 的快照对象，它的截止点在现在之前 `ago`，并返回
+// 它的 URI。record 为 true 时还把它放进索引，位置就是一次保存记录它的
+// 地方；已记录的快照里截止点最晚的那个就是当前快照。
 func (h *history) snap(catalog string, ago time.Duration, seq int64, doc string, record bool) string {
 	h.t.Helper()
 	ctx := context.Background()
@@ -72,7 +70,7 @@ func (h *history) snap(catalog string, ago time.Duration, seq int64, doc string,
 	return uri
 }
 
-// at is the tsSeq of an entry planted `ago` before now with that seq.
+// at 是一个预置在现在之前 `ago`、带有该 seq 的条目的 tsSeq。
 func (h *history) at(ago time.Duration, seq int64) TimeSeqID {
 	return TimeSeqID{Timestamp: h.now - int64(ago/time.Second), SeqID: seq}
 }
@@ -83,7 +81,7 @@ func exists(store *mem.Store, uri string) bool {
 	return err == nil
 }
 
-// snapshots returns the URIs of the catalog's snapshot records, oldest first.
+// snapshots 返回该 catalog 的快照记录的 URI，最旧的在前。
 func snapshots(t *testing.T, c *Client, catalog string) []string {
 	t.Helper()
 	uris, err := redisOf(c).ZRange(context.Background(), keyOf(c, ":s:"+catalog), 0, -1).Result()
@@ -93,7 +91,7 @@ func snapshots(t *testing.T, c *Client, catalog string) []string {
 	return uris
 }
 
-// indexed returns the URIs of the catalog's delta entries, oldest first.
+// indexed 返回该 catalog 的 delta 条目的 URI，最旧的在前。
 func indexed(t *testing.T, c *Client, catalog string) []string {
 	t.Helper()
 	uris, err := redisOf(c).ZRange(context.Background(), keyOf(c, ":d:"+catalog), 0, -1).Result()
@@ -105,13 +103,11 @@ func indexed(t *testing.T, c *Client, catalog string) []string {
 
 const day = 24 * time.Hour
 
-// TestCollect is the rule end to end, with two snapshots and one day
-// kept. The line is the newest snapshot from before the day: what lies
-// before it is listed and then deleted — objects and index entries — and
-// nothing else is: not that snapshot or the delta it stops at, not an
-// absorbed delta or a superseded snapshot after it, not a write after the
-// newest, nothing of the catalog one level down, and no file that the index
-// has no record of.
+// TestCollect 是这条规则的端到端测试，保留两个快照和一天。切割线是这一天
+// 之前最新的快照：在它之前的东西先被列出、再被删除——对象和索引条目——
+// 别的一概不删：不删这个快照，也不删它截止于的那个 delta；不删它之后
+// 已被吸收的 delta 或已被取代的快照；不删最新快照之后的写入；不删下一级
+// catalog 的任何东西；也不删索引里没有记录的文件。
 func TestCollect(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 	h := newHistory(t, c, store)
@@ -119,15 +115,15 @@ func TestCollect(t *testing.T) {
 	keep := Keep{Snaps: 2, Window: day}
 
 	dead := h.delta(catalog, "data", 3*day)
-	atLine := h.delta(catalog, "data2", 2*day) // a second bucket: every entry names its own
+	atLine := h.delta(catalog, "data2", 2*day) // 第二个 bucket：每个条目各自写明自己的 bucket
 	recent := h.delta(catalog, "data", 20*time.Hour)
 	newest := h.delta(catalog, "data", 10*time.Hour)
-	// Recorded out of order, as late saves are: the latest stop is live.
+	// 记录的顺序是乱的，迟到的保存就是这样：截止点最晚的那个是当前快照。
 	live := h.snap(catalog, 10*time.Hour, 4, `{"k1":1,"k2":2,"k3":3,"k4":4}`, true)
 	lineSnap := h.snap(catalog, 2*day, 2, `{"k1":1,"k2":2}`, true)
 	deadSnap := h.snap(catalog, 3*day, 1, `{"k1":1}`, true)
 	recentSnap := h.snap(catalog, 20*time.Hour, 3, `{"k1":1,"k2":2,"k3":3}`, true)
-	// Old files with no record: Collect goes by the index, not by the bucket.
+	// 没有记录的旧文件：Collect 依据的是索引，不是 bucket。
 	strayOld := h.snap(catalog, 4*day, 9, `{}`, false)
 	strayBody := objkey.BuildURI("mem", "data", objkey.DeltaPath(catalog, "ffffffffffffffffffffffffffffffff"))
 	if err := store.Bucket("data").Put(ctx, objkey.DeltaPath(catalog, "ffffffffffffffffffffffffffffffff"), []byte(`{}`)); err != nil {
@@ -135,7 +131,7 @@ func TestCollect(t *testing.T) {
 	}
 	after := writeDelta(t, c, store, catalog, "/", MergeTypeRFC7396, `{"fresh":true}`).URI
 
-	// One level down: old enough to be dead there, but not this catalog's.
+	// 下一级：旧到在那里已经算已失效的，但不属于这个 catalog。
 	nestedDelta := h.delta(catalog+"/items", "data", 5*day)
 	nestedSnap := h.snap(catalog+"/items", 5*day, 5, `{"k5":5}`, true)
 
@@ -151,8 +147,8 @@ func TestCollect(t *testing.T) {
 	if got := read(); got != want {
 		t.Fatalf("before: read = %s, want %s", got, want)
 	}
-	// That read saves a new snapshot, which stops at the fresh write. It and
-	// the one planted ten hours back are now the two newest.
+	// 这次读取保存了一个新快照，它截止于刚才那次新写入。它和预置在十小时前
+	// 的那个，现在是最新的两个。
 	waitFor(func() bool { s, _ := liveSnap(ctx, c, catalog); return s != nil && s.URI != live })
 	newLive, _ := liveSnap(ctx, c, catalog)
 
@@ -160,9 +156,8 @@ func TestCollect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The two newest snapshots are from inside the day, and so is the one
-	// from twenty hours back. The newest from before the day stops two days
-	// back: that is the line, to the tsSeq.
+	// 最新的两个快照都在这一天之内，二十小时前的那个也是。这一天之前最新的
+	// 快照截止于两天前：那就是切割线，精确到 tsSeq。
 	if list.Snap == nil || list.Snap.URI != newLive.URI || list.Line != h.at(2*day, 2) {
 		t.Fatalf("Collectable = %+v, want the live snapshot %s and the line at the snapshot of two days back", list, newLive.URI)
 	}
@@ -223,11 +218,10 @@ func TestCollect(t *testing.T) {
 	}
 }
 
-// TestCollect_KeepsTheNewestSnapshotsWhateverTheirAge: a catalog nobody has
-// written for a month is far outside the window, and still its newest
-// snapshots stay, with every delta after the oldest of them. That snapshot
-// is the line, and what goes is what lies before it. A catalog with fewer snapshots than are to
-// be kept has nothing dead.
+// TestCollect_KeepsTheNewestSnapshotsWhateverTheirAge：一个月没人写入的
+// catalog 早已远在窗口之外，但它最新的几个快照仍然留着，连同其中最旧那个
+// 之后的每个 delta。那个快照就是切割线，被清掉的是它之前的东西。快照数
+// 少于要保留数的 catalog 没有任何已失效的东西。
 func TestCollect_KeepsTheNewestSnapshotsWhateverTheirAge(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 	h := newHistory(t, c, store)
@@ -254,7 +248,7 @@ func TestCollect_KeepsTheNewestSnapshotsWhateverTheirAge(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		keep   int
-		line   TimeSeqID // the stop of the oldest snapshot kept
+		line   TimeSeqID // 所保留的最旧快照的截止点
 		deltas []string
 		snaps  []string
 	}{
@@ -267,8 +261,8 @@ func TestCollect_KeepsTheNewestSnapshotsWhateverTheirAge(t *testing.T) {
 			t.Errorf("keeping %d: line %v, deltas %v, snaps %v;\nwant the line %v, deltas %v, snaps %v", tc.keep, line, deltas, snaps, tc.line, tc.deltas, tc.snaps)
 		}
 	}
-	// More snapshots to keep than there are: nothing is dead, however many
-	// were asked for. "All of them" is a number too.
+	// 要保留的快照比现有的多：不管要求保留多少个，都没有任何已失效的东西。
+	// “全部”也是一个数。
 	for _, keep := range []int{4, 1 << 40, math.MaxInt} {
 		if line, deltas, snaps := dead(Keep{Snaps: keep, Window: 7 * day}); line != (TimeSeqID{}) || len(deltas)+len(snaps) != 0 {
 			t.Errorf("keeping %d of 3 snapshots: line %v, deltas %v, snaps %v; want nothing dead", keep, line, deltas, snaps)
@@ -278,7 +272,7 @@ func TestCollect_KeepsTheNewestSnapshotsWhateverTheirAge(t *testing.T) {
 		t.Errorf("Collect keeping every snapshot = %+v, %v; want nothing collected", res, err)
 	}
 
-	// The default keeps two.
+	// 默认保留两个。
 	if res, err := c.Collect(ctx, "users", Keep{}); err != nil || res != (Collected{Deltas: 2, Snaps: 1}) {
 		t.Fatalf("Collect = %+v, %v; want what lies before the second-newest snapshot", res, err)
 	}
@@ -290,12 +284,11 @@ func TestCollect_KeepsTheNewestSnapshotsWhateverTheirAge(t *testing.T) {
 	}
 }
 
-// TestCollect_ASnapshotSavedTwiceCountsOnce: two processes with different
-// snapshot targets that read the same state each save a snapshot, and the
-// catalog has two records at one stop. They are one snapshot in two places.
-// Keeping two snapshots means two different stops: the one saved twice and
-// the one before it — three records — and never the same snapshot twice
-// with the one before it collected. Keeping one keeps both copies of it.
+// TestCollect_ASnapshotSavedTwiceCountsOnce：两个快照目标不同的进程读到
+// 同一状态，各自保存一个快照，于是这个 catalog 在同一个截止点上有两条
+// 记录。它们是放在两处的同一个快照。保留两个快照指的是两个不同的截止点：
+// 被保存了两次的那个和它之前的那个——共三条记录——绝不是把同一个快照算
+// 两次、而把它之前的那个回收掉。保留一个时，它的两份副本都留下。
 func TestCollect_ASnapshotSavedTwiceCountsOnce(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 	h := newHistory(t, c, store)
@@ -305,7 +298,7 @@ func TestCollect_ASnapshotSavedTwiceCountsOnce(t *testing.T) {
 	oldest := h.snap("users", 5*day, 1, `{"k1":1}`, true)
 	older := h.snap("users", 3*day, 2, `{"k1":1,"k2":2}`, true)
 	live := h.snap("users", 2*day, 3, `{"k1":1,"k2":2,"k3":3}`, true)
-	// The same stop as the live one, saved by another process to another bucket.
+	// 与当前快照的截止点相同，由另一个进程保存到另一个 bucket。
 	twinPath := objkey.SnapPath("users", h.at(2*day, 3).String())
 	twin := objkey.BuildURI("mem", "snaps2", twinPath)
 	if err := store.Bucket("snaps2").Put(ctx, twinPath, []byte(`{"k1":1,"k2":2,"k3":3}`)); err != nil {
@@ -326,8 +319,8 @@ func TestCollect_ASnapshotSavedTwiceCountsOnce(t *testing.T) {
 		t.Fatalf("snapshot records = %v, want %v: two stops, three records", got, want)
 	}
 
-	// A catalog whose only two records are one stop has one snapshot: with
-	// two to keep, nothing is dead.
+	// 仅有的两条记录是同一个截止点的 catalog 只有一个快照：要保留两个时，
+	// 没有任何已失效的东西。
 	h2 := newHistory(t, c, store)
 	h2.delta("solo", "data", 3*day)
 	h2.snap("solo", 3*day, 1, `{"k1":1}`, true)
@@ -338,7 +331,7 @@ func TestCollect_ASnapshotSavedTwiceCountsOnce(t *testing.T) {
 		t.Fatalf("one stop recorded twice, keeping two: %+v, %v; want no line", list, err)
 	}
 
-	// Keeping one: the line is the stop saved twice, and both copies stay.
+	// 保留一个：切割线是被保存了两次的那个截止点，两份副本都留下。
 	if res, err := c.Collect(ctx, "users", Keep{Snaps: 1, Window: day}); err != nil || res != (Collected{Deltas: 1, Snaps: 1}) {
 		t.Fatalf("Collect keeping one = %+v, %v; want the older snapshot and the delta before the line", res, err)
 	}
@@ -353,36 +346,33 @@ func TestCollect_ASnapshotSavedTwiceCountsOnce(t *testing.T) {
 	}
 }
 
-// TestCollect_TheLineIsATsSeq: the line is the stop of a snapshot, and what
-// is dead is what lies before it by tsSeq — not by second.
+// TestCollect_TheLineIsATsSeq：切割线是某个快照的截止点，已失效的是按
+// tsSeq 排在它之前的东西——不是按秒。
 //
-// Where the count of snapshots sets the line, an entry of the snapshot's own
-// second with a lower seq is dead, and the entry at the stop and the one
-// after it are kept. Where the window sets it, the line is the newest
-// snapshot from before the window: one that stops just inside the window is
-// no line, and the deltas between the line and the window stay too. Without
-// a snapshot from before the window nothing is dead. The zero Keep is two
-// snapshots and seven days.
+// 切割线由快照个数决定时，与该快照同一秒但 seq 更小的条目是已失效的，
+// 截止点上的条目和它之后的那个则保留。切割线由窗口决定时，它是窗口之前
+// 最新的快照：截止点刚好落在窗口之内的快照不是切割线，切割线与窗口之间
+// 的 delta 也留下。没有窗口之前的快照，就没有任何已失效的东西。零值 Keep
+// 是两个快照和七天。
 func TestCollect_TheLineIsATsSeq(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 	h := newHistory(t, c, store)
 
-	// Set by the count: the second-newest snapshot stops ten days back, at
-	// seq 5 of its second.
+	// 由个数决定：第二新的快照截止于十天前，在它那一秒的 seq 5 上。
 	h.n = 999998
-	before := h.delta("bycount", "data", 10*day+time.Second) // the second before, seq 999999
+	before := h.delta("bycount", "data", 10*day+time.Second) // 前一秒，seq 999999
 	h.n = 3
-	below := h.delta("bycount", "data", 10*day)  // the snapshot's own second, seq 4
-	atStop := h.delta("bycount", "data", 10*day) // seq 5: the write the snapshot stops at
+	below := h.delta("bycount", "data", 10*day)  // 快照自己的那一秒，seq 4
+	atStop := h.delta("bycount", "data", 10*day) // seq 5：快照截止于的那次写入
 	above := h.delta("bycount", "data", 10*day)  // seq 6
 	h.snap("bycount", 10*day, 5, `{}`, true)
 	h.snap("bycount", 9*day, 5, `{}`, true)
 
-	// Set by the window: one snapshot from just before the seven days, one
-	// from just inside them, one from now.
+	// 由窗口决定：一个快照刚好在这七天之前，一个刚好在这七天之内，一个是
+	// 现在的。
 	h.n = 10
 	old := h.delta("bywindow", "data", 7*day+20*time.Second)
-	between := h.delta("bywindow", "data", 7*day+5*time.Second) // before the window, after the line
+	between := h.delta("bywindow", "data", 7*day+5*time.Second) // 在窗口之前，在切割线之后
 	h.snap("bywindow", 7*day+10*time.Second, 5, `{}`, true)
 	h.snap("bywindow", 7*day-10*time.Second, 5, `{}`, true)
 	h.snap("bywindow", 0, 5, `{}`, true)
@@ -414,9 +404,8 @@ func TestCollect_TheLineIsATsSeq(t *testing.T) {
 	}
 	_ = between
 
-	// The window is any length from a second up. Below that it is the
-	// default: the zero value, a negative one, and a bare number, which Go
-	// reads as nanoseconds.
+	// 窗口可以是一秒及以上的任意长度。低于一秒就取默认值：零值、负值，以及
+	// Go 会读作纳秒的裸数字。
 	for keep, want := range map[Keep]Keep{
 		{}:                                  {DefaultKeepSnaps, DefaultKeepWindow},
 		{Snaps: 0, Window: -5 * day}:        {DefaultKeepSnaps, DefaultKeepWindow},
@@ -433,8 +422,8 @@ func TestCollect_TheLineIsATsSeq(t *testing.T) {
 	}
 }
 
-// TestCollect_MaximumWindow: the largest duration keeps all of this history;
-// rounding it to seconds must not turn it into a negative retention window.
+// TestCollect_MaximumWindow：最大的时长保留这里的全部历史；把它取整到秒
+// 时，不能让它变成一个负的保留窗口。
 func TestCollect_MaximumWindow(t *testing.T) {
 	c, store, ctx := newMemClient(t)
 	h := newHistory(t, c, store)
@@ -460,10 +449,9 @@ func TestCollect_MaximumWindow(t *testing.T) {
 	}
 }
 
-// TestCollect_AWindowOfAMinute: the window is how far back from now nothing
-// is collected, by the clock of Redis, and it may be short. The line is the
-// newest snapshot that stops more than a minute back; what lies before it
-// goes, and it stays with everything after it.
+// TestCollect_AWindowOfAMinute：窗口指的是从现在往回多远之内什么都不
+// 回收，以 Redis 的时钟为准，它可以很短。切割线是截止点距今超过一分钟的
+// 最新快照；它之前的东西被清掉，它自己和它之后的一切都留下。
 func TestCollect_AWindowOfAMinute(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 	h := newHistory(t, c, store)
@@ -474,7 +462,7 @@ func TestCollect_AWindowOfAMinute(t *testing.T) {
 	midSnap := h.snap("users", 3*time.Minute, 2, `{"k1":1,"k2":2}`, true)
 	live := h.snap("users", 30*time.Second, 3, `{"k1":1,"k2":2,"k3":3}`, true)
 
-	// With an hour kept, no snapshot is from before the window.
+	// 保留一小时的话，没有哪个快照在窗口之前。
 	if res, err := c.Collect(ctx, "users", Keep{Snaps: 1, Window: time.Hour}); err != nil || res != (Collected{}) {
 		t.Fatalf("Collect with an hour kept = %+v, %v; want nothing collected", res, err)
 	}
@@ -499,8 +487,7 @@ func TestCollect_AWindowOfAMinute(t *testing.T) {
 		t.Fatalf("read after the Collect = %q, %v", doc, err)
 	}
 
-	// Two snapshots kept: however short the window, both stay, with the
-	// deltas after the older one.
+	// 保留两个快照：窗口再短，两个都留下，连同较旧那个之后的 delta。
 	h2 := newHistory(t, c, store)
 	h2.delta("orders", "data", 10*time.Minute)
 	h2.snap("orders", 10*time.Minute, 1, `{"k1":1}`, true)
@@ -511,17 +498,16 @@ func TestCollect_AWindowOfAMinute(t *testing.T) {
 	}
 }
 
-// TestCollect_AReadInFlight: a catalog is written for days and never read.
-// Then two reads overlap; the first to finish publishes the catalog's first
-// snapshot while the other, which listed before it, has not fetched yet.
+// TestCollect_AReadInFlight：一个 catalog 被写入了好几天，却从未被读取。
+// 随后两次读取重叠；先完成的那次发布了这个 catalog 的第一个快照，而另
+// 一次在此之前就已列出，这时还没有获取。
 //
-// With two snapshots kept — the default — a Collect at that moment deletes
-// nothing: there is one snapshot, so everything before it is still part of
-// what is kept, and the read in flight is whole.
+// 保留两个快照时——这是默认值——此刻的一次 Collect 什么都不删：只有一个
+// 快照，所以它之前的一切仍属于被保留的部分，在途的读取是完整的。
 //
-// With one snapshot kept, the same Collect deletes what that snapshot holds
-// and the read loses objects it listed. It fails; it does not return the
-// catalog without those writes, and the next read is whole.
+// 保留一个快照时，同样的一次 Collect 会删掉那个快照已包含的东西，这次
+// 读取就丢失了它列出过的对象。它会失败；它不会返回缺了那些写入的
+// catalog，而下一次读取是完整的。
 func TestCollect_AReadInFlight(t *testing.T) {
 	const doc = `{"k1":1,"k2":2,"k3":3}`
 	setup := func(t *testing.T) (*Client, context.Context, *ListResult, string) {
@@ -530,11 +516,11 @@ func TestCollect_AReadInFlight(t *testing.T) {
 		h.delta("users", "data", 5*day)
 		h.delta("users", "data", 4*day)
 		h.delta("users", "data", 3*day)
-		early := c.List(ctx, "users") // listed with no snapshot: all three deltas, none fetched
+		early := c.List(ctx, "users") // 列出时还没有快照：三个 delta 全在，一个都没获取
 		if early.Err != nil || early.LatestSnap != nil || len(early.Entries) != 3 {
 			t.Fatalf("the early list = %+v", early)
 		}
-		// Another read finishes first; its snapshot stops at the third delta.
+		// 另一次读取先完成；它的快照截止于第三个 delta。
 		return c, ctx, early, h.snap("users", 3*day, 3, doc, true)
 	}
 
@@ -565,9 +551,9 @@ func TestCollect_AReadInFlight(t *testing.T) {
 	})
 }
 
-// TestCollect_NothingWithoutASnapshot: a catalog that has never been
-// snapshotted has nothing dead — its deltas are all there is — and an
-// unknown catalog likewise. Neither is an error, and neither needs storage.
+// TestCollect_NothingWithoutASnapshot：从未做过快照的 catalog 没有任何
+// 已失效的东西——它的 delta 就是全部——未知的 catalog 也一样。两者都不是
+// 错误，也都用不到存储。
 func TestCollect_NothingWithoutASnapshot(t *testing.T) {
 	c, store, ctx := newMemClient(t)
 	h := newHistory(t, c, store)
@@ -594,10 +580,10 @@ func TestCollect_NothingWithoutASnapshot(t *testing.T) {
 	}
 }
 
-// guarded wraps a bucket so a test can decide what a delete does.
+// guarded 包装一个 bucket，让测试可以决定一次删除做什么。
 type guarded struct {
 	*mem.Bucket
-	deleteErr func(path string) error // nil result: delete for real
+	deleteErr func(path string) error // 结果为 nil：真的删除
 }
 
 func (g guarded) Delete(ctx context.Context, path string) error {
@@ -607,18 +593,17 @@ func (g guarded) Delete(ctx context.Context, path string) error {
 	return g.Bucket.Delete(ctx, path)
 }
 
-// The tests of the deleting itself keep one snapshot and one day, and their
-// live snapshot stops two days back: it is the line, and everything before
-// it is dead.
+// 针对删除本身的那些测试保留一个快照和一天，它们的当前快照截止于两天前：
+// 它就是切割线，它之前的一切都是已失效的。
 var keepLeast = Keep{Snaps: 1, Window: day}
 
-// TestCollect_AnIndexEntryGoesOnlyAfterItsObject: the object first, the
-// index entry after it and only if the delete succeeded.
+// TestCollect_AnIndexEntryGoesOnlyAfterItsObject：先删对象，后删索引
+// 条目，而且只在删除成功时才删条目。
 //
-//   - A delete that fails (no permission) keeps the entry and the object,
-//     is counted, and is the error returned — after the rest was collected.
-//   - An object that is already gone is a success: its entry is removed.
-//   - Once the delete works, the next Collect finishes the job.
+//   - 一次失败的删除（没有权限）会保留条目和对象，被计数，并且就是返回的
+//     那个错误——在其余部分回收完之后返回。
+//   - 对象已经不在了算成功：它的条目被移除。
+//   - 一旦删除能成功了，下一次 Collect 就把活干完。
 func TestCollect_AnIndexEntryGoesOnlyAfterItsObject(t *testing.T) {
 	rdb := redisTestDB(t, 13)
 	prefix := testPrefix(t)
@@ -651,7 +636,7 @@ func TestCollect_AnIndexEntryGoesOnlyAfterItsObject(t *testing.T) {
 		denied[path] = true
 	}
 	_, bucket, path, _ := objkey.ParseURI(missing)
-	_ = store.Bucket(bucket).Delete(ctx, path) // gone before Collect gets to it
+	_ = store.Bucket(bucket).Delete(ctx, path) // 在 Collect 处理到它之前就已经不在了
 
 	res, err := c.Collect(ctx, "users", keepLeast)
 	if err == nil || !strings.Contains(err.Error(), "AccessDenied") || !strings.Contains(err.Error(), "2 objects") {
@@ -684,15 +669,14 @@ func TestCollect_AnIndexEntryGoesOnlyAfterItsObject(t *testing.T) {
 	}
 }
 
-// TestCollect_ABackendThatCannotDelete: with a backend that is not a
-// storage.Deleter nothing is deleted, in storage or in the index, and
-// Collect says why.
+// TestCollect_ABackendThatCannotDelete：后端不是 storage.Deleter 时，
+// 存储里和索引里都什么也不删，并且 Collect 会说明原因。
 func TestCollect_ABackendThatCannotDelete(t *testing.T) {
 	rdb := redisTestDB(t, 13)
 	prefix := testPrefix(t)
 	cleanupKeys(t, rdb, prefix+":*")
 	store, ctx := mem.New(), context.Background()
-	type plain struct{ storage.Storage } // Get and Put only
+	type plain struct{ storage.Storage } // 只有 Get 和 Put
 	c := testClient(prefix, rdb, func(_ storage.Kind, _, bucket string) (storage.Storage, error) {
 		return plain{store.Bucket(bucket)}, nil
 	}, WithSnapTarget("mem", "snaps"))
@@ -710,10 +694,9 @@ func TestCollect_ABackendThatCannotDelete(t *testing.T) {
 	}
 }
 
-// TestCollect_ManyEntriesAndFailuresInBetween: a history longer than one
-// round — of deltas and of snapshots — is collected to the end, and entries
-// that cannot be deleted in an early round do not stop the later ones or get
-// retried forever.
+// TestCollect_ManyEntriesAndFailuresInBetween：一段比一轮更长的历史——
+// delta 的和快照的都是——会被回收到底；前面某一轮里删不掉的条目，既不会
+// 挡住后面的轮次，也不会被无休止地重试。
 func TestCollect_ManyEntriesAndFailuresInBetween(t *testing.T) {
 	rdb := redisTestDB(t, 13)
 	prefix := testPrefix(t)
@@ -732,7 +715,7 @@ func TestCollect_ManyEntriesAndFailuresInBetween(t *testing.T) {
 	}, WithSnapTarget("mem", "snaps"))
 
 	const total = 2*collectPage + 300
-	start := time.Now().Unix() - 3*86400 // everything starts three days back
+	start := time.Now().Unix() - 3*86400 // 一切都从三天前开始
 	pipe := rdb.Pipeline()
 	for i := 1; i <= total; i++ {
 		id := TimeSeqID{Timestamp: start + int64(i/10), SeqID: int64(i%10 + 1)}
@@ -777,17 +760,15 @@ func TestCollect_ManyEntriesAndFailuresInBetween(t *testing.T) {
 	}
 }
 
-// TestCollect_RealWritesStayReadable goes through the whole life of a
-// catalog with nothing planted: writes through WriteNotify, snapshots saved
-// by reads, a Collect, more writes, another Collect. After every step the
-// catalog reads as the sum of all its writes, and each Collect removes
-// exactly what lies before the live snapshot — the second one including the
-// first round's snapshot.
+// TestCollect_RealWritesStayReadable 走完一个 catalog 的整个生命周期，
+// 不预置任何东西：经由 WriteNotify 的写入、由读取保存的快照、一次
+// Collect、更多写入、又一次 Collect。每一步之后，读取这个 catalog 得到的
+// 都是它全部写入的总和；每次 Collect 移除的恰好是当前快照之前的东西——
+// 第二次还包括第一轮的快照。
 //
-// One snapshot and one second are kept. A Collect right after the read finds
-// nothing: the snapshot stops inside the window. Once it has aged past the
-// second it is the line, and the writes before it go, to the tsSeq: they
-// were all made within the same moment as the write it stops at.
+// 保留一个快照和一秒。紧跟在读取之后的一次 Collect 什么也找不到：快照的
+// 截止点在窗口之内。等它老到超过这一秒，它就是切割线，它之前的写入被
+// 清掉，精确到 tsSeq：这些写入和它截止于的那次写入都是在同一瞬间做出的。
 func TestCollect_RealWritesStayReadable(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 	const catalog = "acme/c42/orders"
@@ -830,7 +811,7 @@ func TestCollect_RealWritesStayReadable(t *testing.T) {
 				t.Fatalf("Collect while the snapshot is inside the window = %+v, %v; want nothing collected", res, err)
 			}
 		}
-		time.Sleep(2100 * time.Millisecond) // the snapshot ages past the window
+		time.Sleep(2100 * time.Millisecond) // 快照老到超出窗口
 
 		res, err := c.Collect(ctx, catalog, Keep{Snaps: 1, Window: time.Second})
 		if err != nil || res != wantRes {
@@ -857,10 +838,9 @@ func TestCollect_RealWritesStayReadable(t *testing.T) {
 	}
 }
 
-// TestCollect_StopsDeletingWhenItsContextIsDone: a Collect that is told to
-// stop deletes nothing more. The objects it has not got to are not tried, so
-// they are not counted as failed; the run ends with the context's error, and
-// the next run picks up where this one stopped.
+// TestCollect_StopsDeletingWhenItsContextIsDone：被要求停止的 Collect
+// 不再删除任何东西。它还没处理到的对象不会去尝试，所以不计为失败；这次
+// 运行以 context 的错误结束，下一次运行从这次停下的地方接着做。
 func TestCollect_StopsDeletingWhenItsContextIsDone(t *testing.T) {
 	rdb := redisTestDB(t, 13)
 	prefix := testPrefix(t)
@@ -872,7 +852,7 @@ func TestCollect_StopsDeletingWhenItsContextIsDone(t *testing.T) {
 	c := testClient(prefix, rdb, func(_ storage.Kind, _, bucket string) (storage.Storage, error) {
 		return guarded{Bucket: store.Bucket(bucket), deleteErr: func(string) error {
 			if deletes++; deletes == 3 {
-				cancel() // the third delete is the last one: it goes through, then the run is told to stop
+				cancel() // 第三次删除是最后一次：它照常完成，随后这次运行被要求停止
 			}
 			return nil
 		}}, nil
@@ -891,8 +871,7 @@ func TestCollect_StopsDeletingWhenItsContextIsDone(t *testing.T) {
 		t.Fatalf("%d objects were deleted and %d counted as failed; want 3 and 0 (result %+v)", deletes, res.Failed, res)
 	}
 
-	// The next run finishes the job: the three objects that are gone count
-	// as deleted, the seven that are left are deleted now.
+	// 下一次运行把活干完：已经不在的三个对象计为已删除，剩下的七个现在删除。
 	res, err = c.Collect(context.Background(), "users", keepLeast)
 	if err != nil || res != (Collected{Deltas: 10}) {
 		t.Fatalf("the next run = %+v, %v; want all ten entries collected", res, err)

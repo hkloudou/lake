@@ -7,26 +7,24 @@ import (
 	"github.com/hkloudou/lake/v3/internal/utils"
 )
 
-// MergeType selects how a write merges into the existing document. The
-// numbers are stored — in the metadata of every delta object — so they are
-// fixed: a new type takes the next number, and none is ever renumbered or
-// reused.
+// MergeType 决定一次写入如何合并进已有文档。这些数字会被保存——保存在每个
+// delta 对象的元数据里——所以它们是固定的：新类型取下一个数字，任何数字都
+// 永远不会重新编号或重用。
 type MergeType int
 
 const (
-	MergeTypeReplace MergeType = 1 // simple field set
+	MergeTypeReplace MergeType = 1 // 直接设置字段
 	MergeTypeRFC7396 MergeType = 2 // JSON Merge Patch
 )
 
-// decodeEntry reads one member of a catalog's two zsets. Both hold the same
-// thing: the URI of an object, scored by a tsSeq — in the delta log
-// "lake3:d:{catalog}" the write's own, in the snapshots "lake3:s:{catalog}"
-// the one the snapshot stops at. Nothing else about a write or a snapshot is
-// in the index.
+// decodeEntry 读取 catalog 两个 zset 中的一个 member。两个 zset 存的是
+// 同一种东西：一个对象的 URI，以一个 tsSeq 为 score——在 delta 日志
+// "lake3:d:{catalog}" 里是这次写入自己的 tsSeq，在快照 "lake3:s:{catalog}"
+// 里是快照截止的那个 tsSeq。关于一次写入或一个快照，索引里再没有别的东西。
 //
-// A member that is not a provider://bucket/path is an error, and so the read
-// of its catalog fails: it is never skipped, and a live snapshot record that
-// is one is never taken for "no snapshot".
+// 不是 provider://bucket/path 的 member 是一个错误，于是它所在 catalog 的
+// 读取会失败：它绝不会被跳过，而一条这样的当前快照记录也绝不会被当作
+// “没有快照”。
 func decodeEntry(member string, score float64) (TimeSeqID, error) {
 	provider, bucket, _, err := objkey.ParseURI(member)
 	if err == nil {

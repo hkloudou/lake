@@ -32,9 +32,9 @@ func TestCatalogValidation_BatchListMixesGoodAndBad(t *testing.T) {
 	}
 }
 
-// TestBatchList_ACatalogNamedTwiceIsListedOnce: the answer is a map by
-// catalog, so a name given twice is one entry, and it is one listing and one
-// event too, the name being valid or not.
+// TestBatchList_ACatalogNamedTwiceIsListedOnce：返回结果是以 catalog 为键的
+// map，所以给了两次的名字只占一个条目，也只对应一次列出和一个事件，不论
+// 这个名字是否有效。
 func TestBatchList_ACatalogNamedTwiceIsListedOnce(t *testing.T) {
 	c, spy := newClientWithSpy(t)
 	out := c.BatchList(context.Background(), []string{"a", "b", "a", "bad|name", "a", "bad|name"})

@@ -11,15 +11,15 @@ func written(n *node) string {
 	return out.String()
 }
 
-// TestNode_Open: an opened object is its members in their order, each with
-// the text it was written as; what is not an object opens as an empty one.
+// TestNode_Open：打开后的对象就是它按顺序排列的成员，每个成员带着写入时的
+// 原文；不是对象的值打开后是一个空对象。
 func TestNode_Open(t *testing.T) {
 	for raw, want := range map[string]string{
 		`{}`:                            `{}`,
 		`{"a":1}`:                       `{"a":1}`,
-		`{ "a" : 1 , "b" : [ 1 , 2 ] }`: `{"a":1,"b":[ 1 , 2 ]}`, // the object's own spacing goes, a member's stays
+		`{ "a" : 1 , "b" : [ 1 , 2 ] }`: `{"a":1,"b":[ 1 , 2 ]}`, // 对象自身的空白去掉，成员的空白保留
 		`{"z":{"y":1,"x":2},"a":"s"}`:   `{"z":{"y":1,"x":2},"a":"s"}`,
-		`{"a":1,"b":2,"a":3}`:           `{"b":2,"a":3}`, // one name twice: the later is the one
+		`{"a":1,"b":2,"a":3}`:           `{"b":2,"a":3}`, // 同一个名字出现两次：以后一个为准
 		`{"a":1,"a":2,"a":3}`:           `{"a":3}`,
 		`5`:                             `{}`,
 		`"s"`:                           `{}`,
@@ -43,9 +43,8 @@ func TestNode_Open(t *testing.T) {
 	}
 }
 
-// TestNode_MemberAndRemove: a member that is asked for and is not there is
-// added as null, after the others; a removed one is gone from what is
-// written and can be added again.
+// TestNode_MemberAndRemove：要取的成员不存在时，会作为 null 添加，排在其他
+// 成员之后；被删除的成员不再出现在写出的内容里，并且可以再次添加。
 func TestNode_MemberAndRemove(t *testing.T) {
 	n := &node{raw: []byte(`{"a":1,"b":2}`)}
 	if err := n.open(); err != nil {
@@ -70,7 +69,7 @@ func TestNode_MemberAndRemove(t *testing.T) {
 	}
 }
 
-// TestWriteKey: a key is written as the JSON string it is, whatever is in it.
+// TestWriteKey：不管键里有什么，都按它本身对应的 JSON 字符串写出。
 func TestWriteKey(t *testing.T) {
 	for key, want := range map[string]string{
 		"name":                      `"name"`,

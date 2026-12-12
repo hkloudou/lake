@@ -11,36 +11,33 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// Providers returns a Resolver that takes the providers every process of a
-// Lake shares from one place: the Redis hash "lake3:providers". A field is a
-// provider's name, as it stands in front of a URI ("oss" in
-// oss://bucket/path); its value is the settings to open it with, a JSON
-// object whose "type" names one of types:
+// Providers 返回一个 Resolver，它从同一个地方取得一个 Lake 的所有进程
+// 共用的 provider：Redis hash "lake3:providers"。字段是 provider 的名字，
+// 也就是写在 URI 最前面的那个（oss://bucket/path 里的 "oss"）；值是打开
+// 它所用的设置，一个 JSON 对象，其中的 "type" 指明 types 里的一个：
 //
 //	oss      {"type":"oss","region":"cn-hangzhou","accessKey":"…","secretKey":"…"}
 //	archive  {"type":"oss","region":"cn-shanghai","accessKey":"…","secretKey":"…"}
 //
-// The returned Resolver works in two stages, by name:
+// 返回的 Resolver 按名字分两步工作：
 //
-//  1. A provider named in the hash is opened from its settings. custom is
-//     not asked, so what a name means is said in one place and no process
-//     can point it elsewhere.
-//  2. Any other name goes to custom: what belongs to one machine and has no
-//     place in settings all share — a local directory, an in-memory store, a
-//     backend of the program's own. With a nil custom such a name is an
-//     error.
+//  1. hash 里有名字的 provider，按它的设置打开。不会去问 custom，所以一个
+//     名字是什么意思只在一个地方说明，任何进程都不能把它指到别处。
+//  2. 其他名字都交给 custom：那些属于某一台机器、不该放进大家共用的设置
+//     里的东西——本地目录、内存存储、程序自己的后端。custom 为 nil 时，
+//     这样的名字是一个错误。
 //
-// A provider that is in the hash and cannot be opened is an error and never
-// falls through to custom: bad settings must not send a write somewhere
-// else. Settings that are not JSON, name no type, or that their type cannot
-// open fail Providers itself. Settings of a type this program was not given
-// are left alone — another program's — until that provider is asked for.
+// 在 hash 里却打不开的 provider 是一个错误，绝不会落到 custom 上：坏的
+// 设置不能把一次写入送到别的地方去。设置不是 JSON、没有指明 type、或者
+// 它的 type 打不开它，都会让 Providers 本身失败。如果设置的 type 没有
+// 交给这个程序，就不去动它——那是别的程序的——直到有人要用那个
+// provider 为止。
 //
-// The hash is read once, here. A program started before the settings
-// changed keeps what it read.
+// hash 只读一次，就在这里。在设置变更之前启动的程序，保留它当时读到的
+// 内容。
 //
-// Whoever can read this Redis can read the settings, credentials included:
-// it is trusted with the index, and with them.
+// 谁能读这个 Redis，谁就能读到这些设置，包括凭证：它在索引上是可信的，
+// 在这些设置上也是。
 func Providers(ctx context.Context, rdb *redis.Client, custom storage.Resolver, types ...storage.ProviderType) (storage.Resolver, error) {
 	return providers(ctx, rdb, keyPrefix, custom, types...)
 }
@@ -67,7 +64,7 @@ func providers(ctx context.Context, rdb *redis.Client, prefix string, custom sto
 	}
 	type opened struct {
 		bucket func(string) storage.Storage
-		err    error // for a provider of a type this program was not given
+		err    error // 用于 type 没有交给这个程序的 provider
 	}
 	shared := make(map[string]opened, len(all))
 	for name, settings := range all {

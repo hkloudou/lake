@@ -7,18 +7,16 @@ import (
 	"github.com/hkloudou/lake/v3/internal/utils"
 )
 
-// ListResult is the read-side view of a catalog: the latest snap (if any)
-// and the deltas after it, observed atomically. From the index an entry has
-// its TsSeq and URI; a Read* call fetches the objects and stores on Entries
-// what they hold — Path, MergeType, Body — so one ListResult must not be read
-// from several goroutines at once.
+// ListResult 是 catalog 在读取这一侧的视图：最新的快照（如果有）和它
+// 之后的 delta，是原子地观察到的。条目从索引得到它的 TsSeq 和 URI；
+// Read* 调用会获取对象，并把对象里的东西——Path、MergeType、Body——
+// 存到 Entries 上，所以同一个 ListResult 不能同时在几个 goroutine 里读取。
 //
-// Known and accepted: the fields are exported to be looked at, not changed.
-// A read takes them as the state of the catalog. One whose Entries or
-// LatestSnap were altered merges a document that never was — and, with a
-// snapshot target, saves it as the catalog's snapshot, which a later Collect
-// then cuts at. Nothing checks for it: the caller is trusted (see the
-// principles in the README), and to read something else it lists again.
+// 已知并接受：这些字段导出是为了给人看，不是给人改。一次读取把它们当作
+// catalog 的状态。如果 Entries 或 LatestSnap 被改过，读取合并出的就是
+// 一个从未存在过的文档——而且在有快照目标时，还会把它保存为 catalog 的
+// 快照，之后的 Collect 就在它那里切割。没有任何东西检查这一点：调用方是
+// 可信的（见 README 里的原则），要读别的东西，就重新列出一次。
 type ListResult struct {
 	client     *Client
 	catalog    string
@@ -27,13 +25,12 @@ type ListResult struct {
 	Err        error
 }
 
-// last is the tsSeq of the most recent change this list observed: the newest
-// delta, else the snapshot's stop, else the zero tsSeq "0_0". It identifies
-// the state the list observed, and a Sampler compares it to decide whether a
-// cached value is still current. A snapshot absorbing the deltas leaves it
-// unchanged; a write changes it, and so does removing the newest write or
-// deleting the catalog, because no tsSeq is ever issued twice. Removing a
-// write that is not the newest leaves it unchanged: see RemoveDelta.
+// last 是这次列出观察到的最近一次变更的 tsSeq：最新的 delta，没有就是
+// 快照的截止点，再没有就是零值 tsSeq "0_0"。它标识这次列出观察到的状态，
+// Sampler 比较它来判断缓存的值是否仍是最新的。快照吸收 delta 不会改变
+// 它；一次写入会改变它，移除最新的写入或删除 catalog 也会，因为任何
+// tsSeq 都不会发放两次。移除一次不是最新的写入不会改变它：见
+// RemoveDelta。
 func (m ListResult) last() index.TimeSeqID {
 	if n := len(m.Entries); n > 0 {
 		return m.Entries[n-1].TsSeq
@@ -44,16 +41,16 @@ func (m ListResult) last() index.TimeSeqID {
 	return index.TimeSeqID{}
 }
 
-// LastUpdated is the score of the most recent observable change; its whole
-// part is that change's Unix time in seconds. It is the same tsSeq a Sampler
-// compares to decide whether a cached value is still current.
+// LastUpdated 是最近一次可观察到的变更的 score；它的整数部分是那次变更
+// 的 Unix 时间，以秒计。它就是 Sampler 为判断缓存的值是否仍是最新的而
+// 比较的那个 tsSeq。
 func (m ListResult) LastUpdated() float64 { return m.last().Score() }
 
-// Exist reports whether the catalog has any persisted state.
+// Exist 报告这个 catalog 是否有任何已保存的状态。
 func (m ListResult) Exist() bool { return m.LatestSnap != nil || len(m.Entries) > 0 }
 
-// List reads the catalog's live snapshot and the deltas past it in one atomic
-// Redis op (so a Collect trimming absorbed entries can never race a read).
+// List 在一次原子的 Redis 操作里读出 catalog 的当前快照和它之后的 delta
+// （所以正在修剪已吸收条目的 Collect 永远不会和读取发生竞争）。
 func (c *Client) List(ctx context.Context, catalog string) *ListResult {
 	c.emitEvent(catalog, "List", nil)
 	if err := utils.ValidateCatalog(catalog); err != nil {
@@ -62,13 +59,13 @@ func (c *Client) List(ctx context.Context, catalog string) *ListResult {
 	return c.toListResult(catalog, c.idx.List(ctx, catalog))
 }
 
-// BatchList runs List for many catalogs in one pipelined round-trip.
+// BatchList 在一次 pipeline 往返里对多个 catalog 运行 List。
 func (c *Client) BatchList(ctx context.Context, catalogs []string) map[string]*ListResult {
 	out := make(map[string]*ListResult, len(catalogs))
 	valid := make([]string, 0, len(catalogs))
 	for _, cat := range catalogs {
 		if _, twice := out[cat]; twice {
-			continue // named twice: one listing, one event, one entry
+			continue // 出现了两次：只列出一次，只发一个事件，只有一个条目
 		}
 		c.emitEvent(cat, "BatchList", nil)
 		out[cat] = &ListResult{client: c, catalog: cat, Err: utils.ValidateCatalog(cat)}

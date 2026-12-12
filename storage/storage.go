@@ -1,8 +1,7 @@
-// Package storage defines Lake's object-storage contract. Lake itself is
-// storage-agnostic — it never imports a cloud SDK. The embedding program
-// supplies a Resolver that maps a (kind, provider, bucket) to a bucket-scoped
-// Storage; ready-made backends live in optional subpackages (storage/oss,
-// storage/file, storage/mem).
+// Package storage 定义 Lake 的对象存储契约。Lake 本身与具体存储无关——它从不
+// 导入任何云 SDK。嵌入 Lake 的程序提供一个 Resolver，把一组 (kind, provider,
+// bucket) 映射到一个限定在单个 bucket 上的 Storage；现成的后端放在可选的
+// 子包里（storage/oss、storage/file、storage/mem）。
 package storage
 
 import (
@@ -12,64 +11,59 @@ import (
 	"time"
 )
 
-// Storage is a bucket-scoped object store. A Resolver has already bound it to
-// one (provider, bucket), so methods take only the path: the object key
-// within the bucket. It fully locates the object and is exactly what Lake
-// records in the index as a URI (provider://bucket/path), so the URI is a
-// portable locator. Every path is the owning catalog's name, "/", and a file
-// name — behind a shard prefix of four hex digits and "~/" when the write
-// asked for one.
+// Storage 是限定在单个 bucket 上的对象存储。Resolver 已经把它绑定到一组
+// (provider, bucket)，所以各方法只接收 path：bucket 内的对象键。它完整地定位
+// 对象，也正是 Lake 以 URI（provider://bucket/path）的形式记在索引里的内容，
+// 所以这个 URI 是一个可移植的定位符。每个 path 都是所属 catalog 的名称、"/"
+// 和一个文件名——当写入要求了分片前缀时，前面还有一个由四位十六进制数字和
+// "~/" 组成的分片前缀。
 //
-// Get and Put are all a backend needs to hold snapshots. One that holds
-// deltas is also a Presigner and a MetaGetter.
+// 后端要存放快照，只需要 Get 和 Put。存放 delta 的后端同时还是 Presigner 和
+// MetaGetter。
 type Storage interface {
 	Get(ctx context.Context, path string) ([]byte, error)
 	Put(ctx context.Context, path string, data []byte) error
 }
 
-// Presigner is the write half of holding deltas: a Storage that can mint an
-// HTTP-signed URL for a direct client upload, with PresignOptions.UserMetadata
-// signed into it so that the object is stored with exactly that metadata.
-// The OSS backend implements it; NewWriteHandle returns
-// ErrPresignNotSupported for a backend that does not.
+// Presigner 是存放 delta 的写入那一半：一个能为客户端直接上传签出 HTTP 签名
+// URL 的 Storage，PresignOptions.UserMetadata 会被签进这个 URL，这样对象就
+// 恰好带着这些元数据保存。OSS 后端实现了它；对于没有实现它的后端，
+// NewWriteHandle 返回 ErrPresignNotSupported。
 type Presigner interface {
 	PresignPut(ctx context.Context, path string, opts PresignOptions) (PresignedUpload, error)
 }
 
-// MetaGetter is the read half of holding deltas: Get, with the user metadata
-// the object was uploaded with. A delta's field path and merge type are kept
-// there and nowhere else, so a read needs them back with the body, in the
-// same request.
+// MetaGetter 是存放 delta 的读取那一半：也就是 Get，外加对象上传时带的用户
+// 元数据。delta 的字段路径和合并类型只保存在那里，别处没有，所以一次读取需要
+// 在同一个请求里把它们连同 body 一起取回。
 type MetaGetter interface {
-	// GetWithMeta returns the object and its user metadata under the keys it
-	// was given to PresignPut ("path", not "x-oss-meta-path"), in lower case.
+	// GetWithMeta 返回对象及其用户元数据，键是当初交给 PresignPut 时用的键
+	// （"path"，而不是 "x-oss-meta-path"），全部小写。
 	GetWithMeta(ctx context.Context, path string) (data []byte, meta map[string]string, err error)
 }
 
-// Deleter is an optional capability: a Storage that can delete an object.
-// Lake deletes only inside Client.Collect.
+// Deleter 是一项可选能力：一个能删除对象的 Storage。Lake 只在
+// Client.Collect 里做删除。
 //
-// Deleting an object that is not there is not an error: Delete returns nil
-// when the store says the object does not exist. Anything else — no
-// permission, no such bucket, a failed request — is an error, and Lake then
-// keeps the index entry that names the object.
+// 删除一个不存在的对象不算错误：当存储说对象不存在时，Delete 返回 nil。其他
+// 任何情况——没有权限、没有这个 bucket、请求失败——都是错误，这时 Lake 会
+// 保留指向该对象的索引条目。
 type Deleter interface {
 	Delete(ctx context.Context, path string) error
 }
 
-// Kind tells a Resolver which class of object Lake is about to access, so it can
-// route by class — pick a storage tier, tag metrics — without inspecting the
-// path or relying on bucket naming. Object storage only ever
-// holds these two.
+// Kind 告诉 Resolver，Lake 即将访问的是哪一类对象，这样它就能按类别路由——
+// 选择存储层级、给指标打标签——而不必检查路径，也不必依赖 bucket 的命名。
+// 对象存储里永远只有这两类。
 type Kind uint8
 
 const (
-	Delta Kind = iota // a write's body: client-uploaded, read only until a snapshot absorbs it
-	Snap              // a packed checkpoint: read on every read of the catalog
+	Delta Kind = iota // 一次写入的 body：由客户端上传，只在被某个快照吸收之前才会被读取
+	Snap              // 打包好的检查点：每次读取该 catalog 时都会读它
 )
 
-// String must stay exhaustive: a future Kind must not be mislabeled as an
-// existing one in logs, error messages, or metrics.
+// String 必须保持穷尽：将来新增的 Kind 不能在日志、错误信息或指标里被错标成
+// 某个已有的 Kind。
 func (k Kind) String() string {
 	switch k {
 	case Delta:
@@ -81,52 +75,50 @@ func (k Kind) String() string {
 	}
 }
 
-// Resolver maps a (kind, provider, bucket) to a bucket-scoped Storage. It is the
-// single storage-injection point of a Lake client (passed to lake.New): kind
-// lets it route snapshots and deltas differently even when they share a
-// bucket. The implementation owns all credential /
-// endpoint / pooling / multi-account routing; Lake only ever calls the returned
-// Storage. A Client memoises the result per (kind, provider, bucket) on the
-// read path, but NewWriteHandle calls the Resolver for every handle it mints,
-// possibly concurrently — so a Resolver must be cheap and safe for concurrent
-// use: build SDK clients once outside the closure and only look them up inside
-// (the oss / mem backends and cached.Resolver all behave this way).
+// Resolver 把一组 (kind, provider, bucket) 映射到一个限定在单个 bucket 上的
+// Storage。它是 Lake 客户端唯一的存储注入点（传给 lake.New）：有了 kind，
+// 即使快照和 delta 共用一个 bucket，它也能把两者路由到不同的地方。凭证、
+// endpoint、连接池、多账号路由全部由实现负责；Lake 只会调用返回的 Storage。
+// 在读取路径上，Client 会按 (kind, provider, bucket) 记住结果，但
+// NewWriteHandle 每签出一个 handle 都会调用一次 Resolver，而且可能是并发
+// 调用——所以 Resolver 必须开销小，并且可以安全地并发使用：在闭包外面只构建
+// 一次 SDK 客户端，在闭包里面只做查找（oss / mem 后端和 cached.Resolver 都是
+// 这样做的）。
 type Resolver func(kind Kind, provider, bucket string) (Storage, error)
 
-// ProviderType is one kind of storage that can be opened from settings kept
-// in Redis (see lake.Providers). A backend package that can be opened this
-// way exports one, and none of them is special: lake.Providers is given the
-// types a program supports and picks by Name.
+// ProviderType 是一种可以根据保存在 Redis 里的设置打开的存储（见
+// lake.Providers）。能以这种方式打开的后端包会导出一个 ProviderType，它们
+// 当中没有哪个是特殊的：程序支持哪些类型，就把哪些交给 lake.Providers，由它
+// 按 Name 来挑选。
 type ProviderType struct {
-	// Name is the "type" a provider's settings name, such as "oss".
+	// Name 是 provider 的设置里写的 "type"，例如 "oss"。
 	Name string
-	// Open builds a provider from its settings — the JSON kept for it, which
-	// also holds the "type" — and returns what hands out its buckets. It is
-	// called once, when the settings are read.
+	// Open 根据 provider 的设置构建它——设置就是为它保存的那段 JSON，其中也包含
+	// "type"——并返回用来给出其 bucket 的函数。它只被调用一次，就在读到设置的
+	// 时候。
 	Open func(settings []byte) (func(bucket string) Storage, error)
 }
 
-// PresignOptions tunes the signed PUT.
+// PresignOptions 用来调整被签名的 PUT。
 type PresignOptions struct {
-	TTL          time.Duration     // signature validity
-	UserMetadata map[string]string // signed, and stored as object metadata (x-oss-meta-* on OSS); keys of lower-case letters, digits and "-"
-	ContentType  string            // optional; if set, signed and required
+	TTL          time.Duration     // 签名有效期
+	UserMetadata map[string]string // 会被签名，并作为对象元数据保存（在 OSS 上是 x-oss-meta-*）；键由小写字母、数字和 "-" 组成
+	ContentType  string            // 可选；如果设置了，会被签名，而且是必需的
 }
 
-// PresignedUpload is the JSON-serialisable result handed back to a client.
+// PresignedUpload 是交还给客户端的、可序列化为 JSON 的结果。
 type PresignedUpload struct {
 	URL     string            `json:"url"`
 	Method  string            `json:"method"`
 	Headers map[string]string `json:"headers"`
 }
 
-// ErrDeleteNotSupported is returned when Client.Collect has an object to
-// delete in a backend that is not a Deleter.
+// ErrDeleteNotSupported 在 Client.Collect 要删除一个对象、而对象所在的后端
+// 不是 Deleter 时返回。
 var ErrDeleteNotSupported = errors.New("storage: this backend cannot delete objects")
 
-// ErrMetaNotSupported is returned when a delta is read from a backend that is
-// not a MetaGetter.
+// ErrMetaNotSupported 在从一个不是 MetaGetter 的后端读取 delta 时返回。
 var ErrMetaNotSupported = errors.New("storage: this backend cannot return object metadata, so it cannot hold deltas")
 
-// ErrPresignNotSupported is returned by backends without presign capability.
+// ErrPresignNotSupported 由不具备预签名能力的后端返回。
 var ErrPresignNotSupported = errors.New("storage: presigned uploads not supported by this backend")

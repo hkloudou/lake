@@ -18,7 +18,7 @@ func delta(mt index.MergeType, path, body string) index.DeltaInfo {
 func replace(path, body string) index.DeltaInfo { return delta(index.MergeTypeReplace, path, body) }
 func patch(path, body string) index.DeltaInfo   { return delta(index.MergeTypeRFC7396, path, body) }
 
-// merged applies the writes to base and returns the document as text.
+// merged 把这些写入应用到 base 上，以文本形式返回得到的文档。
 func merged(t *testing.T, base string, writes ...index.DeltaInfo) string {
 	t.Helper()
 	out, err := Merge([]byte(base), writes)
@@ -28,8 +28,8 @@ func merged(t *testing.T, base string, writes ...index.DeltaInfo) string {
 	return string(out)
 }
 
-// sameJSON reports whether a and b are the same JSON value: members in any
-// order, spacing aside, numbers as they are written.
+// sameJSON 报告 a 和 b 是否是同一个 JSON 值：成员顺序不限，不计空白，数字
+// 按写出来的样子比较。
 func sameJSON(a, b string) bool {
 	decode := func(s string) (v any, ok bool) {
 		dec := json.NewDecoder(strings.NewReader(s))
@@ -63,10 +63,9 @@ func TestMerge_Replace(t *testing.T) {
 	}
 }
 
-// TestMerge_SlashIsTheOnlySeparator: a path is split at "/" and nowhere
-// else, so a "." or a "-" is part of a key. "/a.b" is the member named "a.b"
-// and "/a/b" is the member "b" of the member "a": two different places, and
-// a write to one leaves the other alone.
+// TestMerge_SlashIsTheOnlySeparator：路径只在 "/" 处拆开，别处都不拆，所以
+// "." 或 "-" 是键的一部分。"/a.b" 是名为 "a.b" 的成员，"/a/b" 是成员 "a"
+// 的成员 "b"：这是两个不同的位置，写入其中一个不会动另一个。
 func TestMerge_SlashIsTheOnlySeparator(t *testing.T) {
 	const base = `{"a":{"b":1},"a.b":{"old":true}}`
 	for _, tt := range []struct {
@@ -88,10 +87,10 @@ func TestMerge_SlashIsTheOnlySeparator(t *testing.T) {
 	}
 }
 
-// TestMerge_WhatIsInTheWayBecomesAnObject: a write below a value that is not
-// an object replaces that value by an object, whatever it was, and so does a
-// write into a document that is not one. Every such sequence is made of
-// writes that are valid on their own, so none of them may fail a read.
+// TestMerge_WhatIsInTheWayBecomesAnObject：写到一个不是对象的值的下面时，
+// 不管那个值原来是什么，它都会被换成一个对象；写进一份不是对象的文档时也
+// 一样。这样的每个序列都由各自合法的写入组成，所以其中任何一个都不能让
+// 读取失败。
 func TestMerge_WhatIsInTheWayBecomesAnObject(t *testing.T) {
 	for _, inTheWay := range []string{`5`, `"s"`, `true`, `null`, `[1,2]`, `[]`} {
 		base := `{"user":` + inTheWay + `,"k":1}`
@@ -110,30 +109,30 @@ func TestMerge_WhatIsInTheWayBecomesAnObject(t *testing.T) {
 	}
 }
 
-// TestMerge_WhatAWriteDoesNotTouchStaysAsWritten: a member no write goes
-// into comes out byte for byte as it went in. Each value here is one that a
-// round trip through Go values would change, or could.
+// TestMerge_WhatAWriteDoesNotTouchStaysAsWritten：没有写入进入的成员，出来
+// 时和进去时逐字节相同。这里的每个值，到 Go 值里走一个来回都会变，或者
+// 可能会变。
 func TestMerge_WhatAWriteDoesNotTouchStaysAsWritten(t *testing.T) {
-	u := "\\" + "u" // a JSON unicode escape, spelled so that nothing decodes it on the way here
+	u := "\\" + "u" // 一个 JSON unicode 转义，这样拼写是为了它在到这里的途中不被任何东西解码
 	for _, value := range []string{
-		`12345678901234567890`,              // past int64
-		`9007199254740993`,                  // past what a float64 holds exactly
-		`1.50`, `0.10`, `1e3`, `1E+2`, `-0`, // spellings a number type does not keep
-		`1e400`, // past float64
+		`12345678901234567890`,              // 超出 int64
+		`9007199254740993`,                  // 超出 float64 能精确表示的范围
+		`1.50`, `0.10`, `1e3`, `1E+2`, `-0`, // 数字类型保留不住的写法
+		`1e400`, // 超出 float64
 		`3.141592653589793238462643383279`,
 		`[]`, `{}`, `null`, `{"a":null,"b":[null]}`,
-		`"<a href=\"x\">&</a>"`,              // characters an HTML-safe encoder escapes
-		`"caf` + u + `00e9"`,                 // an escape that could be written as the character
-		`"café"`,                             // and the character itself
-		`"` + u + `d83d` + u + `de00"`,       // a surrogate pair
-		`"` + u + `d83d"`,                    // half of one: not a character at all
-		"\"a\xffb\"",                         // a byte that is not UTF-8
-		`"a\/b"`,                             // an escape nothing requires
-		"\"a" + string(rune(0x2028)) + "b\"", // a character some encoders escape
-		`{"z":1,"a":2,"m":3}`,                // members not in alphabetical order
-		`{ "a" : [ 1 , 2 ] }`,                // spacing
-		`{"a":1,"a":2}`,                      // one name twice
-		`{"":1,"a.b":2,"c/d":3}`,             // names a path could not spell
+		`"<a href=\"x\">&</a>"`,              // HTML 安全的编码器会转义的字符
+		`"caf` + u + `00e9"`,                 // 本可以直接写成字符的转义
+		`"café"`,                             // 以及这个字符本身
+		`"` + u + `d83d` + u + `de00"`,       // 一个代理对
+		`"` + u + `d83d"`,                    // 半个代理对：根本不是一个字符
+		"\"a\xffb\"",                         // 一个不是 UTF-8 的字节
+		`"a\/b"`,                             // 一个并非必需的转义
+		"\"a" + string(rune(0x2028)) + "b\"", // 有些编码器会转义的字符
+		`{"z":1,"a":2,"m":3}`,                // 成员不按字母顺序排列
+		`{ "a" : [ 1 , 2 ] }`,                // 空白
+		`{"a":1,"a":2}`,                      // 同一个名字出现两次
+		`{"":1,"a.b":2,"c/d":3}`,             // 路径拼不出来的名字
 	} {
 		base := `{"k":` + value + `,"z":1}`
 		for name, write := range map[string]index.DeltaInfo{
@@ -149,9 +148,8 @@ func TestMerge_WhatAWriteDoesNotTouchStaysAsWritten(t *testing.T) {
 	}
 }
 
-// TestMerge_MembersKeepTheirOrder: a member that is written to stays where it
-// is, a new one goes to the end, and so does one that was removed and is set
-// again.
+// TestMerge_MembersKeepTheirOrder：被写入的成员留在原位，新成员排到末尾，
+// 被删除后又重新设置的成员也排到末尾。
 func TestMerge_MembersKeepTheirOrder(t *testing.T) {
 	const base = `{"z":1,"a":2,"m":3}`
 	for _, tt := range []struct {
@@ -172,10 +170,9 @@ func TestMerge_MembersKeepTheirOrder(t *testing.T) {
 	}
 }
 
-// TestMerge_ABodyThatIsNotJSONFails: a body is a client's upload that Lake
-// never looked at. One that is not JSON must fail the merge, for either kind
-// of write and at any path: put into the document as it is, it would make
-// the document, and the snapshot saved from it, not JSON either.
+// TestMerge_ABodyThatIsNotJSONFails：body 是客户端上传的内容，Lake 从没
+// 检查过它。不是 JSON 的 body 必须让合并失败，不论是哪种写入、在哪个路径：
+// 原样放进文档的话，它会让文档、以及由它保存的快照也都不是 JSON。
 func TestMerge_ABodyThatIsNotJSONFails(t *testing.T) {
 	for _, body := range []string{`{invalid`, `not json`, `{"a":1}garbage`, `{"a":1}{"b":2}`, " \n", `[1,`, `'a'`} {
 		for _, write := range []index.DeltaInfo{replace("/", body), replace("/f", body), patch("/", body), patch("/f/g", body)} {
@@ -192,11 +189,11 @@ func TestMerge_ABodyThatIsNotJSONFails(t *testing.T) {
 	}
 }
 
-// TestMerge_ADocumentIsNeverNestedDeeperThanItCanBeRead: encoding/json reads
-// a document 10000 levels deep and no further. A body that deep is valid on
-// its own, and a write puts it below the keys of its path: the write is
-// refused, as any body that cannot be used is, so that no document is merged
-// — and no snapshot saved — that a decoding read could not read.
+// TestMerge_ADocumentIsNeverNestedDeeperThanItCanBeRead：encoding/json 最多
+// 读 10000 层深的文档，再深就不读了。这么深的 body 单独来看是合法的，而
+// 写入会把它放到路径的各个键之下：这次写入会被拒绝，和任何无法使用的 body
+// 一样，这样就不会合并出一份需要解码的读取读不了的文档，也不会保存出这样
+// 的快照。
 func TestMerge_ADocumentIsNeverNestedDeeperThanItCanBeRead(t *testing.T) {
 	arrays := func(n int) string { return strings.Repeat("[", n) + "0" + strings.Repeat("]", n) }
 	objects := func(n int) string { return strings.Repeat(`{"k":`, n) + "0" + strings.Repeat("}", n) }
@@ -228,13 +225,12 @@ func TestMerge_ADocumentIsNeverNestedDeeperThanItCanBeRead(t *testing.T) {
 			t.Errorf("%s: merged into a document of %d bytes; json.Valid says %v", tt.name, len(out), json.Valid(out))
 		}
 	}
-	// A patch goes where the target's members are, so it is measured the same
-	// way. (Merging one this deep is slow — it is opened level by level — so
-	// only the measuring is done here.)
+	// 补丁落在目标的成员所在的位置，所以用同样的方式度量。（合并这么深的
+	// 补丁很慢——它要一层一层地打开——所以这里只做度量。）
 	if !fits([]byte(objects(maxDepth-1)), 1) || fits([]byte(objects(maxDepth)), 1) || !fits([]byte(objects(maxDepth)), 0) {
 		t.Error("a patch is not measured as a replace of the same depth is")
 	}
-	// The error says what is wrong with the body, and Merge says whose it is.
+	// 错误说明 body 哪里不对，Merge 则说明这是谁的 body。
 	_, err := Merge([]byte(`{}`), []index.DeltaInfo{{MergeType: index.MergeTypeReplace, Path: "/a", Body: []byte(arrays(maxDepth)),
 		TsSeq: index.TimeSeqID{Timestamp: 1700000000, SeqID: 2}, URI: "oss://b/deep.dat"}})
 	for _, want := range []string{"nested too deep", "1700000000_2", "oss://b/deep.dat"} {
@@ -244,9 +240,9 @@ func TestMerge_ADocumentIsNeverNestedDeeperThanItCanBeRead(t *testing.T) {
 	}
 }
 
-// A single unappliable delta fails the whole merge (it is replayed on every
-// read). The error must name the offending delta — tsSeq and uri — so an
-// operator can locate it and remove it with RemoveDelta.
+// 只要有一个无法应用的 delta，整个合并就失败（每次读取都会重放它）。错误
+// 必须指明出问题的 delta——tsSeq 和 uri——这样运维人员才能找到它，并用
+// RemoveDelta 把它移除。
 func TestMerge_ErrorIdentifiesOffendingDelta(t *testing.T) {
 	entries := []index.DeltaInfo{
 		{MergeType: index.MergeTypeReplace, Path: "/ok", Body: []byte(`"v"`),
@@ -266,10 +262,10 @@ func TestMerge_ErrorIdentifiesOffendingDelta(t *testing.T) {
 	}
 }
 
-// TestMerge_ADocumentThatIsNotJSONFails: the base is a snapshot Lake wrote
-// and trusts, so it is not checked up front; but a write that goes into a
-// broken one must end in an error that says the document is at fault, not in
-// a panic or in a document that is half of each.
+// TestMerge_ADocumentThatIsNotJSONFails：base 是 Lake 自己写的快照，Lake
+// 信任它，所以不会事先检查；但如果一次写入进入了一份损坏的 base，结果必须
+// 是一个说明问题出在文档上的错误，而不是 panic，也不是一份坏文档和写入
+// 各占一半的文档。
 func TestMerge_ADocumentThatIsNotJSONFails(t *testing.T) {
 	for _, base := range []string{`{"a":`, `{"a":1`, `{"a" 1}`, `{"a":1,}`, `{1:2}`, `{"a":{"b":}}`, `{`} {
 		for _, write := range []index.DeltaInfo{replace("/f", `1`), patch("/", `{"f":1}`), patch("/f", `{"g":1}`)} {
@@ -281,10 +277,10 @@ func TestMerge_ADocumentThatIsNotJSONFails(t *testing.T) {
 	}
 }
 
-// TestMerge_NeverSharesMemoryWithABody: the merged document is the caller's
-// to change, and the bodies stay memoised on the ListResult. Whatever a
-// write did with its body — became the document, a member of it, or one of
-// the literals a patch may be — changing the result must not change it.
+// TestMerge_NeverSharesMemoryWithABody：合并后的文档归调用方，可以随意
+// 修改，而这些 body 仍缓存在 ListResult 上。不管一次写入把它的 body 怎么
+// 用了——body 成了文档本身、成了文档的一个成员，还是成了补丁可以是的某种
+// 字面量——修改结果都不能改动这个 body。
 func TestMerge_NeverSharesMemoryWithABody(t *testing.T) {
 	for _, tt := range []struct{ name, path, body string }{
 		{"a replace of the document", "/", `{"a":1}`},
@@ -337,10 +333,9 @@ func TestKeysOf(t *testing.T) {
 	}
 }
 
-// TestMerge_TheResultHoldsNoMoreMemoryThanItIs: the result is the caller's
-// to keep, so its capacity is its length, give or take a little — not the
-// size of everything that was merged. Fifty writes that each replace the
-// document leave one document's worth, not fifty.
+// TestMerge_TheResultHoldsNoMoreMemoryThanItIs：结果归调用方保留，所以它的
+// 容量就是它的长度，上下差一点——而不是所有被合并内容的大小。五十次写入
+// 每次都替换整个文档，留下的是一份文档那么多的内存，不是五十份。
 func TestMerge_TheResultHoldsNoMoreMemoryThanItIs(t *testing.T) {
 	body := `{"blob":"` + strings.Repeat("x", 10_000) + `"}`
 	var replaced, patched, grown []index.DeltaInfo

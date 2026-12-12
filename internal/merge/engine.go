@@ -1,13 +1,11 @@
-// Package merge replays a catalog's writes onto a base document. A write is
-// one of two kinds: a Replace puts a value at a path, an RFC 7396 write
-// merges a JSON Merge Patch into what is there.
+// Package merge 把一个 catalog 的写入重放到一份基础文档上。写入有两种：
+// Replace 把一个值放到某个路径上；RFC 7396 写入把一份 JSON Merge Patch
+// 合并进那里已有的内容。
 //
-// It is written on encoding/json alone, and it never turns a document into
-// Go values. A document stays the bytes it was written as; only an object
-// that a write goes into is taken apart, one level at a time, into its
-// members (see node). So what no write touches comes out byte for byte as it
-// went in — its numbers, its escapes, its spacing, the order of its members —
-// and a document is read once however many writes there are to apply.
+// 它只基于 encoding/json 写成，从不把文档转成 Go 值。文档始终是写入时的
+// 那些字节；只有写入要进入的对象才会被拆开，一次拆一层，拆成它的成员
+// （见 node）。所以没有写入碰过的部分，出来时和进去时逐字节相同——数字、
+// 转义、空白、成员的顺序都不变——而且不管要应用多少次写入，文档只读一遍。
 package merge
 
 import (
@@ -20,14 +18,12 @@ import (
 	"github.com/hkloudou/lake/v3/internal/index"
 )
 
-// Merge applies the entries to baseData in order and returns the merged
-// document. Entries must have Body populated. The result never shares memory
-// with an entry's Body, so a caller may change it while the bodies stay
-// memoised on the ListResult.
+// Merge 按顺序把 entries 应用到 baseData 上，返回合并后的文档。entries 的
+// Body 必须已经填好。结果从不与任何 entry 的 Body 共享内存，所以调用方可以
+// 修改结果，而这些 body 仍缓存在 ListResult 上。
 //
-// The writes are applied one after another, each to the result of the one
-// before: merge patches cannot be combined first and applied once
-// (TestRFC7396_PatchesCannotBeCombined).
+// 写入一个接一个地应用，每一个都应用在前一个的结果上：合并补丁不能先合成
+// 一个再一次应用（TestRFC7396_PatchesCannotBeCombined）。
 func Merge(baseData []byte, entries []index.DeltaInfo) ([]byte, error) {
 	if len(entries) == 0 {
 		return baseData, nil
@@ -41,25 +37,24 @@ func Merge(baseData []byte, entries []index.DeltaInfo) ([]byte, error) {
 			return nil, fmt.Errorf("missing body data for delta entry: path=%s, tsSeq=%s", e.Path, e.TsSeq)
 		}
 		if err := doc.apply(e); err != nil {
-			// Name the exact offending delta: one unappliable body fails every
-			// read of the catalog, and this tsSeq is what RemoveDelta takes.
+			// 指明到底是哪个 delta 出了问题：一个无法应用的 body 会让这个 catalog
+			// 的每次读取都失败，而 RemoveDelta 要的就是这个 tsSeq。
 			return nil, fmt.Errorf("merge failed (path=%s tsSeq=%s uri=%s type=%d): %w",
 				e.Path, e.TsSeq, e.URI, e.MergeType, err)
 		}
 	}
-	// The buffer is made the size of what goes into it, and not of everything
-	// that came in: a write that replaces what earlier ones wrote would
-	// otherwise leave the caller holding all of their bodies' worth of memory.
+	// 缓冲区按要写进去的内容的大小来分配，而不是按所有进来的内容的大小：
+	// 否则，一次写入替换掉了之前那些写入所写的内容，调用方手里却还占着它们
+	// 所有 body 那么多的内存。
 	var out bytes.Buffer
 	out.Grow(doc.size())
 	doc.write(&out)
 	return out.Bytes(), nil
 }
 
-// apply does one write. The body is a client's upload that nothing has looked
-// at yet, and a Replace puts it into the document as it is, so it is checked
-// here: a body that is not JSON would otherwise make the document, and the
-// snapshot saved from it, not JSON either.
+// apply 执行一次写入。body 是客户端上传的内容，还没有任何东西检查过它，而
+// Replace 会把它原样放进文档，所以在这里检查：否则，一个不是 JSON 的 body
+// 会让文档、以及由它保存的快照也都不是 JSON。
 func (n *node) apply(e index.DeltaInfo) error {
 	keys := keysOf(e.Path)
 	if !json.Valid(e.Body) {
@@ -89,20 +84,18 @@ func (n *node) apply(e index.DeltaInfo) error {
 	}
 }
 
-// maxDepth is how deep encoding/json reads a document. One nested further is
-// refused by its decoder as a whole, though every part of it is valid.
+// maxDepth 是 encoding/json 读一份文档能到的最大深度。嵌套得更深的文档，
+// 它的解码器会整个拒绝，尽管文档的每一部分都合法。
 const maxDepth = 10000
 
-// fits reports whether body can stand depth objects down and the document
-// still be one the decoder reads. A body is valid on its own up to maxDepth
-// levels, and a write puts it below the keys of its path; left unchecked,
-// the document would merge, be saved as a snapshot, and then fail every
-// decoding read, with the write that caused it gone into the snapshot.
+// fits 报告 body 能否放在 depth 层对象之下，而文档仍是解码器读得了的。
+// body 单独来看，在 maxDepth 层以内都合法，而写入会把它放到路径的各个键
+// 之下；如果不检查，文档会合并出来、被存成快照，之后每次需要解码的读取都
+// 失败，而造成这一切的那次写入已经并进了快照。
 //
-// What a write adds never ends up deeper than its path and its own depth
-// together, a patch included: its members go where the target's are. And a
-// value cannot nest deeper than half its length, so nearly every body is
-// known to fit without being looked at a second time.
+// 一次写入加进去的内容，最终的深度不会超过它的路径加上它自身的深度，补丁
+// 也一样：补丁的成员落在目标的成员所在的位置。而且一个值的嵌套深度不可能
+// 超过它长度的一半，所以几乎每个 body 不用再看第二遍就知道放得下。
 func fits(body []byte, depth int) bool {
 	if depth == 0 || depth+len(body)/2 < maxDepth {
 		return true
@@ -114,9 +107,9 @@ func fits(body []byte, depth int) bool {
 	return json.Valid(under)
 }
 
-// keysOf splits a validated field path into the keys it walks: "/" is the
-// document itself, "/user/profile" is "user", then "profile". "/" is the
-// only separator there is, so a key is used as it stands.
+// keysOf 把一个已校验的字段路径拆成它依次经过的键："/" 是文档本身，
+// "/user/profile" 是 "user"，然后是 "profile"。"/" 是唯一的分隔符，所以键
+// 原样使用。
 func keysOf(path string) []string {
 	if path = strings.TrimPrefix(path, "/"); path == "" {
 		return nil

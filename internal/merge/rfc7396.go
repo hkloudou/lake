@@ -2,8 +2,8 @@ package merge
 
 import "bytes"
 
-// patch merges a JSON Merge Patch into the value. It is MergePatch as
-// RFC 7396 defines it (section 2), line for line:
+// patch 把一份 JSON Merge Patch 合并进这个值。它就是 RFC 7396（第 2 节）
+// 定义的 MergePatch，逐行对应：
 //
 //	define MergePatch(Target, Patch):
 //	  if Patch is an Object:
@@ -19,8 +19,8 @@ import "bytes"
 //	  else:
 //	    return Patch
 //
-// A patch that is not an object replaces the value and is kept as it was
-// written: an array stays whole, the nulls inside it included.
+// 不是对象的补丁会替换这个值，并按写入时的原样保留：数组保持完整，里面的
+// null 也包括在内。
 func (n *node) patch(patch []byte) error {
 	if patch[0] != '{' {
 		*n = node{raw: patch}

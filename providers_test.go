@@ -12,8 +12,8 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// memType is a provider type for tests. It opens the in-memory store, counts
-// how often it is asked to, and fails when its settings say so.
+// memType 是测试用的 provider 类型。它打开内存存储，统计自己被要求打开了
+// 多少次，并在其设置要求失败时失败。
 func memType(store *mem.Store, opens *int) storage.ProviderType {
 	return storage.ProviderType{Name: "mem", Open: func(settings []byte) (func(string) storage.Storage, error) {
 		*opens++
@@ -28,8 +28,7 @@ func memType(store *mem.Store, opens *int) storage.ProviderType {
 	}}
 }
 
-// providersTest gives a test its own Redis keys and sets the provider
-// settings it names.
+// providersTest 给测试一组它自己的 Redis 键，并写入它指定的 provider 设置。
 func providersTest(t *testing.T, settings map[string]string) (*redis.Client, string, context.Context) {
 	t.Helper()
 	rdb, prefix, ctx := redisTestDB(t, 13), testPrefix(t), context.Background()
@@ -42,11 +41,10 @@ func providersTest(t *testing.T, settings map[string]string) (*redis.Client, str
 	return rdb, prefix, ctx
 }
 
-// TestProviders_RedisFirstCustomAfter: a name in the hash is opened from its
-// settings and the custom resolver is never asked about it, even when it
-// would answer; every other name goes to the custom resolver as it is. A
-// provider of a type the program was not given is an error when it is asked
-// for, and only then. The settings are read and opened once.
+// TestProviders_RedisFirstCustomAfter：hash 里有的名字按它的设置打开，
+// 自定义 resolver 永远不会被问到它，即使自定义 resolver 能回答；其他每个
+// 名字都原样交给自定义 resolver。如果某个 provider 的类型没有提供给程序，
+// 那么请求它时会报错，而且只在那时报错。这些设置只读取一次、只打开一次。
 func TestProviders_RedisFirstCustomAfter(t *testing.T) {
 	rdb, prefix, ctx := providersTest(t, map[string]string{
 		"shared":  `{"type":"mem"}`,
@@ -100,7 +98,7 @@ func TestProviders_RedisFirstCustomAfter(t *testing.T) {
 		t.Fatalf("resolve foreign = %v (custom asked %d times); want an error naming the type, and custom left alone", err, len(asked))
 	}
 
-	// Without a custom resolver a name outside the hash has nowhere to go.
+	// 没有自定义 resolver 时，hash 之外的名字无处可去。
 	only, err := providers(ctx, rdb, prefix, nil, memType(store, &opens))
 	if err != nil {
 		t.Fatal(err)
@@ -117,9 +115,8 @@ func equalStrings(a, b []string) bool {
 	return strings.Join(a, "\n") == strings.Join(b, "\n")
 }
 
-// TestProviders_NothingInRedis: with no settings at all, every name is the
-// custom resolver's, and Providers is the custom resolver with one more step
-// in front.
+// TestProviders_NothingInRedis：完全没有设置时，每个名字都归自定义
+// resolver，Providers 就是前面多了一步的自定义 resolver。
 func TestProviders_NothingInRedis(t *testing.T) {
 	rdb, prefix, ctx := providersTest(t, nil)
 	store := mem.New()
@@ -136,11 +133,10 @@ func TestProviders_NothingInRedis(t *testing.T) {
 	}
 }
 
-// TestProviders_BadSettingsFailAtOnce: settings every process shares must
-// not be wrong quietly. What is not JSON, names no type, has a name no URI
-// could carry, or cannot be opened by its type fails Providers itself, with
-// the provider named — and nothing of the settings repeated, since they hold
-// credentials.
+// TestProviders_BadSettingsFailAtOnce：所有进程共用的设置不能悄悄地出错。
+// 不是 JSON 的、没有指明类型的、名字无法出现在任何 URI 里的，或者无法被其
+// 类型打开的设置，都会让 Providers 本身失败，并指明是哪个 provider——而且
+// 不重复设置里的任何内容，因为其中含有凭据。
 func TestProviders_BadSettingsFailAtOnce(t *testing.T) {
 	const secret = "TOP-SECRET-KEY"
 	for name, tc := range map[string]struct{ field, settings, want string }{
@@ -164,7 +160,7 @@ func TestProviders_BadSettingsFailAtOnce(t *testing.T) {
 	}
 }
 
-// TestProviders_Misuse: what the program itself got wrong is an error too.
+// TestProviders_Misuse：程序自己弄错的地方同样是错误。
 func TestProviders_Misuse(t *testing.T) {
 	ctx, opens := context.Background(), 0
 	if _, err := Providers(ctx, nil, nil); err == nil {
@@ -182,9 +178,9 @@ func TestProviders_Misuse(t *testing.T) {
 	}
 }
 
-// TestProviders_AWholeWriteAndRead: a program that knows nothing but the
-// Redis address and the types it supports writes and reads through the
-// providers the hash names — deltas at one, snapshots at another.
+// TestProviders_AWholeWriteAndRead：一个只知道 Redis 地址和自己所支持的
+// 类型的程序，通过 hash 指明的 provider 写入和读取——delta 在一个 provider
+// 上，快照在另一个上。
 func TestProviders_AWholeWriteAndRead(t *testing.T) {
 	rdb, prefix, ctx := providersTest(t, map[string]string{
 		"hot":  `{"type":"mem"}`,

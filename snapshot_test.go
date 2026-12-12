@@ -13,13 +13,13 @@ import (
 	"github.com/hkloudou/lake/v3/storage/mem"
 )
 
-// TestSaveSnapshot_EmitsSnapshotErrorEvent: the snapshot save runs
-// fire-and-forget off the read path, so its error never reaches a caller —
-// the SnapshotError event is the only way an operator can notice a snap
-// target that never works (bad credentials, missing bucket, down store).
+// TestSaveSnapshot_EmitsSnapshotErrorEvent：快照保存在读取路径之外运行，
+// 发出后不管，所以它的错误永远到不了调用方——SnapshotError 事件是运维人员
+// 发现一个始终不工作的快照目标（凭据错误、bucket 不存在、存储宕机）的唯一
+// 途径。
 func TestSaveSnapshot_EmitsSnapshotErrorEvent(t *testing.T) {
 	resolve := func(_ storage.Kind, _, _ string) (storage.Storage, error) {
-		return nil, errIntentional // every resolution fails, incl. the snap target
+		return nil, errIntentional // 每次解析都失败，包括快照目标
 	}
 	c := newDeadClientOpts(t, resolve, WithSnapTarget("mem", "snaps"))
 	spy := &spyHandler{}
@@ -35,12 +35,11 @@ func TestSaveSnapshot_EmitsSnapshotErrorEvent(t *testing.T) {
 	}
 }
 
-// TestSaveSnapshotAsync_PanicIsContainedAndObservable: a snap backend that
-// PANICS (rather than returning an error) unwinds past saveSnapshot's
-// error-emit (named err is nil during unwinding). The guarded wrapper must
-// both contain the panic — it runs on a goroutine nothing can recover — and
-// still emit SnapshotError, or a panicking snap target would fail forever
-// with zero signal.
+// TestSaveSnapshotAsync_PanicIsContainedAndObservable：一个发生 panic（而
+// 不是返回错误）的快照后端，在栈展开时会越过 saveSnapshot 的错误事件发出
+// （展开期间具名的 err 是 nil）。带保护的包装函数必须既拦住这个 panic——它
+// 运行在一个谁也无法 recover 的 goroutine 上——又仍然发出 SnapshotError，
+// 否则一个会 panic 的快照目标将永远失败，却没有任何信号。
 func TestSaveSnapshotAsync_PanicIsContainedAndObservable(t *testing.T) {
 	resolve := func(_ storage.Kind, _, _ string) (storage.Storage, error) {
 		panic("resolver boom")
@@ -49,7 +48,7 @@ func TestSaveSnapshotAsync_PanicIsContainedAndObservable(t *testing.T) {
 	spy := &spyHandler{}
 	c.Use(spy.handler())
 
-	// Must not panic the caller (stands in for the detached goroutine).
+	// 不得让调用方 panic（调用方在这里代替那个分离出去的 goroutine）。
 	c.saveSnapshotAsync("users", "", TimeSeqID{Timestamp: 1700000000, SeqID: 1}, []byte("{}"))
 
 	if !spy.seen("SnapshotError") {
@@ -57,10 +56,10 @@ func TestSaveSnapshotAsync_PanicIsContainedAndObservable(t *testing.T) {
 	}
 }
 
-// TestSaveSnapshotAsync_SurvivesAHandlerThatPanics: a handler that panics
-// on SnapshotError panics twice here — once on the event for the failed save,
-// and again on the event that reports that first panic. Neither may leave the
-// detached goroutine.
+// TestSaveSnapshotAsync_SurvivesAHandlerThatPanics：一个在 SnapshotError 上
+// panic 的处理函数，在这里会 panic 两次——一次是在保存失败的事件上，另一次
+// 是在报告第一次 panic 的事件上。两次 panic 都不得逃出那个分离出去的
+// goroutine。
 func TestSaveSnapshotAsync_SurvivesAHandlerThatPanics(t *testing.T) {
 	resolve := func(_ storage.Kind, _, _ string) (storage.Storage, error) {
 		return nil, errors.New("no such bucket")
@@ -70,7 +69,7 @@ func TestSaveSnapshotAsync_SurvivesAHandlerThatPanics(t *testing.T) {
 	c.Use(func(_, event string, attrs map[string]any) {
 		if event == "SnapshotError" {
 			calls++
-			_ = attrs["err"].(error) // the attribute is a string: this panics
+			_ = attrs["err"].(error) // 这个属性是字符串：这里会 panic
 		}
 	})
 
@@ -91,8 +90,8 @@ func (s countingStore) Put(ctx context.Context, path string, data []byte) error 
 	return s.Storage.Put(ctx, path, data)
 }
 
-// TestWithSnapMinDeltas: with a threshold of 3, reads that see 1 or 2
-// deltas past the snap upload nothing; the read that sees 3 snapshots.
+// TestWithSnapMinDeltas：阈值为 3 时，看到快照之后有 1 个或 2 个 delta 的
+// 读取什么都不上传；看到 3 个的那次读取生成快照。
 func TestWithSnapMinDeltas(t *testing.T) {
 	rdb := redisTestDB(t, 13)
 	prefix := testPrefix(t)
@@ -131,11 +130,10 @@ func TestWithSnapMinDeltas(t *testing.T) {
 	}
 }
 
-// TestSnapshotOnFileBackend: deltas in an object store, snapshots in a
-// directory tree — the split a filesystem snap target implies, since it
-// cannot presign an upload. The recorded URI names the bucket and the path
-// only, so a second process whose tree is mounted somewhere else reads the
-// same snapshot.
+// TestSnapshotOnFileBackend：delta 放在对象存储里，快照放在一棵目录树里——
+// 这是文件系统快照目标必然带来的拆分，因为它无法为上传做预签名。记录下来
+// 的 URI 只指明 bucket 和路径，所以目录树挂载在别处的第二个进程读到的是
+// 同一个快照。
 func TestSnapshotOnFileBackend(t *testing.T) {
 	rdb := redisTestDB(t, 13)
 	prefix := testPrefix(t)
@@ -152,7 +150,7 @@ func TestSnapshotOnFileBackend(t *testing.T) {
 	}
 	c := testClient(prefix, rdb, resolver(root), WithSnapTarget("file", "snaps"))
 
-	// A dot-led segment is an ordinary folder on disk.
+	// 以点开头的路径段在磁盘上是一个普通文件夹。
 	const catalog, doc = "acme/.common/orders", `{"total":7}`
 	h := writeDelta(t, c, store, catalog, "/total", MergeTypeReplace, `7`)
 	if got, err := ReadString(ctx, c.List(ctx, catalog)); err != nil || got != doc {
@@ -172,8 +170,8 @@ func TestSnapshotOnFileBackend(t *testing.T) {
 		t.Fatalf("snapshot file = %q, %v", data, err)
 	}
 
-	// Another process: the same tree, mounted at another place. The delta the
-	// snapshot absorbed is emptied, so the document can only come from the file.
+	// 另一个进程：同一棵目录树，挂载在另一个位置。快照已吸收的那个 delta 被
+	// 清空了，所以文档只可能来自那个文件。
 	elsewhere := filepath.Join(t.TempDir(), "mnt")
 	if err := os.Rename(root, elsewhere); err != nil {
 		t.Fatal(err)

@@ -4,8 +4,8 @@ import (
 	"testing"
 )
 
-// TestScriptDispatchSurvivesScriptFlush: single-call scripts recover from a
-// cold script cache through Script.Run's built-in EVAL fallback.
+// TestScriptDispatchSurvivesScriptFlush：单次调用的脚本靠 Script.Run 内置的
+// EVAL 回退，从冷的脚本缓存中恢复。
 func TestScriptDispatchSurvivesScriptFlush(t *testing.T) {
 	x, ctx := scriptFlushRedis(t)
 	tsSeq, err := x.Notify(ctx, "users", "oss://b/x.dat")
@@ -24,9 +24,9 @@ func TestScriptDispatchSurvivesScriptFlush(t *testing.T) {
 	}
 }
 
-// TestBatchListSurvivesScriptFlush: a pipelined EVALSHA cannot fall back to
-// EVAL on its own (the error surfaces only at Exec), so BatchList carries its
-// own retry — exercised here against a freshly flushed script cache.
+// TestBatchListSurvivesScriptFlush：pipeline 里的 EVALSHA 自己无法回退到
+// EVAL（错误要到 Exec 时才浮现），所以 BatchList 自带重试——这里针对一个
+// 刚被 flush 的脚本缓存来检验它。
 func TestBatchListSurvivesScriptFlush(t *testing.T) {
 	x, ctx := scriptFlushRedis(t)
 	if _, err := x.Notify(ctx, "users", "oss://b/x.dat"); err != nil {

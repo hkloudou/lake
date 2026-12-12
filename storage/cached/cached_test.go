@@ -17,8 +17,8 @@ import (
 	"github.com/hkloudou/lake/v3/storage/mem"
 )
 
-// countingStore is a minimal in-memory storage.Storage that counts Get/Put so a
-// test can assert exactly when the backend is (not) touched.
+// countingStore 是一个最小的内存 storage.Storage，它统计 Get/Put 的次数，好让
+// 测试能精确断言后端何时被（或没有被）触及。
 type countingStore struct {
 	mu   sync.Mutex
 	data map[string][]byte
@@ -47,8 +47,8 @@ func (s *countingStore) Put(_ context.Context, path string, data []byte) error {
 	return nil
 }
 
-// mapCache is the simplest possible Cache, for exercising Wrap / Resolver
-// without a Redis.
+// mapCache 是尽可能简单的 Cache，用来在没有 Redis 的情况下演练
+// Wrap / Resolver。
 type mapCache struct {
 	mu sync.Mutex
 	m  map[string][]byte
@@ -76,9 +76,9 @@ func (c *mapCache) Set(_ context.Context, ns, key string, data []byte) error {
 	return nil
 }
 
-// TestWrap_WriteThroughWarmsCache is the core property: a Put warms the cache,
-// so the next Get of the same key is served WITHOUT a backend round-trip. This
-// is exactly what spares a freshly saved snapshot its cold object-store GET.
+// TestWrap_WriteThroughWarmsCache 是核心性质：一次 Put 预热缓存，所以对同一个
+// 键的下一次 Get 不需要后端往返就能得到回答。正是这一点让刚保存的快照省去一次
+// 冷的对象存储 GET。
 func TestWrap_WriteThroughWarmsCache(t *testing.T) {
 	base := newCountingStore()
 	w := Wrap("oss|snaps", base, newMapCache())
@@ -99,8 +99,8 @@ func TestWrap_WriteThroughWarmsCache(t *testing.T) {
 	}
 }
 
-// TestWrap_ReadThroughCachesMiss: a miss hits the backend once and caches the
-// result; subsequent Gets are served from cache.
+// TestWrap_ReadThroughCachesMiss：一次未命中访问后端一次并缓存结果；之后的
+// Get 由缓存提供。
 func TestWrap_ReadThroughCachesMiss(t *testing.T) {
 	base := newCountingStore()
 	ctx := context.Background()
@@ -118,11 +118,10 @@ func TestWrap_ReadThroughCachesMiss(t *testing.T) {
 	}
 }
 
-// TestWrap_AnEmptyAnswerIsNotKept: no snapshot is empty, so Lake refuses an
-// empty one. Kept in a cache, it would go on being refused after the backend
-// answers rightly again: a directory keeps a file for good, and Redis for as
-// long as it is read. It is refused here already and stored nowhere, so the
-// next read asks the backend, and what that answers is kept.
+// TestWrap_AnEmptyAnswerIsNotKept：没有哪个快照是空的，所以 Lake 拒绝空快照。
+// 如果把它留在缓存里，后端重新给出正确回答之后它还会继续被拒绝：目录会永远
+// 留着一个文件，Redis 则只要它还在被读取就一直留着。它在这里就已被拒绝，哪里
+// 也不存，所以下一次读取去问后端，后端的回答会被留下。
 func TestWrap_AnEmptyAnswerIsNotKept(t *testing.T) {
 	for name, open := range map[string]func(*testing.T) (Cache, string){
 		"a map":       func(*testing.T) (Cache, string) { return newMapCache(), "oss/snaps" },
@@ -141,7 +140,7 @@ func TestWrap_AnEmptyAnswerIsNotKept(t *testing.T) {
 				if got, err := w.Get(ctx, path); err == nil || !strings.Contains(err.Error(), "is empty") {
 					t.Fatalf("Get of %q = %q, %v; want an error that says it is empty", emptied, got, err)
 				}
-				if err := base.Put(ctx, path, []byte(`{"total":7}`)); err != nil { // the backend answers rightly again
+				if err := base.Put(ctx, path, []byte(`{"total":7}`)); err != nil { // 后端重新给出正确回答
 					t.Fatal(err)
 				}
 				for range 2 {
@@ -157,9 +156,8 @@ func TestWrap_AnEmptyAnswerIsNotKept(t *testing.T) {
 	}
 }
 
-// TestResolver_PolicyRoutesCache: the combinator wraps a snapshot backend
-// only when policy returns a non-nil cache, and a nil policy returns inner
-// unchanged.
+// TestResolver_PolicyRoutesCache：这个组合子只在 policy 返回非 nil 的缓存时
+// 才包装快照后端，而 policy 为 nil 时原样返回 inner。
 func TestResolver_PolicyRoutesCache(t *testing.T) {
 	inner := func(_ storage.Kind, _, _ string) (storage.Storage, error) { return newCountingStore(), nil }
 	resolve := Resolver(inner, func(_, bucket string) Cache {
@@ -185,10 +183,10 @@ func TestResolver_PolicyRoutesCache(t *testing.T) {
 	}
 }
 
-// TestResolver_DeltasAreNeverCached: a delta is read with the metadata its
-// upload was signed with, and is uploaded through a presigned URL; a cache of
-// bytes offers neither. So the backend of deltas comes back as inner made
-// it, whatever the policy says of its bucket, and the policy is not asked.
+// TestResolver_DeltasAreNeverCached：delta 是连同其上传签名时所用的元数据一起
+// 读取的，并且通过预签名 URL 上传；一个只存字节的缓存两样都提供不了。所以不管
+// policy 对它的 bucket 怎么说，delta 的后端都按 inner 造出来的样子返回，
+// policy 也不会被问到。
 func TestResolver_DeltasAreNeverCached(t *testing.T) {
 	base := newCountingStore()
 	asked := 0
@@ -208,11 +206,10 @@ func TestResolver_DeltasAreNeverCached(t *testing.T) {
 	}
 }
 
-// TestResolver_DirectoryCacheInFrontOfABucket: the cache is whatever the
-// program hands the policy. With file.NewCache a snapshot stays in its
-// bucket and a directory answers the reads: a Put lands in both, at
-// root/provider/bucket/path in the directory, and a Get never reaches the
-// bucket.
+// TestResolver_DirectoryCacheInFrontOfABucket：缓存是什么，取决于程序交给
+// policy 的是什么。用 file.NewCache 时，快照留在它的 bucket 里，由一个目录来
+// 回答读取：一次 Put 两边都落，在目录里落在 root/provider/bucket/path，而 Get
+// 永远到不了 bucket。
 func TestResolver_DirectoryCacheInFrontOfABucket(t *testing.T) {
 	var _ Cache = (*file.Cache)(nil)
 
@@ -247,9 +244,8 @@ func TestResolver_DirectoryCacheInFrontOfABucket(t *testing.T) {
 	}
 }
 
-// TestWrap_DeleteGoesToTheBackend: a cleanup works through the caching
-// wrapper as it does without it. Delete reaches the backend when it can
-// delete; when it cannot, the wrapper says so instead of pretending.
+// TestWrap_DeleteGoesToTheBackend：清理工作隔着缓存包装器照样进行，和没有它时
+// 一样。后端能删除时，Delete 到达后端；不能时，包装器如实说明，而不是假装。
 func TestWrap_DeleteGoesToTheBackend(t *testing.T) {
 	ctx := context.Background()
 	backend := mem.New().Bucket("snaps")
@@ -264,15 +260,15 @@ func TestWrap_DeleteGoesToTheBackend(t *testing.T) {
 		t.Fatal("the object is still in the backend after a delete through the wrapper")
 	}
 
-	bare := Wrap("p/b", newCountingStore(), newMapCache()) // Get and Put only
+	bare := Wrap("p/b", newCountingStore(), newMapCache()) // 只有 Get 和 Put
 	if err := bare.(storage.Deleter).Delete(ctx, "users/1_1.snap"); !errors.Is(err, storage.ErrDeleteNotSupported) {
 		t.Errorf("Delete on a backend that cannot delete = %v, want ErrDeleteNotSupported", err)
 	}
 }
 
-// TestResolver_ANilStorageIsNotWrapped: a resolver that returns no storage
-// and no error has made a mistake, and Lake says so when it is handed nil.
-// Wrapped, the nil would look like a storage and fail at its first use.
+// TestResolver_ANilStorageIsNotWrapped：一个既不返回 storage 也不返回错误的
+// resolver 是犯了错，Lake 在拿到 nil 时会指出这一点。如果被包装起来，这个 nil
+// 会看起来像一个 storage，并在第一次使用时失败。
 func TestResolver_ANilStorageIsNotWrapped(t *testing.T) {
 	inner := func(storage.Kind, string, string) (storage.Storage, error) { return nil, nil }
 	got, err := Resolver(inner, func(_, _ string) Cache { return newMapCache() })(storage.Snap, "oss", "snaps")

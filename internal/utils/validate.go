@@ -5,11 +5,10 @@ import (
 	"regexp"
 )
 
-// Length caps, in bytes. A catalog is the folder part of every object path
-// it owns and of three Redis keys; the field path is stored in the metadata
-// of every delta object; provider / bucket are embedded in every URI (real
-// object stores impose tighter limits of their own and report them
-// themselves).
+// 长度上限，单位是字节。catalog 是它名下每个对象路径的文件夹部分，也是三个
+// Redis 键的一部分；字段路径保存在每个 delta 对象的元数据里；provider /
+// bucket 嵌在每个 URI 里（真实的对象存储有自己更严的限制，并且会自己报告
+// 这些限制）。
 const (
 	MaxCatalogLen     = 128
 	MaxFieldPathLen   = 512
@@ -17,29 +16,26 @@ const (
 )
 
 var (
-	// Field path: starts with "/", no trailing "/". A segment starts with a
-	// letter, "_" or "$" and goes on with letters, digits, "_", "$", "." and
-	// "-". "/" is the only separator: a path is the keys it walks, split
-	// there, and no key ever needs escaping. So "/a.b" is the member named
-	// "a.b" and "/a/b" is the member "b" of the member "a", as in a JSON
-	// Pointer (RFC 6901), where a "." is a character like any other.
+	// 字段路径：以 "/" 开头，末尾没有 "/"。段以字母、"_" 或 "$" 开头，后面
+	// 可以是字母、数字、"_"、"$"、"." 和 "-"。"/" 是唯一的分隔符：路径就是
+	// 它依次经过的键，在 "/" 处拆开，任何键都不需要转义。所以 "/a.b" 是
+	// 名为 "a.b" 的成员，"/a/b" 是成员 "a" 的成员 "b"，和 JSON Pointer
+	// （RFC 6901）一样，在那里 "." 和其他字符没有区别。
 	//
-	// No segment starts with a digit: a path never addresses an element of
-	// an array, and "/items/0" would read as if it did.
+	// 段不以数字开头：路径从不指向数组的元素，而 "/items/0" 读起来却像是
+	// 在指向数组的元素。
 	fieldPathRegex = regexp.MustCompile(`^/([a-zA-Z_$][a-zA-Z0-9_$.\-]*(/[a-zA-Z_$][a-zA-Z0-9_$.\-]*)*)?$`)
-	// Catalog (and sample indicator): segments joined by single "/". A
-	// segment is ASCII letters, digits, "_" and "-", starting with a letter,
-	// a digit or "_"; it may carry one "." in front (".common", ".system").
-	// There is no "." anywhere else, so "." and ".." are never segments, and
-	// no segment has a file extension: the files Lake keeps in a catalog's
-	// folder ("{stop}.snap", "{uuid}.dat") sit next to the folders of the
-	// catalogs below it, and on a filesystem one path cannot be a file and a
-	// folder at once. The name is used as it is in Redis keys and in object
-	// paths, so the charset is one that needs no escaping in either (":"
-	// delimits Redis keys).
+	// Catalog（以及派生值的 indicator）：若干段用单个 "/" 连接。段由 ASCII
+	// 字母、数字、"_" 和 "-" 组成，以字母、数字或 "_" 开头；段的最前面可以
+	// 带一个 "."（".common"、".system"）。其他位置都没有 "."，所以 "." 和
+	// ".." 永远不是段，也没有哪个段带文件扩展名：Lake 放在 catalog 文件夹里
+	// 的文件（"{stop}.snap"、"{uuid}.dat"）与它下面各个 catalog 的文件夹
+	// 并排，而在文件系统上，同一个路径不能既是文件又是文件夹。这个名字原样
+	// 用在 Redis 键和对象路径里，所以字符集选的是在两处都不需要转义的字符
+	// （":" 是 Redis 键的分隔符）。
 	catalogRegex = regexp.MustCompile(`^\.?[a-zA-Z0-9_][a-zA-Z0-9_\-]*(/\.?[a-zA-Z0-9_][a-zA-Z0-9_\-]*)*$`)
-	// Provider / bucket: ParseURI splits on the first "://" and the first
-	// "/", so neither part may contain "/" or ":".
+	// Provider / bucket：ParseURI 在第一个 "://" 和第一个 "/" 处拆分，所以
+	// 这两部分都不能包含 "/" 或 ":"。
 	storagePartRegex = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._\-]*$`)
 )
 

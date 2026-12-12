@@ -13,9 +13,9 @@ import (
 	"github.com/hkloudou/lake/v3/storage"
 )
 
-// TestWriteReadRoundTrip exercises the full new-model flow against a real
-// Redis: NewWriteHandle (presign) → direct upload → WriteNotify (URI in the delta)
-// → List → Read (resolve URI → fetch → merge). Skips when Redis is unreachable.
+// TestWriteReadRoundTrip 对着真实的 Redis 走一遍新模型的完整流程：
+// NewWriteHandle（预签名）→ 直接上传 → WriteNotify（URI 记在 delta 里）
+// → List → Read（解析 URI → 获取 → 合并）。Redis 连不上时跳过。
 func TestWriteReadRoundTrip(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 	write := func(path string, mt MergeType, body string) {
@@ -40,23 +40,22 @@ func TestWriteReadRoundTrip(t *testing.T) {
 		t.Errorf("doc = %s, want %s", got, want)
 	}
 
-	// ReadString triggered an async snapshot save (WithSnapTarget). Wait for it to
-	// be indexed, both to exercise that path and so its "<prefix>:s" write lands
-	// before cleanup (a fire-and-forget goroutine otherwise writes after Cleanup).
+	// ReadString 触发了一次异步的快照保存（WithSnapTarget）。等它被写入索引，
+	// 既是为了走到这条路径，也是为了让它对 "<prefix>:s" 的写入在清理之前落地
+	// （否则一个发出后就不管的 goroutine 会在 Cleanup 之后写入）。
 	if !waitFor(func() bool { s, _ := liveSnap(ctx, c, "users"); return s != nil }) {
 		t.Fatal("snapshot was not indexed within timeout")
 	}
 }
 
-// TestNewWriteHandle_RejectsInvalidMergeType: the merge type is signed into
-// the upload and read back from the object, so the one place it is checked
-// is where the handle is minted — before anything is resolved or signed.
-// TestWrite_SlashIsTheOnlySeparatorOfAPath goes the whole way — handle,
-// upload, notify, read — with paths that differ only in "." against "/":
-// "/a.b" is the member named "a.b" and "/a/b" is the member "b" of "a", and
-// each write lands in its own place. A segment that starts with a digit is
-// refused when the handle is asked for: a path never addresses an element of
-// an array, and "/items/0" would read as if it did.
+// TestNewWriteHandle_RejectsInvalidMergeType：合并类型被签名进上传，并从
+// 对象上读回，所以检查它的唯一地方就是签发 handle 的地方——在解析或签名
+// 任何东西之前。
+// TestWrite_SlashIsTheOnlySeparatorOfAPath 走完整个流程——handle、上传、
+// notify、读取——所用的路径只在 "." 和 "/" 上有差别："/a.b" 是名为 "a.b"
+// 的成员，"/a/b" 是 "a" 的成员 "b"，每次写入都落在各自的位置上。以数字
+// 开头的段在申请 handle 时就被拒绝：路径从不指向数组的元素，而 "/items/0"
+// 读起来却像是在指向数组的元素。
 func TestWrite_SlashIsTheOnlySeparatorOfAPath(t *testing.T) {
 	c, store, ctx := newMemClient(t)
 	writeDelta(t, c, store, "doc", "/", MergeTypeReplace, `{"items":[7,8]}`)
@@ -81,7 +80,7 @@ func TestWrite_SlashIsTheOnlySeparatorOfAPath(t *testing.T) {
 }
 
 func TestNewWriteHandle_RejectsInvalidMergeType(t *testing.T) {
-	for _, mt := range []MergeType{0, 3, -1} { // 0 is a request that set no type
+	for _, mt := range []MergeType{0, 3, -1} { // 0 表示请求没有设置类型
 		_, err := NewWriteHandle(context.Background(), WriteRequest{
 			Catalog: "users", Path: "/", MergeType: mt, Provider: "mem", Bucket: "data",
 		}, failingResolver)
@@ -91,8 +90,8 @@ func TestNewWriteHandle_RejectsInvalidMergeType(t *testing.T) {
 	}
 }
 
-// testUUID is a well-formed (32 lowercase hex) UUID segment for delta paths
-// that must pass the URI binding check and reach a later validation step.
+// testUUID 是一个格式正确（32 位小写十六进制）的 UUID 段，用于那些必须
+// 通过 URI 绑定检查、走到后面某个校验步骤的 delta 路径。
 const testUUID = "0123456789abcdef0123456789abcdef"
 
 func TestWriteNotify_RejectsMalformedURIBeforeRedis(t *testing.T) {
@@ -109,17 +108,17 @@ func TestWriteNotify_RejectsMalformedURIBeforeRedis(t *testing.T) {
 	}
 }
 
-// TestWriteNotify_RejectsForeignURI: handles round-trip through untrusted
-// clients, so Notify must refuse a URI whose object path is not a delta path
-// of this handle's own catalog — another catalog's object, a free-form path,
-// a snapshot, or a delta path whose UUID segment is malformed (the segment
-// is the only free text in the path, so it must be exactly 32 lowercase hex).
+// TestWriteNotify_RejectsForeignURI：handle 会经过不可信的客户端往返一趟，
+// 所以 Notify 必须拒绝对象路径不是该 handle 自己 catalog 的 delta 路径的
+// URI——另一个 catalog 的对象、自由格式的路径、快照，或者 UUID 段格式
+// 不正确的 delta 路径（这个段是路径里唯一的自由文本，所以它必须恰好是
+// 32 位小写十六进制）。
 func TestWriteNotify_RejectsForeignURI(t *testing.T) {
 	c := newDeadClient(t)
 	for _, uri := range []string{
-		"mem://data/" + objkey.DeltaPath("other-catalog", testUUID), // another catalog's object
-		"mem://data/arbitrary/object.dat",                           // free-form path
-		"mem://data/" + objkey.SnapPath("users", "1700000000_1"),    // a snap, not a delta
+		"mem://data/" + objkey.DeltaPath("other-catalog", testUUID), // 另一个 catalog 的对象
+		"mem://data/arbitrary/object.dat",                           // 自由格式的路径
+		"mem://data/" + objkey.SnapPath("users", "1700000000_1"),    // 是快照，不是 delta
 		"mem://data/" + objkey.DeltaPath("users", "short"),
 		"mem://data/" + objkey.DeltaPath("users", strings.Repeat("g", 32)),
 		"mem://data/" + objkey.DeltaPath("users", testUUID+"ff"),
@@ -133,8 +132,8 @@ func TestWriteNotify_RejectsForeignURI(t *testing.T) {
 			t.Fatalf("uri %q: expected not-a-delta error, got %v", uri, err)
 		}
 	}
-	// The exact shape NewWriteHandle mints passes this check (and then fails
-	// only on the unreachable Redis).
+	// NewWriteHandle 签发的那种确切形式能通过这项检查（之后只会因为 Redis
+	// 连不上而失败）。
 	err := c.WriteNotify(context.Background(), &WriteHandle{
 		Catalog: "users",
 		URI:     "mem://data/" + objkey.DeltaPath("users", testUUID),
@@ -144,20 +143,20 @@ func TestWriteNotify_RejectsForeignURI(t *testing.T) {
 	}
 }
 
-// TestNewWriteHandle_RejectsAmbiguousProviderBucket: provider and bucket are
-// embedded in the delta URI "provider://bucket/path", which ParseURI splits
-// on the first "://" and the first "/" — a "/" or ":" inside either part
-// would make the recorded locator resolve to a different object than the one
-// presigned. NewWriteHandle must reject such names before presigning anything.
+// TestNewWriteHandle_RejectsAmbiguousProviderBucket：provider 和 bucket
+// 嵌在 delta 的 URI "provider://bucket/path" 里，ParseURI 在第一个 "://"
+// 和第一个 "/" 处切分它——任一部分里出现 "/" 或 ":"，都会让记录下来的
+// 定位符解析到另一个对象，而不是预签名的那个。NewWriteHandle 必须在
+// 预签名任何东西之前拒绝这样的名字。
 func TestNewWriteHandle_RejectsAmbiguousProviderBucket(t *testing.T) {
 	for _, tc := range []struct{ provider, bucket string }{
-		{"oss/x", "data"},   // "/" in provider
-		{"oss:x", "data"},   // ":" in provider (would nest into "://")
-		{"oss", "data/sub"}, // "/" in bucket → ParseURI eats it as path
-		{"oss", "data:1"},   // ":" in bucket
-		{"oss", "da|ta"},    // outside the charset
-		{".oss", "data"},    // leading dot
-		{"oss", "-data"},    // leading dash
+		{"oss/x", "data"},   // provider 里有 "/"
+		{"oss:x", "data"},   // provider 里有 ":"（会嵌进 "://"）
+		{"oss", "data/sub"}, // bucket 里有 "/" → ParseURI 把它当作路径吃掉
+		{"oss", "data:1"},   // bucket 里有 ":"
+		{"oss", "da|ta"},    // 在字符集之外
+		{".oss", "data"},    // 以点开头
+		{"oss", "-data"},    // 以短横线开头
 	} {
 		_, err := NewWriteHandle(context.Background(), WriteRequest{
 			Catalog: "users", Path: "/", MergeType: MergeTypeReplace,
@@ -169,15 +168,15 @@ func TestNewWriteHandle_RejectsAmbiguousProviderBucket(t *testing.T) {
 	}
 }
 
-// TestWriteNotify_RejectsAmbiguousURIParts: the handle URI is untrusted
-// input recorded verbatim into the index, where reads feed its parsed
-// provider/bucket to the resolver — so notify holds both to NewWriteHandle's
-// charset even when the path component binds correctly.
+// TestWriteNotify_RejectsAmbiguousURIParts：handle 的 URI 是不可信的
+// 输入，被原样记入索引，读取时又把从中解析出的 provider/bucket 交给
+// Resolver——所以即使路径部分绑定正确，notify 也要求这两者符合
+// NewWriteHandle 的字符集。
 func TestWriteNotify_RejectsAmbiguousURIParts(t *testing.T) {
 	c := newDeadClient(t)
 	for _, uri := range []string{
-		"me:m://data/" + objkey.DeltaPath("users", testUUID), // ":" in provider
-		"mem://da|ta/" + objkey.DeltaPath("users", testUUID), // "|" in bucket
+		"me:m://data/" + objkey.DeltaPath("users", testUUID), // provider 里有 ":"
+		"mem://da|ta/" + objkey.DeltaPath("users", testUUID), // bucket 里有 "|"
 	} {
 		err := c.WriteNotify(context.Background(), &WriteHandle{
 			Catalog: "users",
@@ -204,7 +203,7 @@ func TestNewWriteHandle_ZeroTTLUsesDefaultTTL(t *testing.T) {
 	}
 }
 
-// ttlRecorder is a presign-capable Storage that records the TTL it is asked for.
+// ttlRecorder 是一个能预签名的 Storage，它记录被要求使用的 TTL。
 type ttlRecorder struct{ ttl *time.Duration }
 
 func (ttlRecorder) Get(context.Context, string) ([]byte, error) { return nil, nil }
@@ -217,10 +216,9 @@ func (r ttlRecorder) PresignPut(_ context.Context, _ string, o storage.PresignOp
 	return storage.PresignedUpload{URL: "x://upload", Method: "PUT"}, nil
 }
 
-// TestNewWriteHandle_SignsWhatTheWriteDoes: the field path and the merge
-// type go into the upload's signed metadata, and nowhere else: the handle
-// carries the catalog and the object's URI only, so nobody who holds it can
-// change what the write does.
+// TestNewWriteHandle_SignsWhatTheWriteDoes：字段路径和合并类型放进上传
+// 的已签名元数据里，别处都没有：handle 只带 catalog 和对象的 URI，所以
+// 拿着它的人谁也改不了这次写入做什么。
 func TestNewWriteHandle_SignsWhatTheWriteDoes(t *testing.T) {
 	var signed map[string]string
 	h, err := NewWriteHandle(context.Background(), WriteRequest{
@@ -253,9 +251,9 @@ func (r metaRecorder) PresignPut(_ context.Context, _ string, o storage.PresignO
 	return storage.PresignedUpload{URL: "x://upload", Method: "PUT"}, nil
 }
 
-// TestNewWriteHandle_NeedsABackendThatReturnsMetadata: a backend that can
-// take the upload but cannot give the metadata back would accept writes that
-// no read can ever apply. That is refused when the handle is minted.
+// TestNewWriteHandle_NeedsABackendThatReturnsMetadata：一个能接收上传、
+// 却不能把元数据交回来的后端，会接受任何读取都永远无法应用的写入。这种
+// 情况在签发 handle 时就被拒绝。
 func TestNewWriteHandle_NeedsABackendThatReturnsMetadata(t *testing.T) {
 	_, err := NewWriteHandle(context.Background(), WriteRequest{
 		Catalog: "users", Path: "/", MergeType: MergeTypeReplace, Provider: "mem", Bucket: "data",
@@ -280,8 +278,8 @@ func TestNewWriteHandle_NilResolverIsAnError(t *testing.T) {
 	}
 }
 
-// TestNewWriteHandle_RequiresPresigner: a backend without presign capability
-// (the memory backend) cannot start a write.
+// TestNewWriteHandle_RequiresPresigner：没有预签名能力的后端（内存后端）
+// 无法开始一次写入。
 func TestNewWriteHandle_RequiresPresigner(t *testing.T) {
 	req := WriteRequest{Catalog: "users", Path: "/", MergeType: MergeTypeReplace, Provider: "mem", Bucket: "data"}
 	if _, err := NewWriteHandle(context.Background(), req, memResolver()); err != ErrPresignNotSupported {
@@ -301,8 +299,8 @@ func TestCatalogValidation_NewWriteHandle(t *testing.T) {
 }
 
 func TestCatalogValidation_AcceptsHierarchy(t *testing.T) {
-	// Internal "/" is allowed. The call fails later (missing Provider/Bucket)
-	// but NOT at catalog validation.
+	// 内部的 "/" 是允许的。这次调用会在后面失败（缺少 Provider/Bucket），
+	// 但不是在 catalog 校验这一步失败。
 	_, err := NewWriteHandle(context.Background(), WriteRequest{
 		Catalog:   "tenantA/users",
 		Path:      "/x",
@@ -316,13 +314,12 @@ func TestCatalogValidation_AcceptsHierarchy(t *testing.T) {
 	}
 }
 
-// TestWriteNotify_IdempotentRetry pins the retry contract: a handle
-// whose Notify succeeded but whose response was lost is retried by the
-// client, possibly after other writes landed. The retry must return success
-// WITHOUT appending a second delta — otherwise the retried body gets a newer
-// tsSeq than the writes in between and silently overwrites them. That holds
-// while the write is in the log, snapshotted or not. Once an operator has
-// removed it, the handle commits again, as a new write.
+// TestWriteNotify_IdempotentRetry 固定重试的契约：一个 handle 的 Notify
+// 成功了，但响应丢失，客户端会重试它，重试可能发生在其他写入落地之后。
+// 重试必须返回成功，而且不追加第二个 delta——否则重试的 body 会得到比
+// 中间那些写入更新的 tsSeq，悄悄覆盖它们。只要这次写入还在日志里，不管
+// 有没有被做进快照，这一点都成立。一旦运维人员把它移除，这个 handle 就会
+// 再次提交，成为一次新的写入。
 func TestWriteNotify_IdempotentRetry(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 
@@ -348,7 +345,7 @@ func TestWriteNotify_IdempotentRetry(t *testing.T) {
 	if err := c.WriteNotify(ctx, hB); err != nil {
 		t.Fatalf("Notify B: %v", err)
 	}
-	// The client never saw A's response and retries it after B landed.
+	// 客户端始终没看到 A 的响应，在 B 落地之后重试 A。
 	if err := c.WriteNotify(ctx, hA); err != nil {
 		t.Fatalf("retried Notify A must succeed: %v", err)
 	}
@@ -368,8 +365,8 @@ func TestWriteNotify_IdempotentRetry(t *testing.T) {
 		t.Fatalf("doc = %s, want /x=2 (B must not be overwritten by A's retry)", got)
 	}
 
-	// A read snapshots the catalog; the entries stay in the log, and a retry
-	// that comes after is still the same write.
+	// 一次读取给这个 catalog 做了快照；条目仍留在日志里，之后到来的重试
+	// 仍然是同一次写入。
 	if _, err := c.saveSnapshot(ctx, "acct", "", list.Entries[1].TsSeq, []byte(got)); err != nil {
 		t.Fatal(err)
 	}
@@ -381,8 +378,8 @@ func TestWriteNotify_IdempotentRetry(t *testing.T) {
 		t.Fatalf("after the snapshot and a retry: %+v; want nothing past the snapshot", after)
 	}
 
-	// A write the operator removed is no longer in the log: its handle
-	// commits it again, and it is then the newest write.
+	// 被运维人员移除的写入已不在日志里：它的 handle 会把它再提交一次，
+	// 这时它就是最新的写入。
 	if removed, err := c.RemoveDelta(ctx, "acct", list.Entries[0].TsSeq.String()); err != nil || !removed {
 		t.Fatalf("RemoveDelta: removed=%v err=%v", removed, err)
 	}
@@ -395,17 +392,16 @@ func TestWriteNotify_IdempotentRetry(t *testing.T) {
 	}
 }
 
-// TestNotifyMonotonicAcrossClockRegression pins the allocator floor: a
-// Redis clock that steps BACKWARDS (failover to a lagging replica, NTP step)
-// must not mint a tsSeq at-or-below anything already issued — duplicates
-// would break RemoveDelta targeting and merge order, and a score below the
-// snap stop would make an acknowledged write invisible to every read (and
-// to any operator trim up to the snapshot).
+// TestNotifyMonotonicAcrossClockRegression 固定分配器的下限：Redis 的
+// 时钟向后回拨时（故障切换到一个落后的副本、NTP 跳变），不能分配出
+// 小于或等于任何已发出值的 tsSeq——重复会破坏 RemoveDelta 的定位和合并
+// 顺序，而低于快照截止点的 score 会让一次已确认的写入对每次读取都不可见
+// （对运维人员修剪到该快照为止的任何操作也不可见）。
 func TestNotifyMonotonicAcrossClockRegression(t *testing.T) {
 	c, store, ctx := newMemClient(t)
 
-	// Simulate "the clock used to be 1h ahead": plant an allocator value in
-	// the future, as if issued before a 1-hour backwards step.
+	// 模拟“时钟曾经快了 1h”：预置一个位于未来的分配器值，就像它是在时钟
+	// 向后回拨 1 小时之前发出的。
 	future := time.Now().Unix() + 3600
 	if err := redisOf(c).Set(ctx, keyOf(c, ":seq:users"),
 		index.TimeSeqID{Timestamp: future, SeqID: 41}.String(), 0).Err(); err != nil {
@@ -422,10 +418,9 @@ func TestNotifyMonotonicAcrossClockRegression(t *testing.T) {
 		t.Fatalf("tsSeq = %s, want %d_42 (continuation after the planted floor)", got, future)
 	}
 
-	// Stale-allocator floor: a writer that does not maintain the allocator
-	// (an older binary in a rolling deploy) may have appended NEWER deltas
-	// than the allocator records. The next allocation must still sort after
-	// the newest visible delta, never after the stale allocator alone.
+	// 分配器过期时的下限：一个不维护分配器的写入方（滚动部署中的旧版本
+	// 二进制）可能已经追加了比分配器记录的更新的 delta。下一次分配仍然必须
+	// 排在最新的可见 delta 之后，绝不能只排在过期的分配器之后。
 	writeDelta(t, c, store, "users", "/", MergeTypeReplace, `{"n":2}`)
 	newest := c.List(ctx, "users").Entries[1].TsSeq
 	stale := index.TimeSeqID{Timestamp: newest.Timestamp - 3600, SeqID: 1}
@@ -442,8 +437,8 @@ func TestNotifyMonotonicAcrossClockRegression(t *testing.T) {
 		t.Fatalf("tsSeq %s does not sort after the newest visible delta %s (stale allocator trusted alone)", got3, newest)
 	}
 
-	// Snap-stop floor: even with the allocator key gone (expired), a write
-	// must sort strictly after the snapshot bound or it is unreadable.
+	// 快照截止点的下限：即使分配器的键没了（已过期），一次写入也必须严格
+	// 排在快照的边界之后，否则它就读不到。
 	stop := index.TimeSeqID{Timestamp: time.Now().Unix() + 7200, SeqID: 7}
 	newHistory(t, c, store).snap("users2", -2*time.Hour, 7, `{}`, true)
 	writeDelta(t, c, store, "users2", "/", MergeTypeReplace, `{"n":2}`)
@@ -459,11 +454,10 @@ func TestNotifyMonotonicAcrossClockRegression(t *testing.T) {
 	}
 }
 
-// TestShard: a write that names a shard has its object stored under the
-// shard's prefix, and the snapshot that stops at it is stored there too,
-// without the reader being told anything. The catalog is named, read and
-// committed to as before; a write without a shard goes where it always did,
-// and so does the snapshot that stops at that one.
+// TestShard：指定了分片的写入，其对象存放在该分片的前缀下，截止于它的
+// 快照也存放在那里，读取方不需要被告知任何事。catalog 的命名、读取和
+// 提交都和以前一样；不带分片的写入还是去它一直去的地方，截止于它的快照
+// 也是如此。
 func TestShard(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 	const catalog = "acme/c42/orders"
@@ -483,7 +477,7 @@ func TestShard(t *testing.T) {
 		}
 		return h
 	}
-	// readAndSnapshot reads the catalog and returns the snapshot that read saves.
+	// readAndSnapshot 读取这个 catalog，并返回这次读取保存的快照。
 	readAndSnapshot := func(want string) *SnapInfo {
 		t.Helper()
 		list := c.List(ctx, catalog)
@@ -514,7 +508,7 @@ func TestShard(t *testing.T) {
 		t.Fatalf("snapshot = %s; want no prefix when the write it stops at has none", snap.URI)
 	}
 
-	// A shard does not loosen what a handle may name: this catalog's objects.
+	// 分片不会放宽 handle 可以指名的东西：这个 catalog 的对象。
 	stolen := *h
 	stolen.Catalog = "acme/c43/orders"
 	if err := c.WriteNotify(ctx, &stolen); err == nil || !strings.Contains(err.Error(), "is not a delta object") {
@@ -522,9 +516,8 @@ func TestShard(t *testing.T) {
 	}
 }
 
-// TestNewWriteHandle_AResolverThatReturnsNothing: no storage and no error is
-// the resolver's mistake, and the error says so instead of saying the
-// backend cannot presign.
+// TestNewWriteHandle_AResolverThatReturnsNothing：既不返回存储也不返回
+// 错误，是 Resolver 的过失；错误信息会这样说，而不是说后端不能预签名。
 func TestNewWriteHandle_AResolverThatReturnsNothing(t *testing.T) {
 	resolve := func(storage.Kind, string, string) (storage.Storage, error) { return nil, nil }
 	_, err := NewWriteHandle(context.Background(), WriteRequest{Catalog: "users", Path: "/", MergeType: MergeTypeReplace, Provider: "mem", Bucket: "data"}, resolve)

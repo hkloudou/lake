@@ -13,8 +13,8 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// redisCacheForTest returns a RedisCache on the local test Redis (db 14, the
-// cache tier), or skips. Keys are prefixed per test and deleted on cleanup.
+// redisCacheForTest 返回本地测试 Redis（db 14，缓存层）上的一个 RedisCache，
+// 否则跳过测试。键按测试加前缀，并在清理时删除。
 func redisCacheForTest(t *testing.T) (*RedisCache, string) {
 	t.Helper()
 	addr := os.Getenv("LAKE_TEST_REDIS_ADDR")
@@ -40,10 +40,10 @@ func redisCacheForTest(t *testing.T) (*RedisCache, string) {
 	return NewRedisCache(rdb, time.Minute), ns
 }
 
-// TestRedisCacheConcurrentTakeCopies: concurrent Take callers of the SAME key
-// run the loader once and each receive a private slice — Lake's read path
-// lets callers mutate the merged document, which for a fully-snapshotted
-// catalog IS the slice Take returned.
+// TestRedisCacheConcurrentTakeCopies：对同一个键并发调用 Take 的调用方只运行
+// loader 一次，并且各自收到一个私有的切片；Lake 的读取路径允许调用方修改
+// 合并后的文档，而对一个已完全做成快照的 catalog 来说，这个文档就是 Take
+// 返回的那个切片。
 func TestRedisCacheConcurrentTakeCopies(t *testing.T) {
 	c, ns := redisCacheForTest(t)
 	ctx := context.Background()
@@ -58,7 +58,7 @@ func TestRedisCacheConcurrentTakeCopies(t *testing.T) {
 			<-gate
 			v, err := c.Take(ctx, ns, "k", func() ([]byte, error) {
 				loads.Add(1)
-				time.Sleep(30 * time.Millisecond) // widen the flight window
+				time.Sleep(30 * time.Millisecond) // 加宽 flight 的窗口
 				return []byte(`{"doc":1}`), nil
 			})
 			if err != nil {
@@ -91,8 +91,8 @@ func TestRedisCacheConcurrentTakeCopies(t *testing.T) {
 	}
 }
 
-// TestRedisCacheHitDoesNotSerialize: a hit completes while an unrelated
-// key's loader is stuck — hits never enter the single-flight.
+// TestRedisCacheHitDoesNotSerialize：在另一个不相关的键的 loader 卡住时，一次
+// 命中照样完成；命中从不进入 single flight。
 func TestRedisCacheHitDoesNotSerialize(t *testing.T) {
 	c, ns := redisCacheForTest(t)
 	ctx := context.Background()
@@ -117,8 +117,8 @@ func TestRedisCacheHitDoesNotSerialize(t *testing.T) {
 	}
 }
 
-// TestNewRedisCache_NilClientPanics: a missing Redis is a mistake of the
-// program, reported where it is passed and not at the first read.
+// TestNewRedisCache_NilClientPanics：缺少 Redis 是程序的错误，在传入它的地方
+// 就报告，而不是等到第一次读取。
 func TestNewRedisCache_NilClientPanics(t *testing.T) {
 	defer func() {
 		if recover() == nil {
@@ -128,8 +128,8 @@ func TestNewRedisCache_NilClientPanics(t *testing.T) {
 	NewRedisCache(nil, time.Minute)
 }
 
-// TestRedisCache_KeysStartWithLake3: every Redis key of Lake's starts with
-// "lake3", the cache's included, whichever Redis it is in.
+// TestRedisCache_KeysStartWithLake3：Lake 的每个 Redis 键都以 "lake3" 开头，
+// 缓存的键也不例外，不管它在哪个 Redis 里。
 func TestRedisCache_KeysStartWithLake3(t *testing.T) {
 	c := &RedisCache{}
 	if got, want := c.cacheKey("oss/snaps", "acme/orders/1_1.snap"), "lake3:c:oss/snaps:acme/orders/1_1.snap"; got != want {

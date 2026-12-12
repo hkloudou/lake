@@ -6,34 +6,32 @@ import (
 	"sync"
 )
 
-// SingleFlight dedupes concurrent calls under the same key — only one
-// invocation of fn runs at a time per key; waiters share its result.
+// SingleFlight 对同一个 key 下的并发调用去重——每个 key 同一时刻只有一次
+// fn 调用在运行；等待者共享它的结果。
 //
-// Every caller is bound by its own context only. A waiter whose context ends
-// stops waiting; and a waiter does not inherit the leader's cancellation: if
-// the shared run failed when the leader's context had ended, a waiter whose
-// own context is still live runs fn itself.
+// 每个调用方只受它自己的 context 约束。context 结束的等待者停止等待；而且
+// 等待者不继承领头者的取消：如果共享的那次运行失败时领头者的 context 已经
+// 结束，那么自己的 context 仍未结束的等待者会自己运行 fn。
 //
-// Whether the leader had given up is asked of its context, not read from the
-// error. A context cancelled with a cause of its own (context.WithCancelCause)
-// comes out of net/http as that cause, which is no context error, and would
-// pass for a failure of the work itself. Running fn once more is what every
-// use here can afford: fn fetches, or computes from what was fetched, and
-// doing that twice leaves what once would have.
+// 领头者是否已经放弃，是去问它的 context，而不是从错误里读出来。一个带着
+// 自己的 cause 被取消的 context（context.WithCancelCause），从 net/http 里
+// 出来时就是那个 cause，它不是 context 错误，会被当成工作本身的失败。再
+// 运行一次 fn，是这里的每种用法都承受得起的：fn 获取数据，或者根据获取到的
+// 数据做计算，做两次留下的结果与做一次相同。
 //
-// If fn does not complete normally (it panics, or exits via runtime.Goexit),
-// the abnormal exit keeps propagating in the leader caller and waiters
-// receive an explicit error. The zero value is ready to use.
+// 如果 fn 没有正常完成（发生 panic，或通过 runtime.Goexit 退出），异常退出
+// 会在领头的调用方里继续传播，等待者则收到一个明确的错误。零值可以直接
+// 使用。
 type SingleFlight[T any] struct {
 	mu    sync.Mutex
 	calls map[string]*call[T]
 }
 
 type call[T any] struct {
-	done chan struct{} // closed once val, err and left are set
+	done chan struct{} // val、err 和 left 都设置好之后关闭
 	val  T
 	err  error
-	left bool // the leader's context had ended when fn returned
+	left bool // fn 返回时领头者的 context 已经结束
 }
 
 func (g *SingleFlight[T]) Do(ctx context.Context, key string, fn func() (T, error)) (T, error) {
@@ -57,19 +55,18 @@ func (g *SingleFlight[T]) Do(ctx context.Context, key string, fn func() (T, erro
 			return zero, ctx.Err()
 		}
 		if running.err != nil && running.left && ctx.Err() == nil {
-			continue // the leader gave up, not this caller
+			continue // 放弃的是领头者，不是这个调用方
 		}
 		return running.val, running.err
 	}
 
-	// Cleanup must run even if fn never returns (panic, or runtime.Goexit —
-	// e.g. a t.Fatalf inside a loader): otherwise the key stays in the map
-	// and every future waiter blocks forever. In both abnormal cases waiters
-	// get an explicit error — NOT (zero, nil), which would be
-	// indistinguishable from a successful call that produced the zero value
-	// (e.g. an empty cache entry). The completed flag, not recover(), detects
-	// this: recover() cannot see a Goexit, and not recovering lets the panic
-	// keep propagating in this (leader) caller unaltered.
+	// 即使 fn 永远不返回（panic，或 runtime.Goexit——例如 loader 里的一次
+	// t.Fatalf），清理也必须执行：否则 key 会留在 map 里，以后的每个等待者
+	// 都会永远阻塞。在这两种异常情况下，等待者得到的是一个明确的错误——而
+	// 不是 (zero, nil)，后者与一次产生了零值的成功调用（例如一个空的缓存
+	// 条目）无法区分。检测这一点靠的是 completed 标志，而不是 recover()：
+	// recover() 看不到 Goexit，而不做 recover 能让 panic 原样在这个（领头的）
+	// 调用方里继续传播。
 	completed := false
 	defer func() {
 		if !completed {

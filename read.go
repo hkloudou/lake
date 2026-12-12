@@ -15,25 +15,22 @@ import (
 	"github.com/hkloudou/lake/v3/storage"
 )
 
-// readData loads the snapshot and the delta bodies in parallel, merges them,
-// and — with a snap target configured and enough new deltas — persists a new
-// snapshot asynchronously.
+// readData 并行加载快照和各个 delta 的 body，把它们合并，并且——在配置了
+// 快照目标、新 delta 又足够多时——异步保存一个新快照。
 func (c *Client) readData(ctx context.Context, list *ListResult) ([]byte, error) {
 	c.emitEvent(list.catalog, "Read", nil)
 	if list.Err != nil {
 		return nil, list.Err
 	}
 
-	// The snapshot and the deltas are fetched at once, and the first fetch
-	// to fail ends the read: fail keeps its error and cancels the others. A
-	// delta that cannot be used is then reported as that, and at once, also
-	// while the snapshot is slow to come.
+	// 快照和 delta 同时获取，第一个失败的获取结束这次读取：fail 留下它的
+	// 错误，并取消其余的获取。这样，无法使用的 delta 就会被如实报告出来，
+	// 而且立刻报告，快照迟迟不来时也一样。
 	//
-	// The error is kept here and not given to the context as its cause. A
-	// fetch may be shared with another read of the catalog (a cache's single
-	// flight), and what cancels it comes out of it as its error: with a
-	// cause, the other read would be handed this read's failure. Cancelled
-	// plainly, the other read sees that this one gave up and fetches itself.
+	// 错误留在这里，不作为 cause 交给 context。一次获取可能与这个 catalog
+	// 的另一次读取共享（缓存的 single flight），而取消的原因会被当作那次
+	// 获取的错误返回：带了 cause，另一次读取拿到的就会是这次读取的失败。
+	// 不带 cause 地取消，另一次读取看到的是这一次放弃了，于是自己去获取。
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var (
@@ -57,17 +54,17 @@ func (c *Client) readData(ctx context.Context, list *ListResult) ([]byte, error)
 		return nil, first
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err // nothing failed, and the caller gave up: not every delta was fetched
+		return nil, err // 没有任何失败，是调用方放弃了：并非每个 delta 都已获取
 	}
 	result, err := merge.Merge(base, list.Entries)
 	if err != nil {
 		return nil, fmt.Errorf("merge catalog %s: %w", list.catalog, err)
 	}
 
-	// Fire-and-forget on a detached context (an aborted Read must not cancel
-	// a snapshot that benefits every later reader), at most one save per
-	// catalog in flight. The goroutine gets a private copy: the caller may
-	// mutate result while the save is still reading.
+	// 在一个脱离的 context 上发出后就不管了（一次中止的 Read 不能取消一个
+	// 让之后每个读取方都受益的快照），每个 catalog 最多有一次保存在进行中。
+	// goroutine 拿到的是一份私有副本：保存还在读的时候，调用方可能会修改
+	// result。
 	if c.snapProvider != "" && len(list.Entries) >= c.snapMinDeltas {
 		if _, busy := c.snapSaving.LoadOrStore(list.catalog, struct{}{}); !busy {
 			last, data := list.Entries[len(list.Entries)-1], append([]byte(nil), result...)
@@ -81,11 +78,10 @@ func (c *Client) readData(ctx context.Context, list *ListResult) ([]byte, error)
 	return result, nil
 }
 
-// fillBodies loads every delta not yet loaded, up to 10 at a time, and
-// returns when the fetches it started are over. One that fails is given to
-// fail the moment it does. fail ends ctx, and no fetch is started once ctx
-// has ended — so a return says nothing about whether every delta was
-// loaded: the caller knows from fail and from ctx.
+// fillBodies 加载每个尚未加载的 delta，同时最多 10 个，在它启动的获取都
+// 结束时返回。哪一个失败了，就在失败的那一刻交给 fail。fail 会结束 ctx，
+// 而 ctx 一旦结束就不再启动任何获取——所以返回本身并不说明是否每个
+// delta 都已加载：调用方从 fail 和 ctx 得知。
 func (c *Client) fillBodies(ctx context.Context, deltas []index.DeltaInfo, fail func(error)) {
 	var (
 		wg  sync.WaitGroup
@@ -96,10 +92,9 @@ func (c *Client) fillBodies(ctx context.Context, deltas []index.DeltaInfo, fail 
 		if len(d.Body) > 0 {
 			continue
 		}
-		// Known and accepted: the slot is waited for before ctx is looked at.
-		// A fetch under way returns as soon as ctx is cancelled, so after a
-		// failure or a cancellation that wait is the time one of them takes
-		// to notice.
+		// 已知并接受：先等空位，再看 ctx。进行中的获取在 ctx 被取消后会马上
+		// 返回，所以在一次失败或一次取消之后，这段等待就是其中一个获取察觉
+		// 到它所花的时间。
 		sem <- struct{}{}
 		if ctx.Err() != nil {
 			break
@@ -114,11 +109,10 @@ func (c *Client) fillBodies(ctx context.Context, deltas []index.DeltaInfo, fail 
 	wg.Wait()
 }
 
-// fetchDelta loads one write from its object: the body, and from the
-// metadata the upload was signed with, the field path and the merge type.
-// An object that is empty or does not carry them is an error in its own
-// words — reads would otherwise refetch it forever, or merge it somewhere it
-// was never meant to go.
+// fetchDelta 从对象加载一次写入：body，以及从上传签名时带上的元数据里
+// 取出的字段路径和合并类型。对象是空的，或者没有带这些元数据，都是一个
+// 有自己措辞的错误——否则读取会永远重新获取它，或者把它合并到它本来
+// 绝不该去的地方。
 func (c *Client) fetchDelta(ctx context.Context, d *index.DeltaInfo) (err error) {
 	defer recovered(d.URI, &err)
 	st, path, err := c.locate(storage.Delta, d.URI)
@@ -151,24 +145,24 @@ func (c *Client) fetchDelta(ctx context.Context, d *index.DeltaInfo) (err error)
 	return nil
 }
 
-// fetchSnap fetches the snapshot at uri.
+// fetchSnap 获取 uri 处的快照。
 func (c *Client) fetchSnap(ctx context.Context, uri string) (data []byte, err error) {
 	defer recovered(uri, &err)
 	st, path, err := c.locate(storage.Snap, uri)
 	if err != nil {
 		return nil, err
 	}
-	// An empty object is no document, and Lake never saves one. Merged as if
-	// it were nothing, the next write would become the whole catalog and be
-	// saved as its snapshot, with all that the lost one held gone for good.
+	// 空对象不是文档，Lake 也从不保存空对象。如果把它当作什么都没有来合并，
+	// 下一次写入就会成为整个 catalog，并被保存为它的快照，丢掉的那个快照里
+	// 有过的一切就永远没了。
 	if data, err = st.Get(ctx, path); err == nil && len(bytes.TrimSpace(data)) == 0 {
 		return nil, fmt.Errorf("snapshot %s is empty", uri)
 	}
 	return data, err
 }
 
-// locate resolves provider://bucket/path through the Resolver: the storage
-// it names, and the object's path in it.
+// locate 通过 Resolver 解析 provider://bucket/path：它指向的存储，以及
+// 对象在其中的路径。
 func (c *Client) locate(kind storage.Kind, uri string) (storage.Storage, string, error) {
 	provider, bucket, path, err := objkey.ParseURI(uri)
 	if err != nil {
@@ -178,10 +172,9 @@ func (c *Client) locate(kind storage.Kind, uri string) (storage.Storage, string,
 	return st, path, err
 }
 
-// recovered, deferred by a fetch, turns a panic in the Resolver or the
-// backend into the fetch's error. Fetches run on goroutines readData
-// started, where the caller's own recover cannot reach them, and a panic
-// there would end the process.
+// recovered 由一次获取用 defer 调用，把 Resolver 或后端里的 panic 变成
+// 这次获取的错误。获取运行在 readData 启动的 goroutine 上，调用方自己的
+// recover 够不着它们，那里的 panic 会让进程结束。
 func recovered(uri string, err *error) {
 	if r := recover(); r != nil {
 		*err = fmt.Errorf("storage panicked fetching %s: %v", uri, r)

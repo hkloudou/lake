@@ -12,12 +12,11 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// TestARecordThatIsNotAURIFailsTheRead: a snapshot record is a URI. One that
-// is not — the [tsSeq, uri] array an earlier version stored, say — makes
-// the read of its catalog fail with an error that names it. It is not taken
-// for "no snapshot", which would replay a log that may have been trimmed,
-// and nothing replaces it: a snapshot is saved only after a read succeeded.
-// Removing the record is the repair.
+// TestARecordThatIsNotAURIFailsTheRead：快照记录是一个 URI。不是 URI 的
+// 记录——比如早期版本存的 [tsSeq, uri] 数组——会让它所在 catalog 的读取
+// 失败，错误里会指明这条记录。它不会被当作“没有快照”，那样会重放一份可能
+// 已被修剪的日志；也没有东西会替换它：快照只在一次读取成功之后才保存。
+// 修复办法就是移除这条记录。
 func TestARecordThatIsNotAURIFailsTheRead(t *testing.T) {
 	rdb, prefix := indexTestRedis(t)
 	x := New(rdb, prefix)
@@ -46,11 +45,10 @@ func TestARecordThatIsNotAURIFailsTheRead(t *testing.T) {
 	}
 }
 
-// TestIterateSnapsBatchBackup is the headline use-case test: IterateSnaps
-// yields every catalog's live snapshot — and only the live one of a catalog
-// that has several — so backup tooling can enumerate the full set of live
-// snap objects without listing a bucket. Catalog names with "/" come back
-// whole.
+// TestIterateSnapsBatchBackup 是对最主要用例的测试：IterateSnaps 交出每个
+// catalog 的当前快照——有多个快照的 catalog 只交出当前的那个——这样备份
+// 工具不必列出 bucket 就能枚举全部当前快照对象。带 "/" 的 catalog 名会
+// 完整地返回。
 func TestIterateSnapsBatchBackup(t *testing.T) {
 	rdb, prefix := indexTestRedis(t)
 	x := New(rdb, prefix)
@@ -68,7 +66,7 @@ func TestIterateSnapsBatchBackup(t *testing.T) {
 			record(t, x, catalog, s, snapURI(catalog, s))
 		}
 	}
-	// Other keys of the same catalogs are not snapshots.
+	// 同一批 catalog 的其他键不是快照。
 	write(t, x, "users", 1)
 
 	all := make(map[string]SnapInfo)
@@ -93,7 +91,7 @@ func TestIterateSnapsBatchBackup(t *testing.T) {
 	}
 }
 
-// TestListOfACatalogThatHasNothing covers the "no snapshot, no write" path.
+// TestListOfACatalogThatHasNothing 覆盖“没有快照、没有写入”的路径。
 func TestListOfACatalogThatHasNothing(t *testing.T) {
 	rdb, prefix := indexTestRedis(t)
 	x := New(rdb, prefix)
@@ -103,9 +101,9 @@ func TestListOfACatalogThatHasNothing(t *testing.T) {
 	}
 }
 
-// TestIterateSnapsEarlyStop confirms IterateSnaps honours fn returning
-// false (caller stops iteration mid-stream) without going through every
-// catalog — the property backup tools rely on for budgeted scans.
+// TestIterateSnapsEarlyStop 确认 IterateSnaps 遵从 fn 返回的 false（调用方
+// 中途停止迭代），不会走完每个 catalog——备份工具做有预算的扫描时依赖的
+// 正是这一性质。
 func TestIterateSnapsEarlyStop(t *testing.T) {
 	rdb, prefix := indexTestRedis(t)
 	x := New(rdb, prefix)
@@ -120,7 +118,7 @@ func TestIterateSnapsEarlyStop(t *testing.T) {
 	var seen int
 	err := x.IterateSnaps(ctx, func(string, SnapInfo) bool {
 		seen++
-		return seen < 3 // request stop after the 3rd item
+		return seen < 3 // 第 3 项之后要求停止
 	})
 	if err != nil {
 		t.Fatalf("IterateSnaps: %v", err)
@@ -130,8 +128,7 @@ func TestIterateSnapsEarlyStop(t *testing.T) {
 	}
 }
 
-// TestWindowSeconds: a window is kept in whole seconds and is never shorter
-// than the one asked for.
+// TestWindowSeconds：窗口按整秒保留，并且绝不比所要求的短。
 func TestWindowSeconds(t *testing.T) {
 	for window, want := range map[time.Duration]int64{
 		time.Second:                                1,
@@ -151,9 +148,9 @@ func TestWindowSeconds(t *testing.T) {
 	}
 }
 
-// TestIterateSnapsStopsWhenItsContextIsDone: once the context is done the
-// walk ends with its error, and fn is not called for the catalogs that are
-// left in the batch — where each call would only fail the same way.
+// TestIterateSnapsStopsWhenItsContextIsDone：context 一旦结束，遍历就以它的
+// 错误结束，而且不会再为这一批里剩下的 catalog 调用 fn——那里的每次调用都
+// 只会以同样的方式失败。
 func TestIterateSnapsStopsWhenItsContextIsDone(t *testing.T) {
 	rdb, prefix := indexTestRedis(t)
 	x := New(rdb, prefix)

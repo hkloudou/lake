@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-// age makes a cache file look as if it had been written d ago.
+// age 让一个缓存文件看起来像是在 d 之前写入的。
 func age(t *testing.T, name string, d time.Duration) {
 	t.Helper()
 	old := time.Now().Add(-d)
@@ -23,7 +23,7 @@ func age(t *testing.T, name string, d time.Duration) {
 	}
 }
 
-// files lists the names in a cache directory, sorted.
+// files 列出一个缓存目录里的名字，已排序。
 func files(t *testing.T, dir string) []string {
 	t.Helper()
 	entries, err := os.ReadDir(dir)
@@ -37,8 +37,8 @@ func files(t *testing.T, dir string) []string {
 	return names
 }
 
-// TestCache_ReadThroughThenHit: a miss runs the loader once and stores the
-// bytes at root/namespace/key; after that the loader is not needed.
+// TestCache_ReadThroughThenHit：一次未命中运行 loader 一次，并把字节存到
+// root/namespace/key；此后不再需要 loader。
 func TestCache_ReadThroughThenHit(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
 	c := NewCache(root, time.Hour)
@@ -48,9 +48,8 @@ func TestCache_ReadThroughThenHit(t *testing.T) {
 	if got, err := c.Take(ctx, "oss/snaps", "users/1_1.snap", load); err != nil || string(got) != `{"a":1}` {
 		t.Fatalf("first Take = %q, %v", got, err)
 	}
-	// The content as it is, then four bytes: the CRC-32C of the entry's
-	// name, a zero byte and the content (0x24144a81, computed apart from
-	// this code).
+	// 先是内容原样，然后是四个字节：对条目名、一个零字节和内容计算的 CRC-32C
+	// （0x24144a81，是脱离这段代码另行算出的）。
 	onDisk := filepath.Join(root, "oss", "snaps", "users", "1_1.snap")
 	want := append([]byte(`{"a":1}`), 0x24, 0x14, 0x4a, 0x81)
 	if data, err := os.ReadFile(onDisk); err != nil || !bytes.Equal(data, want) {
@@ -64,9 +63,9 @@ func TestCache_ReadThroughThenHit(t *testing.T) {
 	}
 }
 
-// TestCache_AnOldEntryIsStillServed: a snapshot does not go stale with age.
-// One cached long ago is the catalog's current snapshot until a newer one is
-// saved, so it is served without asking the bucket.
+// TestCache_AnOldEntryIsStillServed：快照不会因年龄而过时。很久以前
+// 缓存的快照，在保存更新的快照之前一直是该 catalog 的当前快照，所以不问
+// bucket 就提供它。
 func TestCache_AnOldEntryIsStillServed(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
 	c := NewCache(root, time.Hour)
@@ -80,11 +79,9 @@ func TestCache_AnOldEntryIsStillServed(t *testing.T) {
 	}
 }
 
-// TestCache_KeepsAWindowBeforeTheNewestSnapshot: a directory keeps the
-// snapshots whose stop lies within the window before its newest one's, every
-// one of them, and drops the ones from before. The stop is read from the
-// file name, not from when the file was written. Whatever is not a snapshot
-// of that directory stays where it is.
+// TestCache_KeepsAWindowBeforeTheNewestSnapshot：一个目录保留截止点落在其最新
+// 快照的截止点往前一个窗口之内的快照，一个不落，并丢掉更早的那些。截止点
+// 从文件名读出，而不是取文件写入的时间。凡不是该目录快照的东西都留在原处。
 func TestCache_KeepsAWindowBeforeTheNewestSnapshot(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
 	c := NewCache(root, 2*time.Second)
@@ -96,8 +93,7 @@ func TestCache_KeepsAWindowBeforeTheNewestSnapshot(t *testing.T) {
 		}
 	}
 
-	// Three snapshots within one second and one in the next: all inside the
-	// two seconds before the newest.
+	// 同一秒内的三个快照，加上下一秒的一个：全都在最新快照之前的两秒之内。
 	for _, key := range []string{"users/1700000000_12.snap", "users/1700000000_5.snap", "users/1700000001_1.snap", "users/1700000000_7.snap"} {
 		set(key)
 	}
@@ -106,17 +102,17 @@ func TestCache_KeepsAWindowBeforeTheNewestSnapshot(t *testing.T) {
 		t.Fatalf("snapshots within the window: %v, want all of %v", got, want)
 	}
 
-	// The newest moves two seconds on: second 1700000000 is now before the
-	// window and goes, all three files of it.
+	// 最新快照往后移了两秒：第 1700000000 秒现在早于窗口，于是它的三个文件
+	// 全部被删掉。
 	set("users/1700000003_1.snap")
 	if got, want := files(t, dir), []string{"1700000001_1.snap", "1700000003_1.snap"}; !slices.Equal(got, want) {
 		t.Fatalf("after the newest moved on: %v, want %v", got, want)
 	}
 
-	// Not snapshots of this directory: a delta, and a catalog below.
+	// 不是这个目录的快照：一个 delta，以及一个下级 catalog。
 	set("users/0123456789abcdef0123456789abcdef.dat")
 	set("users/orders/1_1.snap")
-	// A snapshot from before the window is not taken in.
+	// 早于窗口的快照不被收进来。
 	set("users/1700000000_9.snap")
 	want = []string{"0123456789abcdef0123456789abcdef.dat", "1700000001_1.snap", "1700000003_1.snap", "orders"}
 	if got := files(t, dir); !slices.Equal(got, want) {
@@ -127,10 +123,9 @@ func TestCache_KeepsAWindowBeforeTheNewestSnapshot(t *testing.T) {
 	}
 }
 
-// TestCache_ASnapshotFromBeforeTheWindowIsNotStored: a reader that still
-// holds a pointer from long ago gets its snapshot from the bucket, and the
-// cache does not take it in. One from inside the window is stored like any
-// other, older than the newest or not.
+// TestCache_ASnapshotFromBeforeTheWindowIsNotStored：仍然拿着很久以前的指针的
+// 读取方从 bucket 取得它的快照，缓存不把它收进来。窗口之内的快照则和其他任何
+// 快照一样存入，不管它是否比最新的旧。
 func TestCache_ASnapshotFromBeforeTheWindowIsNotStored(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
 	c := NewCache(root, time.Second)
@@ -157,8 +152,8 @@ func TestCache_ASnapshotFromBeforeTheWindowIsNotStored(t *testing.T) {
 	}
 }
 
-// TestCache_AWindowBelowASecondMeansTheDefault: zero, and a bare number
-// passed where a duration belongs, both mean five minutes.
+// TestCache_AWindowBelowASecondMeansTheDefault：零，以及在该传时长的地方
+// 传入的一个裸数字，都表示五分钟。
 func TestCache_AWindowBelowASecondMeansTheDefault(t *testing.T) {
 	for _, window := range []time.Duration{0, 2, -time.Minute} {
 		root, ctx := t.TempDir(), context.Background()
@@ -175,11 +170,10 @@ func TestCache_AWindowBelowASecondMeansTheDefault(t *testing.T) {
 	}
 }
 
-// TestCache_AFileStillBeingReadIsNotSwept: Sweep goes by a file's
-// modification time, and a hit on a file that has not been touched for more
-// than an hour sets that time to now. So of two snapshots cached equally
-// long ago, the one that is still read stays and the other goes. A hit on a
-// recent file writes nothing.
+// TestCache_AFileStillBeingReadIsNotSwept：Sweep 依据文件的修改时间，
+// 而命中一个超过一小时没被动过的文件会把这个时间设为现在。所以两个
+// 在同样久之前缓存的快照，仍在被读取的那个留下，另一个被删掉。命中一个
+// 新近的文件不写入任何东西。
 func TestCache_AFileStillBeingReadIsNotSwept(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
 	c := NewCache(root, time.Hour)
@@ -221,9 +215,9 @@ func TestCache_AFileStillBeingReadIsNotSwept(t *testing.T) {
 	}
 }
 
-// TestCache_TrimsEvenWhenTheWriteFails: the trimming comes before the write,
-// so a directory that cannot take the new entry — a full disk — still loses
-// the snapshots from before the window, which is what makes room again.
+// TestCache_TrimsEvenWhenTheWriteFails：修剪在写入之前，所以一个存不进
+// 新条目的目录（磁盘写满）仍然会失去早于窗口的快照，而这正是重新腾出
+// 空间的办法。
 func TestCache_TrimsEvenWhenTheWriteFails(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
 	c := NewCache(root, time.Second)
@@ -231,7 +225,7 @@ func TestCache_TrimsEvenWhenTheWriteFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := filepath.Join(root, "ns", "users")
-	// A directory sits where the new entry's file should go: the write fails.
+	// 新条目的文件该放的位置上有一个目录：写入失败。
 	if err := os.Mkdir(filepath.Join(dir, "5_1.snap"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -243,10 +237,9 @@ func TestCache_TrimsEvenWhenTheWriteFails(t *testing.T) {
 	}
 }
 
-// TestCache_Sweep: a sweep reaches every directory, the ones nothing is
-// written to any more included. It deletes what was written longer ago than
-// the given age, keeps the rest, and reports what it removed and how many
-// bytes remain.
+// TestCache_Sweep：一次清扫够得到每个目录，包括再也没有东西写入的那些。
+// 它删除写入至今已超过给定年龄的东西，保留其余的，并报告它删除了什么、
+// 还剩多少字节。
 func TestCache_Sweep(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
 	c := NewCache(root, time.Hour)
@@ -289,8 +282,8 @@ func TestCache_Sweep(t *testing.T) {
 	}
 }
 
-// TestCache_SweepEdges: without an age a sweep only measures; a cache that
-// was never written to is empty, not an error; a cancelled context stops it.
+// TestCache_SweepEdges：不给年龄时，一次清扫只做测量；从未被写入过的缓存
+// 是空的，不是错误；被取消的 context 会让它停下。
 func TestCache_SweepEdges(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
 
@@ -320,9 +313,9 @@ func TestCache_SweepEdges(t *testing.T) {
 	}
 }
 
-// TestCache_SweepCountsWhatItCouldNotRemove: a file that is old enough and
-// cannot be removed, here because its directory is read-only, still takes
-// its space, so it is in the bytes that remain and not among the removed.
+// TestCache_SweepCountsWhatItCouldNotRemove：一个足够旧却删不掉的文件（这里
+// 是因为它的目录只读）仍然占着它的空间，所以它算在剩下的字节里，而不算
+// 在已删除的里面。
 func TestCache_SweepCountsWhatItCouldNotRemove(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
 	c := NewCache(root, time.Hour)
@@ -353,8 +346,8 @@ func TestCache_SweepCountsWhatItCouldNotRemove(t *testing.T) {
 	}
 }
 
-// TestCache_LoaderErrorIsNotStored: a failed load is returned and leaves no
-// entry behind.
+// TestCache_LoaderErrorIsNotStored：加载失败时返回这个失败，并且
+// 不留下任何条目。
 func TestCache_LoaderErrorIsNotStored(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
 	sentinel := errors.New("bucket unavailable")
@@ -366,8 +359,8 @@ func TestCache_LoaderErrorIsNotStored(t *testing.T) {
 	}
 }
 
-// TestCache_ConcurrentMissSharesTheLoad: callers that miss the same entry
-// while it is being loaded wait for that load instead of starting their own.
+// TestCache_ConcurrentMissSharesTheLoad：在同一个条目正在加载时未命中它的
+// 调用方，等待那次加载，而不是各自发起一次。
 func TestCache_ConcurrentMissSharesTheLoad(t *testing.T) {
 	ctx := context.Background()
 	c := NewCache(t.TempDir(), time.Hour)
@@ -389,19 +382,17 @@ func TestCache_ConcurrentMissSharesTheLoad(t *testing.T) {
 		})
 	}
 	<-entered
-	time.Sleep(20 * time.Millisecond) // let the others reach the wait
+	time.Sleep(20 * time.Millisecond) // 让其他调用方走到等待处
 	close(release)
 	wg.Wait()
-	// A caller scheduled only after the load had finished finds the file. One
-	// that missed and then started after the flight ended loads again; eight
-	// loads would mean nothing was shared.
+	// 在加载完成之后才被调度到的调用方会找到文件。未命中之后、又在 flight
+	// 结束之后才开始的调用方会再加载一次；八次加载则说明什么都没有共享。
 	if n := loads.Load(); n > 2 {
 		t.Fatalf("loader ran %d times for one entry", n)
 	}
 }
 
-// TestCache_RefusesPathsOutsideTheRoot: neither part of an entry's name may
-// leave the cache directory.
+// TestCache_RefusesPathsOutsideTheRoot：条目名的两个部分都不得离开缓存目录。
 func TestCache_RefusesPathsOutsideTheRoot(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
 	c := NewCache(root, time.Hour)
@@ -424,16 +415,15 @@ func TestCache_RefusesPathsOutsideTheRoot(t *testing.T) {
 	}
 }
 
-// TestCache_DeletesBesideReadersAreOnlyMisses: files vanish under the
-// readers' feet — newer snapshots keep arriving and push the older ones out,
-// and a sweep running in a loop deletes whatever it finds — yet every Take
-// returns the whole, right bytes and no error. A deleted file is a miss,
-// never a conflict.
+// TestCache_DeletesBesideReadersAreOnlyMisses：文件在读取方眼皮底下消失：
+// 更新的快照不断到来，把较旧的挤出去，一个循环运行的清扫找到什么就删什么；
+// 然而每次 Take 都返回完整、正确的字节，没有错误。被删除的文件是一次未命中，
+// 绝不是冲突。
 func TestCache_DeletesBesideReadersAreOnlyMisses(t *testing.T) {
 	ctx := context.Background()
 	c := NewCache(t.TempDir(), time.Second)
 	keys := []string{"a/1_1.snap", "a/2_1.snap", "a/3_1.snap", "a/4_1.snap", "b/1_1.snap", "b/c/1_1.snap"}
-	body := func(key string) []byte { return bytes.Repeat([]byte(key+"|"), 4096) } // ~50 KB each
+	body := func(key string) []byte { return bytes.Repeat([]byte(key+"|"), 4096) } // 每个约 50 KB
 
 	var (
 		wg      sync.WaitGroup
@@ -481,23 +471,22 @@ func TestCache_DeletesBesideReadersAreOnlyMisses(t *testing.T) {
 	t.Logf("%d reads beside %d sweep deletions", takes.Load(), removed.Load())
 }
 
-// TestCache_AFileThatDoesNotCheckOutIsAMiss: a cache must never answer with
-// the wrong bytes. A file cut short, damaged, emptied or written in another
-// format is treated like a missing one: the loader answers, and the file is
-// whole again afterwards.
+// TestCache_AFileThatDoesNotCheckOutIsAMiss：缓存绝不能用错误的字节来回答。
+// 被截短、被损坏、被清空或以另一种格式写入的文件，都当作缺失的文件处理：
+// 由 loader 来回答，之后文件又是完整的了。
 func TestCache_AFileThatDoesNotCheckOutIsAMiss(t *testing.T) {
 	const body = `{"name":"Alice","orders":[1,2,3]}`
 	for name, damage := range map[string]func([]byte) []byte{
 		"cut short":         func(b []byte) []byte { return b[:len(b)-3] },
-		"cut at a boundary": func(b []byte) []byte { return b[:len(b)-4] }, // the content without its checksum
+		"cut at a boundary": func(b []byte) []byte { return b[:len(b)-4] }, // 不带校验和的内容
 		"one byte changed":  func(b []byte) []byte { b[len(b)-9] ^= 0x01; return b },
 		"empty":             func([]byte) []byte { return nil },
 		"checksum only":     func(b []byte) []byte { return b[len(b)-4:] },
 		"a byte appended":   func(b []byte) []byte { return append(b, '}') },
 		"zeros appended":    func(b []byte) []byte { return append(b, 0, 0, 0, 0) },
 		"checksum replaced": func(b []byte) []byte { copy(b[len(b)-4:], []byte{0, 0, 0, 0}); return b },
-		// What a crash can leave when the size was recorded but not the data:
-		// the right length, with zeros where the end should be.
+		// 大小已记录而数据还没记录时，崩溃可能留下的样子：长度正确，但本该是
+		// 结尾的地方是零。
 		"end zero-filled": func(b []byte) []byte { clear(b[len(b)-12:]); return b },
 		"another layout":  func(b []byte) []byte { return append([]byte{0, 0, 0, 33, 1, 2, 3, 4}, b[:len(b)-4]...) },
 	} {
@@ -529,12 +518,11 @@ func TestCache_AFileThatDoesNotCheckOutIsAMiss(t *testing.T) {
 	}
 }
 
-// TestCache_NamesThatDifferOnlyInCaseNeverShareContent: catalog names are
-// case-sensitive. On a filesystem that is not, "Users" and "users" are one
-// directory and their snapshots one file — and still neither catalog is
-// ever given the other's snapshot, because a file names the entry it holds.
-// On a case-sensitive filesystem the two simply have files of their own;
-// the test holds on both.
+// TestCache_NamesThatDifferOnlyInCaseNeverShareContent：catalog 名区分
+// 大小写。在不区分大小写的文件系统上，"Users" 和 "users" 是同一个目录，它们的
+// 快照是同一个文件；即便如此，两个 catalog 谁也不会拿到对方的快照，因为文件
+// 写明了它所存的条目。在区分大小写的文件系统上，两者只是各有各的文件；这个
+// 测试在两种文件系统上都成立。
 func TestCache_NamesThatDifferOnlyInCaseNeverShareContent(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
 	c := NewCache(root, time.Hour)

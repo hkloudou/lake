@@ -2,32 +2,29 @@ package index
 
 import "github.com/redis/go-redis/v9"
 
-// The index steps that must see and change several keys at once are Lua
-// scripts, dispatched by go-redis's Script.Run (EVALSHA with EVAL fallback
-// on a cold script cache).
+// 索引里必须同时查看并修改多个键的步骤都是 Lua 脚本，由 go-redis 的
+// Script.Run 分发（用 EVALSHA，脚本缓存是冷的时回退到 EVAL）。
 
-// notifyScript commits a write: it allocates a TimeSeqID and appends the
-// delta's entry — its URI, at that score — in one step.
+// notifyScript 提交一次写入：它在一步之内分配一个 TimeSeqID，并追加这个
+// delta 的条目——它的 URI，放在那个 score 上。
 //
-// A handle is committed once. The member is the URI and nothing else, so
-// notifying a handle again finds it in the log and returns the tsSeq it has.
-// Handles travel through clients that retry on timeouts; appending again
-// would give the retried body a NEWER tsSeq than the writes that landed in
-// between and silently overwrite them. This holds for as long as the entry
-// is in the log; a handle notified after its entry was removed (RemoveDelta,
-// Collect, DeleteCatalog) is committed as a new write.
+// 一个 handle 只提交一次。member 就是 URI，别无其他，所以再次 notify 一个
+// handle 时会在日志里找到它，并返回它已有的 tsSeq。handle 会经过那些超时
+// 就重试的客户端；再追加一次，会让重试的 body 得到一个比这期间落地的那些
+// 写入还要新的 tsSeq，并悄无声息地覆盖它们。只要条目还在日志里，这一点就
+// 成立；如果 handle 在它的条目被移除（RemoveDelta、Collect、DeleteCatalog）
+// 之后才被 notify，它会作为一次新的写入提交。
 //
-// Allocation is monotonic per catalog: the issued (ts, seq) is floored by the
-// allocator key (last issued pair), the snap stop and the newest delta, so a
-// backwards Redis clock (NTP step, failover) can never mint a duplicate or a
-// write that sorts at-or-below the snapshot bound, which reads would skip.
-// When the 999,999 seq budget of a second is exhausted allocation spills
-// into the next second.
+// 分配在每个 catalog 内是单调的：签发的 (ts, seq) 以分配器键（上次签发的
+// 那一对）、快照的截止点和最新的 delta 为下限，所以 Redis 时钟回拨（NTP
+// 跳变、故障切换）绝不会造出重复的一对，也绝不会造出排在快照边界上或其下
+// 的写入——那样的写入会被读取跳过。一秒内 999,999 个 seq 的额度用完时，
+// 分配会溢出到下一秒。
 //
-// KEYS[1] = delta zset, KEYS[2] = snap zset, KEYS[3] = allocator key;
-// ARGV[1] = uri. Returns {ts, seq}.
+// KEYS[1] = delta zset，KEYS[2] = 快照 zset，KEYS[3] = 分配器键；
+// ARGV[1] = uri。返回 {ts, seq}。
 const notifyScript = `
--- The Lua mirror of TimeSeqIDOfScore.
+-- TimeSeqIDOfScore 的 Lua 版本。
 local function tsseq_of_score(s)
   local score = tonumber(s)
   local ts = math.floor(score)
@@ -71,20 +68,19 @@ if ts > 8589934591 then
 end
 redis.call("SET", allocKey, ts .. "_" .. seq, "EX", 604800)
 
--- The score MUST stay bit-identical to TimeSeqID.Score(): the read path
--- takes the tsSeq back out of it.
+-- score 必须与 TimeSeqID.Score() 逐位相同：读取路径要从它里面把 tsSeq
+-- 取回来。
 redis.call("ZADD", zsetKey, ts + (seq / 1000000.0), member)
 return {ts, seq}
 `
 
-// listScript reads the live snapshot and the deltas past it in ONE atomic
-// step: a Collect trimming absorbed entries could otherwise pair a non-atomic
-// read's old snapshot with an already trimmed log. The live snapshot is the
-// member of the snap zset with the highest score.
-// KEYS[1] = snap zset, KEYS[2] = delta zset.
-// Returns {snapURI|false, snapScore|false, [member, score, ...]}; the snap's
-// score goes from one reply into the next range as the string Redis gave, so
-// no Lua number formatting touches it.
+// listScript 在同一个原子步骤里读取当前快照和它之后的 delta：否则，一次
+// 正在修剪已被吸收条目的 Collect，可能让一次非原子读取的旧快照配上一份
+// 已经修剪过的日志。当前快照是快照 zset 里 score 最高的 member。
+// KEYS[1] = 快照 zset，KEYS[2] = delta zset。
+// 返回 {snapURI|false, snapScore|false, [member, score, ...]}；快照的 score
+// 以 Redis 给出的字符串原样从一次回复进入下一次的范围查询，所以 Lua 的数字
+// 格式化不会碰到它。
 const listScript = `
 local top = redis.call("ZREVRANGE", KEYS[1], 0, 0, "WITHSCORES")
 local min = "-inf"
@@ -94,36 +90,33 @@ end
 return {top[1] or false, top[2] or false, redis.call("ZRANGEBYSCORE", KEYS[2], min, "+inf", "WITHSCORES")}
 `
 
-// deadScript reads the live snapshot and one page of what the catalog no
-// longer needs, in ONE atomic step: the members of one of its zsets — the
-// delta log, or the snapshots — that lie before the line.
+// deadScript 在同一个原子步骤里读取当前快照和 catalog 不再需要的东西中的
+// 一页：它的某一个 zset——delta 日志，或者快照——里位于切割线之前的
+// member。
 //
-// Every snapshot is a line that is safe to cut at: it holds every write up
-// to its stop, so nothing before it is needed to read the catalog. The line
-// chosen is the last one that leaves enough behind it:
+// 每个快照都是一条可以安全下刀的线：它包含直到它的截止点为止的每一次
+// 写入，所以读取 catalog 用不到它之前的任何东西。选中的切割线是身后还留得
+// 够的最后一条：
 //
-//   - the newest keep stops stay, so it is the keep-th newest stop or an
-//     older one. Stops are counted, not records: two snapshots that stop at
-//     the same write — saved by two processes to two places — are one
-//     snapshot twice, and count once;
-//   - nothing from inside the window goes, so it is a snapshot that stops
-//     before the window begins: before now less the window, by the clock of
-//     Redis, which is the clock every tsSeq comes from.
+//   - 最新的 keep 个截止点留下，所以它是第 keep 新的截止点，或者更旧的
+//     一个。数的是截止点，不是记录：两个快照截止于同一次写入——由两个进程
+//     存到两个地方——是同一个快照存了两遍，只算一次；
+//   - 窗口之内的东西一个都不删，所以它是一个在窗口开始之前就截止的快照：
+//     早于现在减去窗口的时刻，以 Redis 的时钟为准，每个 tsSeq 也都出自这个
+//     时钟。
 //
-// Dead is what scores below the line's own score, so the comparison is by
-// tsSeq, not by second. The line's snapshot stays, and with it every delta
-// after it: each kept snapshot can still be brought up to date. A catalog
-// with fewer stops than keep — however large keep is — or with none from
-// before the window, has nothing dead. Reading the snapshots and the page
-// together is what makes this true of every entry returned, whatever
-// happens to the catalog a moment later; and the line only ever moves
-// forward.
-// KEYS[1] = snap zset, KEYS[2] = the zset to page; ARGV[1] = keep,
-// ARGV[2] = window seconds, ARGV[3] = lower score bound ("-inf", or "(score"
-// to resume after a page), ARGV[4] = page size.
-// Returns {liveSnapURI|false, liveSnapScore|false, lineScore|false,
-// [member, score, ...]}; the line's score is the string Redis gave, so no
-// Lua number formatting touches it.
+// 已失效的，是 score 低于切割线自身 score 的东西，所以比较按 tsSeq 进行，
+// 不是按秒。切割线上的那个快照留下，它之后的每个 delta 也随之留下：每个
+// 保留下来的快照都仍然能追到最新。截止点少于 keep 个的 catalog——不论
+// keep 有多大——或者没有任何截止点早于窗口的 catalog，没有已失效的东西。
+// 正因为快照和这一页是一起读出的，返回的每个条目才都满足这一点，不管片刻
+// 之后 catalog 发生什么；而且切割线只会向前移动。
+// KEYS[1] = 快照 zset，KEYS[2] = 要分页的 zset；ARGV[1] = keep，
+// ARGV[2] = 窗口的秒数，ARGV[3] = score 下界（"-inf"，或者用 "(score" 从
+// 一页之后继续），ARGV[4] = 页大小。
+// 返回 {liveSnapURI|false, liveSnapScore|false, lineScore|false,
+// [member, score, ...]}；切割线的 score 是 Redis 给出的字符串，所以 Lua 的
+// 数字格式化不会碰到它。
 const deadScript = `
 local function below(score)
   return redis.call("ZREVRANGEBYSCORE", KEYS[1], "(" .. score, "-inf", "WITHSCORES", "LIMIT", 0, 1)[2]
@@ -136,7 +129,7 @@ end
 local keep = tonumber(ARGV[1])
 local line = false
 if redis.call("ZCARD", KEYS[1]) >= keep then
-  -- the keep-th newest stop: step down from the live one, a stop at a time
+  -- 第 keep 新的截止点：从当前快照往下走，一次一个截止点
   local stop = live[2]
   for _ = 2, keep do
     stop = below(stop)
@@ -159,23 +152,22 @@ return {live[1], live[2], line, redis.call("ZRANGEBYSCORE", KEYS[2], ARGV[3], "(
   "WITHSCORES", "LIMIT", 0, tonumber(ARGV[4]))}
 `
 
-// addSnapScript records a snapshot in the catalog's snap zset — its URI as
-// the member, its stop as the score — if the delta it stops at is still in
-// the catalog's log.
+// addSnapScript 把一个快照记录进 catalog 的快照 zset——它的 URI 作为
+// member，它的截止点作为 score——前提是它截止的那个 delta 还在 catalog 的
+// 日志里。
 //
-// A snapshot is saved some time after the read that computed it. If the
-// catalog was deleted meanwhile, or the write the snapshot stops at was
-// removed, that delta is gone and the snapshot must not come back: recorded,
-// it would be read as the catalog's content. A catalog written again after a
-// delete has no entry at the old stop either, because the allocator never
-// issues a tsSeq twice.
+// 快照是在算出它的那次读取之后过一段时间才保存的。如果 catalog 在这期间被
+// 删除，或者快照截止的那次写入被移除，那个 delta 就不在了，这个快照也绝不能
+// 再回来：一旦被记录，它就会被当作 catalog 的内容读出来。删除之后重新写入
+// 的 catalog 在旧的截止点上也没有条目，因为分配器从不把一个 tsSeq 签发
+// 两次。
 //
-// The live snapshot is whichever record scores highest, so a save that lands
-// late with an older stop is recorded and never read. The score is the
-// stop's TimeSeqID.Score, the same double notifyScript gave the delta it
-// stops at, so the two score bit-identically.
-// KEYS[1] = snap zset, KEYS[2] = delta zset; ARGV[1] = uri, ARGV[2] = the
-// stop's score. Returns 1 if recorded.
+// 当前快照是 score 最高的那条记录，所以一次落地得晚、截止点更旧的保存会被
+// 记录，但永远不会被读到。这个 score 是截止点的 TimeSeqID.Score，也就是
+// notifyScript 给它截止的那个 delta 的同一个 double，所以两者的 score 逐位
+// 相同。
+// KEYS[1] = 快照 zset，KEYS[2] = delta zset；ARGV[1] = uri，ARGV[2] = 截止点
+// 的 score。已记录则返回 1。
 const addSnapScript = `
 if redis.call("ZCOUNT", KEYS[2], ARGV[2], ARGV[2]) == 0 then
   return 0

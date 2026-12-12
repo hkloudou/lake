@@ -10,16 +10,16 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// SnapInfo records that a catalog has been snapshotted up to StopTsSeq; the
-// snapshot object lives at URI (provider://bucket/path).
+// SnapInfo 记录一个 catalog 已经做了截至 StopTsSeq 的快照；快照对象位于
+// URI（provider://bucket/path）。
 type SnapInfo struct {
 	StopTsSeq TimeSeqID
 	URI       string
 }
 
-// DeltaInfo is one write of a catalog. The index holds its order and where
-// its object is: TsSeq and URI. What the write does — Path, MergeType, Body —
-// is in the object, and is filled in when a read fetches it.
+// DeltaInfo 是 catalog 的一次写入。索引保存它的顺序和它的对象在哪里：
+// TsSeq 和 URI。这次写入做什么——Path、MergeType、Body——在对象里，由读取
+// 获取对象时填入。
 type DeltaInfo struct {
 	TsSeq TimeSeqID
 	URI   string
@@ -29,15 +29,14 @@ type DeltaInfo struct {
 	Body      []byte
 }
 
-// Listing is one atomic observation of a catalog: the live snapshot and the
-// deltas past it.
+// Listing 是对一个 catalog 的一次原子观察：当前快照和它之后的 delta。
 type Listing struct {
 	Snap   *SnapInfo
 	Deltas []DeltaInfo
 	Err    error
 }
 
-// List reads the catalog in one atomic Lua call (see listScript).
+// List 在一次原子的 Lua 调用里读取 catalog（见 listScript）。
 func (x *Index) List(ctx context.Context, catalog string) Listing {
 	return parseListing(luaList.Run(ctx, x.rdb, x.listKeys(catalog)))
 }
@@ -46,11 +45,10 @@ func (x *Index) listKeys(catalog string) []string {
 	return []string{x.snapKey(catalog), x.deltaKey(catalog)}
 }
 
-// BatchList runs listScript for many catalogs in one pipelined round-trip.
-// Each catalog's observation is atomic on the server; no cross-catalog
-// consistency is promised. Pipelined commands cannot fall back to EVAL on a
-// cold script cache the way Script.Run does, so catalogs that hit NOSCRIPT
-// are re-run with the full body.
+// BatchList 在一次 pipeline 往返里为多个 catalog 运行 listScript。每个
+// catalog 的观察在服务器上是原子的；不承诺跨 catalog 的一致性。pipeline 里的
+// 命令不能像 Script.Run 那样在脚本缓存是冷的时回退到 EVAL，所以遇到
+// NOSCRIPT 的 catalog 会带上完整的脚本体重新运行。
 func (x *Index) BatchList(ctx context.Context, catalogs []string) map[string]Listing {
 	cmds := make(map[string]*redis.Cmd, len(catalogs))
 	pipe := x.rdb.Pipeline()
@@ -74,8 +72,8 @@ func (x *Index) BatchList(ctx context.Context, catalogs []string) map[string]Lis
 	return out
 }
 
-// replySnap decodes the live snapshot of a script reply: its member and its
-// score, both nil (Lua false) when the catalog has none.
+// replySnap 解码脚本回复里的当前快照：它的 member 和它的 score，catalog
+// 没有快照时两者都是 nil（Lua 的 false）。
 func replySnap(member, score any) (*SnapInfo, error) {
 	uri, ok := member.(string)
 	if !ok {
@@ -115,33 +113,32 @@ func parseListing(cmd *redis.Cmd) Listing {
 	return l
 }
 
-// Dead is one atomic observation of what a catalog no longer needs: the live
-// snapshot, the line, and one page of the entries from before the line.
+// Dead 是对一个 catalog 不再需要的东西的一次原子观察：当前快照、切割线，
+// 以及切割线之前的条目中的一页。
 type Dead struct {
-	Snap    *SnapInfo   // the live snapshot; nil when the catalog has none
-	Line    TimeSeqID   // the stop of the snapshot to cut at (see deadScript); zero when nothing can be dead
-	Entries []DeadEntry // oldest first
+	Snap    *SnapInfo   // 当前快照；catalog 没有快照时为 nil
+	Line    TimeSeqID   // 要在其上切割的那个快照的截止点（见 deadScript）；没有东西可能已失效时为零值
+	Entries []DeadEntry // 最旧的在前
 }
 
-// DeadEntry is one member of a catalog's delta log or of its snapshots: the
-// object's URI, which is the member itself, at the write's tsSeq or the
-// snapshot's stop. Score is what the next page starts after.
+// DeadEntry 是 catalog 的 delta 日志或它的快照里的一个 member：对象的
+// URI，也就是 member 本身，位于这次写入的 tsSeq 或这个快照的截止点上。
+// 下一页从 Score 之后开始。
 type DeadEntry struct {
 	Score float64
 	TsSeq TimeSeqID
 	URI   string
 }
 
-// DeadDeltas reads the live snapshot and up to limit delta entries from
-// before the line, in one atomic Lua call (see deadScript): keep is how many
-// of the newest snapshots stay, window how far back from now nothing is
-// dead. after is the score of the last entry of the previous page, 0 for
-// the first.
+// DeadDeltas 在一次原子的 Lua 调用里（见 deadScript）读取当前快照和切割线
+// 之前至多 limit 个 delta 条目：keep 是最新的快照留下多少个，window 是从
+// 现在往回多远之内没有任何东西已失效。after 是上一页最后一个条目的
+// score，第一页为 0。
 func (x *Index) DeadDeltas(ctx context.Context, catalog string, keep int, window time.Duration, after float64, limit int) (Dead, error) {
 	return x.dead(ctx, catalog, x.deltaKey(catalog), keep, window, after, limit)
 }
 
-// DeadSnaps is DeadDeltas for the catalog's snapshot records.
+// DeadSnaps 是针对 catalog 快照记录的 DeadDeltas。
 func (x *Index) DeadSnaps(ctx context.Context, catalog string, keep int, window time.Duration, after float64, limit int) (Dead, error) {
 	return x.dead(ctx, catalog, x.snapKey(catalog), keep, window, after, limit)
 }
@@ -167,7 +164,7 @@ func (x *Index) dead(ctx context.Context, catalog, pageKey string, keep int, win
 	}
 	line, ok := arr[2].(string)
 	if !ok {
-		return d, nil // fewer snapshots than are to be kept, or none from before the window
+		return d, nil // 快照比要保留的少，或者没有一个早于窗口
 	}
 	at, err := strconv.ParseFloat(line, 64)
 	if err != nil {
@@ -185,9 +182,8 @@ func (x *Index) dead(ctx context.Context, catalog, pageKey string, keep int, win
 	return d, nil
 }
 
-// windowSeconds is the window as the script takes it. A tsSeq's time is a
-// whole second, so the window is too; a fraction rounds up, never down: the
-// window kept is at least the one asked for.
+// windowSeconds 是脚本所接受形式的窗口。tsSeq 的时间是整秒，所以窗口也是
+// 整秒；不足一秒的部分向上取整，绝不向下：保留的窗口至少是所要求的那么长。
 func windowSeconds(window time.Duration) int64 {
 	seconds := int64(window / time.Second)
 	if window%time.Second > 0 {
@@ -196,7 +192,7 @@ func windowSeconds(window time.Duration) int64 {
 	return seconds
 }
 
-// eachScored walks a WITHSCORES reply: member, score, member, score, ...
+// eachScored 遍历一个 WITHSCORES 回复：member, score, member, score, ...
 func eachScored(reply any, fn func(member string, score float64) error) error {
 	flat, _ := reply.([]any)
 	if len(flat)%2 != 0 {
@@ -216,16 +212,16 @@ func eachScored(reply any, fn func(member string, score float64) error) error {
 	return nil
 }
 
-// TrimDeltas removes the entries of these objects from the catalog's delta
-// log and returns how many were there. Only what Dead returned may be given,
-// after the object is deleted: an entry names its object and nothing else,
-// so one whose object is gone has nothing left to say.
+// TrimDeltas 从 catalog 的 delta 日志里移除这些对象的条目，并返回其中原本
+// 在日志里的有多少个。只能传入 Dead 返回过的东西，而且要在对象被删除之后：
+// 一个条目只指明它的对象，别无其他，所以对象已经不在的条目就再没有什么
+// 可说的了。
 func (x *Index) TrimDeltas(ctx context.Context, catalog string, uris []string) (int64, error) {
 	return x.trim(ctx, x.deltaKey(catalog), uris)
 }
 
-// TrimSnaps is TrimDeltas for the catalog's snapshot records. The live
-// snapshot is never among what Dead returned.
+// TrimSnaps 是针对 catalog 快照记录的 TrimDeltas。当前快照永远不在 Dead
+// 返回的东西之中。
 func (x *Index) TrimSnaps(ctx context.Context, catalog string, uris []string) (int64, error) {
 	return x.trim(ctx, x.snapKey(catalog), uris)
 }
@@ -241,15 +237,15 @@ func (x *Index) trim(ctx context.Context, key string, uris []string) (int64, err
 	return x.rdb.ZRem(ctx, key, args...).Result()
 }
 
-// globEscaper makes a literal of a string for a SCAN MATCH pattern.
+// globEscaper 把一个字符串变成 SCAN MATCH 模式里的字面量。
 var globEscaper = strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`, `[`, `\[`, `]`, `\]`)
 
-// IterateSnaps yields every catalog's live snapshot to fn and stops when fn
-// returns false. No key lists the catalogs, so it finds them by walking the
-// Redis keyspace with SCAN, 1000 keys per server call: nothing stalls Redis,
-// and the whole walk costs in proportion to every key of the database, not
-// to the catalogs. While Redis rehashes, SCAN can return a key twice, and
-// then so is its catalog. Undecodable values are skipped.
+// IterateSnaps 把每个 catalog 的当前快照交给 fn，fn 返回 false 时停止。
+// 没有哪个键列出所有 catalog，所以它用 SCAN 遍历 Redis 的键空间来找到
+// 它们，每次服务器调用 1000 个键：没有哪一步会卡住 Redis，而整次遍历的
+// 开销与数据库里的全部键成正比，不是与 catalog 的数量成正比。Redis 做
+// rehash 期间，SCAN 可能把一个键返回两次，它的 catalog 也就会被交出两次。
+// 无法解码的值会被跳过。
 func (x *Index) IterateSnaps(ctx context.Context, fn func(catalog string, snap SnapInfo) bool) error {
 	prefix := x.snapKeyPrefix()
 	var cursor uint64
@@ -269,18 +265,17 @@ func (x *Index) IterateSnaps(ctx context.Context, fn func(catalog string, snap S
 		for i, key := range keys {
 			top := tops[i].Val()
 			if len(top) == 0 {
-				continue // deleted since the scan saw it
+				continue // SCAN 看到它之后被删除了
 			}
 			if err := ctx.Err(); err != nil {
-				return err // not one call of fn more, where each would only fail
+				return err // 不再多调用 fn 一次，这里的每次调用都只会失败
 			}
 			uri, _ := top[0].Member.(string)
 			stop, err := decodeEntry(uri, top[0].Score)
 			if err != nil {
-				// Known and accepted: a record that is not a URI is passed
-				// over. The walk is for maintenance, and one bad record must
-				// not end it for every catalog after it; a List of that
-				// catalog says what is wrong with it.
+				// 已知并接受：不是 URI 的记录会被略过。这次遍历是为维护而
+				// 做的，一条坏记录不能让它之后的每个 catalog 都遍历不到；
+				// 对那个 catalog 做一次 List 会说明它哪里出了问题。
 				continue
 			}
 			if !fn(strings.TrimPrefix(key, prefix), SnapInfo{StopTsSeq: stop, URI: uri}) {

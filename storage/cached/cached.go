@@ -8,26 +8,23 @@ import (
 	"github.com/hkloudou/lake/v3/storage"
 )
 
-// cachedStorage decorates a storage.Storage with read-through Get and
-// write-through Put. namespace isolates this backend's keys in a shared cache.
+// cachedStorage 用读穿的 Get 和写穿的 Put 装饰一个 storage.Storage。namespace
+// 在共享的缓存里隔离这个后端的键。
 type cachedStorage struct {
 	namespace string
 	base      storage.Storage
 	cache     Cache
 }
 
-// Get is read-through: a cache hit skips the backend; a miss loads from the
-// backend and stores the result.
+// Get 是读穿的：缓存命中时跳过后端；未命中时从后端加载并存下结果。
 //
-// An empty answer is an error here already, and so is not stored. No
-// snapshot is empty, and Lake refuses one; kept in a cache, it would go on
-// being refused after the backend answers rightly again — for good in a
-// directory, and in Redis for as long as it is read.
+// 空的回答在这里就已经是错误，所以不会被存下。没有哪个快照是空的，而 Lake
+// 拒绝空快照；如果把它留在缓存里，后端重新给出正确回答之后它还会继续被拒绝：
+// 在目录里是永远，在 Redis 里则只要它还在被读取就一直如此。
 //
-// Known and accepted: an empty entry that a cache already holds, taken in
-// before this was refused here, is still what the cache answers with, and
-// Lake goes on refusing it. Such a cache is to be cleared; a hit is not
-// looked at here.
+// 已知并接受：缓存里已经存着的空条目，即在这里开始拒绝之前收进来的，
+// 仍然是缓存给出的回答，Lake 也继续拒绝它。这样的缓存应当清空；这里不查看
+// 命中的内容。
 func (s cachedStorage) Get(ctx context.Context, path string) ([]byte, error) {
 	return s.cache.Take(ctx, s.namespace, path, func() ([]byte, error) {
 		data, err := s.base.Get(ctx, path)
@@ -38,10 +35,9 @@ func (s cachedStorage) Get(ctx context.Context, path string) ([]byte, error) {
 	})
 }
 
-// Put writes to the backend, then warms the cache with the same bytes
-// (write-through). This is what lets the next reader of a just-saved snapshot
-// hit the cache instead of paying a cold backend round-trip. The warm is
-// best-effort: a cache-write failure never fails the Put.
+// Put 先写入后端，再用同样的字节预热缓存（写穿）。正因如此，刚保存的快照的
+// 下一个读取方才能命中缓存，而不必付出一次冷的后端往返。预热是尽力而为的：
+// 缓存写入失败绝不会让 Put 失败。
 func (s cachedStorage) Put(ctx context.Context, path string, data []byte) error {
 	if err := s.base.Put(ctx, path, data); err != nil {
 		return err
@@ -50,10 +46,9 @@ func (s cachedStorage) Put(ctx context.Context, path string, data []byte) error 
 	return nil
 }
 
-// Delete goes straight to the backend when it has the capability, and says
-// so when it has not. A deleted object is not taken out of the cache:
-// Lake deletes only what nothing points at any more, so nothing will ask for
-// it, and the cache drops it in its own time.
+// Delete 在后端具备这个能力时直接交给后端，不具备时如实说明。被删除的对象不会
+// 从缓存里取出：Lake 只删除再没有任何东西指向的对象，所以不会有谁来要它，缓存
+// 会按自己的节奏丢掉它。
 func (s cachedStorage) Delete(ctx context.Context, path string) error {
 	d, ok := s.base.(storage.Deleter)
 	if !ok {
@@ -62,29 +57,25 @@ func (s cachedStorage) Delete(ctx context.Context, path string) error {
 	return d.Delete(ctx, path)
 }
 
-// Wrap decorates base with read-through (Get) and write-through (Put) caching
-// under the given namespace. It is for a backend that holds snapshots: the
-// wrapper is a plain Storage, so it neither presigns nor returns metadata,
-// and cannot hold deltas.
+// Wrap 在给定的 namespace 下，用读穿（Get）和写穿（Put）的缓存装饰 base。它
+// 用于存放快照的后端：这个包装器是一个普通的 Storage，所以它既不做预签名，
+// 也不返回元数据，不能存放 delta。
 func Wrap(namespace string, base storage.Storage, cache Cache) storage.Storage {
 	return cachedStorage{namespace: namespace, base: base, cache: cache}
 }
 
-// Resolver puts the cache chosen by policy(provider, bucket) in front of the
-// snapshots of every backend inner returns; a nil policy result leaves that
-// backend uncached.
+// Resolver 把 policy(provider, bucket) 选出的缓存放在 inner 返回的每个后端的
+// 快照前面；policy 的结果为 nil 时，该后端不加缓存。
 //
-// Deltas are never cached: inner's Storage is returned for them as it is. A
-// delta is read until the next snapshot absorbs it and not again, and it is
-// read together with the metadata its upload was signed with, which a cache
-// of bytes does not keep.
+// delta 从不缓存：对于 delta，inner 的 Storage 原样返回。一个 delta 只被读取
+// 到下一个快照吸收它为止，之后不再读取；而且它是连同其上传签名时所用的元数据
+// 一起读取的，一个只存字节的缓存并不保留这些元数据。
 //
-// Keys are namespaced by "provider/bucket" — NOT by deployment: two Lake
-// deployments sharing one cache whose resolvers map the same
-// (provider, bucket) pair to DIFFERENT physical buckets (e.g. staging and
-// prod both calling it "oss"/"data" against separate accounts) would collide
-// on cache keys and could serve each other's bytes. Give such deployments
-// separate cache instances/DBs, or distinct provider/bucket naming.
+// 键以 "provider/bucket" 作为命名空间，而不是以部署作为命名空间：如果两个
+// Lake 部署共用一个缓存，而它们的 resolver 把同一对 (provider, bucket) 映射到
+// 不同的物理 bucket（例如 staging 和 prod 都把它叫作 "oss"/"data"，却对应各自
+// 独立的账号），它们就会在缓存键上冲突，并可能把对方的字节提供出去。给这样的
+// 部署分配各自独立的缓存实例/DB，或者使用不同的 provider/bucket 命名。
 //
 //	snapCache := file.NewCache("/var/cache/lake", 5*time.Minute)
 //	resolve := cached.Resolver(backends, func(provider, bucket string) cached.Cache {
@@ -97,7 +88,7 @@ func Resolver(inner storage.Resolver, policy func(provider, bucket string) Cache
 	return func(kind storage.Kind, provider, bucket string) (storage.Storage, error) {
 		base, err := inner(kind, provider, bucket)
 		if err != nil || base == nil || kind != storage.Snap {
-			return base, err // a nil storage is left for Lake to refuse, not wrapped into one that looks like something
+			return base, err // nil 的 storage 留给 Lake 去拒绝，而不是包装成一个看起来像回事的 storage
 		}
 		c := policy(provider, bucket)
 		if c == nil {

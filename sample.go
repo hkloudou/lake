@@ -13,49 +13,49 @@ import (
 	"github.com/hkloudou/lake/v3/internal/utils"
 )
 
-// SampleKey is what a Sampler is asked for: one string, or a fixed-length
-// tuple of strings (a tenant and a company code, say). The length is part of
-// the type, so a Sampler declared for [2]string cannot be called with three
-// strings, and it is a plain value that Batch can key its results by.
+// SampleKey 是向 Sampler 查询时用的键：一个字符串，或一个定长的字符串
+// 元组（比如一个租户加一个公司代码）。长度是类型的一部分，所以为
+// [2]string 声明的 Sampler 不能用三个字符串来调用，而且它是一个普通的值，
+// Batch 可以用它作结果的键。
 //
-// Each element of a tuple is one name segment: it cannot be empty and cannot
-// contain "/". A plain string key may be a whole catalog name, "/" included.
+// 元组的每个元素是名字的一段：不能为空，也不能包含 "/"。普通的字符串键
+// 可以是一个完整的 catalog 名，包括其中的 "/"。
 type SampleKey interface {
 	string | [2]string | [3]string | [4]string
 }
 
-// Sampler derives a value of type T for a key of type K and caches it.
+// Sampler 为类型 K 的键派生出一个类型 T 的值，并把它缓存起来。
 //
-// A Sampler is three things: an indicator (its name), a names function that
-// says which catalogs a key reads, and a loader that computes the value from
-// those catalogs. Lake lists exactly the catalogs the names function returns,
-// and serves the cached value only while none of them has changed — no write,
-// no RemoveDelta, no DeleteCatalog since it was computed. That is the whole
-// refresh rule: the loader must depend on nothing but its inputs.
+// 一个 Sampler 是三样东西：一个 indicator（它的名字），一个 names 函数，
+// 说明一个键读取哪些 catalog，以及一个 loader，从这些 catalog 算出值。
+// Lake 只列出 names 函数返回的那些 catalog，并且只在它们都没有变化时才
+// 返回缓存的值——自计算以来没有写入，没有 RemoveDelta，没有
+// DeleteCatalog。这就是全部的刷新规则：loader 只能依赖它的输入，不能
+// 依赖别的任何东西。
 //
-// The value is memoised in the Redis hash "lake3:m:<indicator>", one field
-// per key. It is a cache: if that Redis is unreachable the loader simply
-// runs, and a loader error — or panic, reported as an error — is returned and
-// never cached. Lake has no invalidation call — when the loader's logic
-// changes, delete that hash or give the Sampler a new indicator.
+// 值缓存在 Redis hash "lake3:m:<indicator>" 里，每个键一个字段。它是
+// 缓存：如果那个 Redis 连不上，就直接运行 loader；loader 的错误——或
+// panic，作为错误报告——会被返回，绝不缓存。Lake 没有让缓存失效的
+// 调用——loader 的逻辑变了，就删掉那个 hash，或者给 Sampler 一个新的
+// indicator。
 type Sampler[K SampleKey, T any] struct {
 	indicator string
 	names     func(K) []string
 	loader    func(context.Context, K, []*ListResult) (T, error)
 }
 
-// SampleResult is one entry of Batch's output.
+// SampleResult 是 Batch 输出里的一项。
 type SampleResult[T any] struct {
 	Value T
 	Err   error
 }
 
-// NewSampler builds a reusable Sampler.
+// NewSampler 构建一个可重复使用的 Sampler。
 //
-// indicator names the computation (same naming rules as a catalog — it is
-// embedded in a Redis key). names maps a key to the catalogs it reads; loader
-// receives the key and one ListResult per catalog, in the order names
-// returned them. Panics on an invalid indicator or a nil function.
+// indicator 给这项计算命名（命名规则与 catalog 相同——它会嵌进一个 Redis
+// 键里）。names 把一个键映射到它读取的 catalog；loader 收到这个键，以及
+// 每个 catalog 一个 ListResult，顺序与 names 返回它们的顺序一致。
+// indicator 无效或函数为 nil 时 panic。
 func NewSampler[K SampleKey, T any](indicator string, names func(key K) []string, loader func(ctx context.Context, key K, in []*ListResult) (T, error)) *Sampler[K, T] {
 	if err := utils.ValidateCatalog(indicator); err != nil {
 		panic(fmt.Sprintf("lake: NewSampler invalid indicator: %v", err))
@@ -66,34 +66,33 @@ func NewSampler[K SampleKey, T any](indicator string, names func(key K) []string
 	return &Sampler[K, T]{indicator: indicator, names: names, loader: loader}
 }
 
-// Sample returns the value for key: one pipelined listing of the key's
-// catalogs, one HMGET, and the loader only on a miss.
+// Sample 返回 key 对应的值：用 pipeline 把这个键的 catalog 列出一次，
+// 一次 HMGET，只有未命中时才运行 loader。
 func (s *Sampler[K, T]) Sample(ctx context.Context, c *Client, key K) (T, error) {
 	r := s.Batch(ctx, c, []K{key})[key]
 	return r.Value, r.Err
 }
 
-// sampleJob is one key on its way through Batch.
+// sampleJob 是正在经过 Batch 的一个键。
 type sampleJob[K SampleKey, T any] struct {
 	key     K
-	field   string        // memo hash field: the key as JSON
-	names   []string      // the catalogs the key reads
-	inputs  []*ListResult // their listings, same order
-	version string        // every input's name and state; the memo's validity token
+	field   string        // 派生值缓存 hash 的字段：键的 JSON 形式
+	names   []string      // 这个键读取的 catalog
+	inputs  []*ListResult // 它们的列出结果，顺序相同
+	version string        // 每个输入的名字和状态；派生值缓存的有效性标记
 	res     *SampleResult[T]
 }
 
-// sampleMemo is the value of a memo field. Whatever does not decode into it
-// with the version the reader expects is a miss.
+// sampleMemo 是派生值缓存里一个字段的值。解码不成它，或者版本不是读取方
+// 期望的那个，都算未命中。
 type sampleMemo[T any] struct {
 	Version string `json:"v"`
 	Data    T      `json:"d"`
 }
 
-// Batch samples many keys: every catalog they read is listed in one
-// pipelined round-trip (a catalog shared by several keys is listed once),
-// then one HMGET, then the loader — 10 at a time — for the misses only.
-// Errors are per key.
+// Batch 为多个键取派生值：它们读取的每个 catalog 在一次 pipeline 往返里
+// 列出（被几个键共用的 catalog 只列出一次），然后是一次 HMGET，然后只对
+// 未命中的键运行 loader——一次 10 个。错误按键分别给出。
 func (s *Sampler[K, T]) Batch(ctx context.Context, c *Client, keys []K) map[K]*SampleResult[T] {
 	out := make(map[K]*SampleResult[T], len(keys))
 	var (
@@ -156,7 +155,7 @@ func (s *Sampler[K, T]) Batch(ctx context.Context, c *Client, keys []K) map[K]*S
 
 	vals, err := c.sampleRdb.HMGet(ctx, c.idx.SampleKey(s.indicator), fields...).Result()
 	if err != nil || len(vals) != len(ready) {
-		vals = make([]any, len(ready)) // the cache cannot be read: everything is a miss
+		vals = make([]any, len(ready)) // 缓存读不了：全部算未命中
 	}
 	var (
 		wg  sync.WaitGroup
@@ -165,20 +164,18 @@ func (s *Sampler[K, T]) Batch(ctx context.Context, c *Client, keys []K) map[K]*S
 	for i, j := range ready {
 		raw, _ := vals[i].(string)
 		var hit sampleMemo[T]
-		// Known and accepted: a hit is decoded here, in the caller's own
-		// goroutine, so a panic in T's JSON methods reaches the caller as a
-		// panic of its own code does. Lake turns a panic into an error only
-		// in the goroutines it starts, below, where no recover of the
-		// caller's could reach it.
+		// 已知并接受：命中的值在这里解码，在调用方自己的 goroutine 里，所以
+		// T 的 JSON 方法里的 panic 会到达调用方，和调用方自己代码里的 panic
+		// 一样。Lake 只在它自己启动的 goroutine 里（见下面）把 panic 变成
+		// 错误，那里调用方的任何 recover 都够不着。
 		if json.Unmarshal([]byte(raw), &hit) == nil && hit.Version == j.version {
 			j.res.Value = hit.Data
 			continue
 		}
-		// A slot is waited for only while the caller still wants an answer:
-		// once ctx is done no further loader is started, and the keys that
-		// are left get its error. (Known and accepted: a loader already
-		// handed to its goroutine may still begin after that. It is given
-		// the context, and stopping is its part.)
+		// 只有调用方还想要答案时才等空位：ctx 一结束，就不再启动新的
+		// loader，剩下的键得到 ctx 的错误。（已知并接受：已经交给
+		// goroutine 的 loader 仍可能在那之后才开始。context 已经给了它，
+		// 停下来是它的事。）
 		if j.res.Err = ctx.Err(); j.res.Err != nil {
 			continue
 		}
@@ -190,10 +187,9 @@ func (s *Sampler[K, T]) Batch(ctx context.Context, c *Client, keys []K) map[K]*S
 		}
 		wg.Go(func() {
 			defer func() { <-sem }()
-			// This goroutine is Batch's own, where the caller's recover
-			// cannot reach: a panic in the loader, in T's JSON methods or in
-			// an event handler becomes this key's error instead of ending
-			// the process.
+			// 这个 goroutine 是 Batch 自己的，调用方的 recover 够不着：
+			// loader、T 的 JSON 方法或事件处理函数里的 panic 会变成这个键
+			// 的错误，而不是让进程结束。
 			defer func() {
 				if r := recover(); r != nil {
 					j.res.Err = fmt.Errorf("lake: sampler %q panicked: %v", s.indicator, r)
@@ -206,20 +202,17 @@ func (s *Sampler[K, T]) Batch(ctx context.Context, c *Client, keys []K) map[K]*S
 	return out
 }
 
-// loadAndCache runs the loader once per (indicator, key, version) across
-// concurrent callers, writes the result back best-effort, and hands every
-// caller the same JSON-round-tripped value. The entry carries the version it
-// was computed from, so one computed from listings taken before a write or a
-// removal is simply not served afterwards — the write-back needs no barrier.
+// loadAndCache 在并发的调用方之间，对每个 (indicator, key, version) 只
+// 运行一次 loader，尽力把结果写回，并交给每个调用方同一个经过 JSON 往返
+// 的值。条目带着计算它时所依据的版本，所以根据某次写入或移除之前的列出
+// 结果算出的条目，之后就不会再被返回——写回不需要任何屏障。
 func (s *Sampler[K, T]) loadAndCache(ctx context.Context, c *Client, j *sampleJob[K, T]) (T, error) {
 	raw, err := c.sampleFlight.Do(ctx, s.indicator+"\x00"+j.field+"\x00"+j.version, func() (string, error) {
-		// One listing can feed several keys' loaders at once, and a Read*
-		// stores the bodies it fetches on the ListResult it is given — so
-		// every run reads from copies of its own. (Known and accepted: each
-		// of them then fetches the deltas of a catalog they share for
-		// itself. That lasts until the first read saves a snapshot, and the
-		// sample is memoised after it; sharing the fetches was weighed and
-		// left out.)
+		// 一次列出的结果可以同时供给几个键的 loader，而 Read* 会把它获取
+		// 的 body 存到传给它的 ListResult 上——所以每次运行都读它自己的
+		// 副本。（已知并接受：这样一来，对它们共用的 catalog，每次运行都
+		// 要自己去获取一遍 delta。这种情况持续到第一次读取保存了快照为止，
+		// 而且在那之后派生值也已缓存；共享这些获取，权衡之后没有做。）
 		in := make([]*ListResult, len(j.inputs))
 		for i, l := range j.inputs {
 			cp := *l
@@ -234,11 +227,10 @@ func (s *Sampler[K, T]) loadAndCache(ctx context.Context, c *Client, j *sampleJo
 		if err != nil {
 			return "", fmt.Errorf("marshal sample: %w", err)
 		}
-		// Known and accepted: the write-back runs under the context of the
-		// caller that leads this load. If that caller gives up between the
-		// loader's return and this line, the entry is not written, the event
-		// below says so, and the next call computes it again. The write-back
-		// is best-effort either way.
+		// 已知并接受：写回在领头这次加载的调用方的 context 下运行。如果
+		// 那个调用方在 loader 返回之后、这一行之前放弃了，条目就不会写入，
+		// 下面的事件会说明这一点，下一次调用会重新计算。无论哪种情况，
+		// 写回都只是尽力而为。
 		if err := c.sampleRdb.HSet(ctx, c.idx.SampleKey(s.indicator), j.field, data).Err(); err != nil {
 			c.emitEvent("", "SampleCacheError", map[string]any{"indicator": s.indicator, "key": j.key, "op": "hset", "err": err.Error()})
 		}
@@ -251,12 +243,11 @@ func (s *Sampler[K, T]) loadAndCache(ctx context.Context, c *Client, j *sampleJo
 	return memo.Data, err
 }
 
-// sampleField checks a key and renders it as its memo hash field: the JSON
-// of the string, or of the tuple, so a string key and a tuple never share a
-// field. An empty element is rejected: a too-short array literal compiles
-// with "" in the missing slot, and that must not quietly read some other
-// catalog. So is "/" inside a tuple element: joined into a catalog name,
-// ["a/b","c"] and ["a","b","c"] would be the same thing under two keys.
+// sampleField 检查一个键，并把它转成派生值缓存 hash 的字段：字符串的
+// JSON，或元组的 JSON，所以字符串键和元组永远不会共用一个字段。空元素
+// 会被拒绝：数组字面量写短了也能编译，缺的位置上是 ""，而这不能悄悄地
+// 读到别的 catalog 上去。元组元素里的 "/" 也会被拒绝：拼成 catalog 名
+// 之后，["a/b","c"] 和 ["a","b","c"] 会是两个键下的同一个东西。
 func sampleField[K SampleKey](key K) (string, error) {
 	var parts []string
 	tuple := true
@@ -282,10 +273,9 @@ func sampleField[K SampleKey](key K) (string, error) {
 	return string(b), err
 }
 
-// inputsVersion names every input and the state it was listed in. A memo
-// entry is served only while this string is unchanged, so a write to any
-// input recomputes, and so does a names function that starts reading
-// something else.
+// inputsVersion 写出每个输入的名字和它被列出时的状态。只有这个字符串
+// 没变，派生值缓存的条目才会被返回，所以对任何输入的一次写入都会引起
+// 重新计算，names 函数开始读别的东西时也一样。
 func inputsVersion(in []*ListResult) string {
 	parts := make([]string, len(in))
 	for i, l := range in {

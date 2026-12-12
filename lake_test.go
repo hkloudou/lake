@@ -6,8 +6,8 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// TestNewUsesTheFixedKeyPrefix: the public constructor takes no prefix — every
-// Redis key starts with "lake3", so one Redis DB holds one Lake.
+// TestNewUsesTheFixedKeyPrefix：公开的构造函数不接收前缀——每个 Redis 键都以
+// "lake3" 开头，所以一个 Redis DB 只容纳一个 Lake。
 func TestNewUsesTheFixedKeyPrefix(t *testing.T) {
 	rdb := redis.NewClient(&redis.Options{Addr: unreachableRedis})
 	t.Cleanup(func() { _ = rdb.Close() })
@@ -17,8 +17,8 @@ func TestNewUsesTheFixedKeyPrefix(t *testing.T) {
 	}
 }
 
-// TestNewPanicsOnNilArguments: a missing index Redis, Resolver, sample-cache
-// Redis or event handler is a programmer error, reported where it is passed.
+// TestNewPanicsOnNilArguments：缺少索引 Redis、Resolver、派生值缓存 Redis 或
+// 事件处理函数属于编程错误，在传入的地方就报告。
 func TestNewPanicsOnNilArguments(t *testing.T) {
 	rdb := redis.NewClient(&redis.Options{Addr: unreachableRedis})
 	t.Cleanup(func() { _ = rdb.Close() })
@@ -39,11 +39,10 @@ func TestNewPanicsOnNilArguments(t *testing.T) {
 	}
 }
 
-// TestWithSnapTarget_PanicsOnAmbiguousTarget: an invalid snap target is a
-// construction-time programmer error (package policy: panic). Catching it at
-// New matters because a snap URI that parses back to a different bucket
-// would wedge every read of a snapshotted catalog at runtime. Both-empty is
-// the documented "disabled" spelling and must NOT panic; one-empty must.
+// TestWithSnapTarget_PanicsOnAmbiguousTarget：无效的快照目标是构造时的编程
+// 错误（包的策略：panic）。在 New 时就抓住它很重要，因为一个解析回来变成
+// 另一个 bucket 的快照 URI，会在运行时卡死对已有快照的 catalog 的每次读取。
+// 两者都为空是文档写明的“禁用”写法，不得 panic；只有一个为空则必须 panic。
 func TestWithSnapTarget_PanicsOnAmbiguousTarget(t *testing.T) {
 	for _, tc := range []struct{ provider, bucket string }{
 		{"oss", "bucket/sub"},
@@ -61,8 +60,8 @@ func TestWithSnapTarget_PanicsOnAmbiguousTarget(t *testing.T) {
 		}()
 	}
 
-	// Both-empty = "auto-snapshotting disabled": stays valid for callers that
-	// pass unset config through; the option must be a no-op, not a panic.
+	// 两者都为空 = “禁用自动快照”：对于把未设置的配置原样传进来的调用方，这
+	// 仍然有效；这个选项必须是空操作，而不是 panic。
 	opt := &option{}
 	WithSnapTarget("", "")(opt)
 	if opt.snapProvider != "" || opt.snapBucket != "" {

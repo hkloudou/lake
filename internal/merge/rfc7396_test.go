@@ -10,12 +10,12 @@ import (
 	"github.com/hkloudou/lake/v3/internal/index"
 )
 
-// The tests in this file are held against RFC 7396 itself
-// (https://www.rfc-editor.org/rfc/rfc7396): its example test cases, the
-// example of its section 3, and the function of its section 2.
+// 本文件的测试以 RFC 7396 本身为准
+// （https://www.rfc-editor.org/rfc/rfc7396）：它的示例测试用例、第 3 节的
+// 示例，以及第 2 节的函数。
 
-// TestRFC7396_AppendixA is Appendix A, "Example Test Cases": every row of it,
-// in its order, with nothing added.
+// TestRFC7396_AppendixA 就是附录 A "Example Test Cases"：其中的每一行，按
+// 原有顺序，不增加任何内容。
 func TestRFC7396_AppendixA(t *testing.T) {
 	for i, tt := range []struct{ original, patch, result string }{
 		{`{"a":"b"}`, `{"a":"c"}`, `{"a":"c"}`},
@@ -34,17 +34,17 @@ func TestRFC7396_AppendixA(t *testing.T) {
 		{`[1,2]`, `{"a":"b","c":null}`, `{"a":"b"}`},
 		{`{}`, `{"a":{"bb":{"ccc":null}}}`, `{"a":{"bb":{}}}`},
 	} {
-		// The RFC compares documents, not their text. This implementation also
-		// keeps the order of members, so here the text is the same too.
+		// RFC 比较的是文档，不是文档的文本。这个实现还保留成员的顺序，所以在
+		// 这里文本也相同。
 		if got := merged(t, tt.original, patch("/", tt.patch)); got != tt.result {
 			t.Errorf("case %d: %s patched with %s is %s, the RFC says %s", i+1, tt.original, tt.patch, got, tt.result)
 		}
 	}
 }
 
-// TestRFC7396_Section3 is the example of section 3, the documents spaced as
-// the RFC prints them: a title changed, a member added, one removed inside
-// an object, an array replaced, and a member the patch does not name.
+// TestRFC7396_Section3 是第 3 节的示例，文档的空白与 RFC 印出来的一致：
+// 改了一个标题，加了一个成员，删了对象内部的一个成员，替换了一个数组，
+// 还有一个补丁没有提到的成员。
 func TestRFC7396_Section3(t *testing.T) {
 	const original = `{
      "title": "Goodbye!",
@@ -76,51 +76,49 @@ func TestRFC7396_Section3(t *testing.T) {
 	if !sameJSON(got, result) {
 		t.Fatalf("got %s, the RFC says %s", got, result)
 	}
-	// And as text: the members in the RFC's order, each value as it was written.
+	// 再按文本比较：成员按 RFC 的顺序，每个值保持写入时的样子。
 	if want := `{"title":"Hello!","author":{"givenName":"John"},"tags":[ "example" ],"content":"This will be unchanged","phoneNumber":"+01-123-456-7890"}`; got != want {
 		t.Errorf("got %s, want %s", got, want)
 	}
 }
 
-// TestRFC7396_Section2 goes through the function of section 2 branch by
-// branch, and through what the text below it says follows.
+// TestRFC7396_Section2 逐个分支地走一遍第 2 节的函数，再走一遍函数下方的
+// 正文所说的由此得出的结论。
 func TestRFC7396_Section2(t *testing.T) {
 	for _, tt := range []struct{ rule, target, patch, want string }{
-		// "if Patch is an Object: if Target is not an Object: Target = {}"
+		// 分支："if Patch is an Object: if Target is not an Object: Target = {}"
 		{"a target that is a number is ignored", `5`, `{"a":1}`, `{"a":1}`},
 		{"a target that is a string is ignored", `"s"`, `{"a":1}`, `{"a":1}`},
 		{"a target that is true is ignored", `true`, `{"a":1}`, `{"a":1}`},
 		{"a target that is null is ignored", `null`, `{"a":1}`, `{"a":1}`},
 		{"a target that is an array is ignored", `[{"a":0}]`, `{"a":1}`, `{"a":1}`},
 		{"and an empty patch then leaves an empty object", `[1,2]`, `{}`, `{}`},
-		// "if Value is null: if Name exists in Target: remove the Name/Value pair"
+		// 分支："if Value is null: if Name exists in Target: remove the Name/Value pair"
 		{"null removes a member", `{"a":1,"b":2}`, `{"a":null}`, `{"b":2}`},
 		{"null for a member that is not there does nothing", `{"b":2}`, `{"a":null}`, `{"b":2}`},
 		{"null removes a member whose own value is null", `{"a":null,"b":2}`, `{"a":null}`, `{"b":2}`},
-		// "else: Target[Name] = MergePatch(Target[Name], Value)"
+		// 分支："else: Target[Name] = MergePatch(Target[Name], Value)"
 		{"a member is patched, not replaced", `{"a":{"x":1,"y":2}}`, `{"a":{"y":3}}`, `{"a":{"x":1,"y":3}}`},
 		{"a member that is not there starts from nothing", `{}`, `{"a":{"x":1}}`, `{"a":{"x":1}}`},
 		{"so the nulls of a new member name nothing and are not kept", `{}`, `{"a":{"x":null,"y":1}}`, `{"a":{"y":1}}`},
 		{"at any depth", `{"k":0}`, `{"a":{"b":{"c":{"d":null}}}}`, `{"k":0,"a":{"b":{"c":{}}}}`},
 		{"a member that is not an object is ignored like any target", `{"a":[1,2]}`, `{"a":{"x":1}}`, `{"a":{"x":1}}`},
-		// "else: return Patch" — "the result will always be to replace the
-		// entire target with the entire patch"
+		// 分支："else: return Patch"——“结果总是用整个补丁替换整个目标”
 		{"a patch that is null replaces the target", `{"a":1}`, `null`, `null`},
 		{"a patch that is a number replaces the target", `{"a":1}`, `5`, `5`},
 		{"a patch that is an array replaces the target", `{"a":1}`, `[1,{"x":2}]`, `[1,{"x":2}]`},
 		{"a member that is an array replaces the member", `{"a":{"x":1}}`, `{"a":[1]}`, `{"a":[1]}`},
-		// "it is not possible to patch part of a target that is not an object,
-		// such as to replace just some of the values in an array"
+		// “对于不是对象的目标，不可能只给它的一部分打补丁，比如只替换数组中的
+		// 某几个值”
 		{"an array is not merged with an array", `{"a":[1,2,3]}`, `{"a":[9]}`, `{"a":[9]}`},
-		// The entire patch: an array is not looked into, so a null inside it,
-		// or inside an object inside it, is a value and stays.
+		// 整个补丁：数组内部不会被查看，所以数组里的 null，或者数组里的对象里
+		// 的 null，都是值，会保留下来。
 		{"a null in an array stays", `{}`, `{"a":[null,1]}`, `{"a":[null,1]}`},
 		{"a null member of an object in an array stays", `{}`, `{"a":[{"b":null,"c":1}]}`, `{"a":[{"b":null,"c":1}]}`},
 		{"in a patch that is an array too", `{"a":1}`, `[{"b":null}]`, `[{"b":null}]`},
-		// "even if the target implementation allows multiple name/value pairs
-		// with the same name, the result of the MergePatch operation on such
-		// objects is not defined." Here: of a target's two, the later is the
-		// member there is; a patch's two are applied one after the other.
+		// “即使目标实现允许多个同名的 name/value 对，对这类对象执行
+		// MergePatch 操作的结果也没有定义。”在这里：目标里同名的两个，后一个
+		// 才是实际存在的成员；补丁里同名的两个，一个接一个地应用。
 		{"one name twice in the target", `{"a":1,"b":2,"a":3}`, `{"c":4}`, `{"b":2,"a":3,"c":4}`},
 		{"one name twice in the patch", `{"a":{"x":1}}`, `{"a":{"y":2},"a":{"z":3}}`, `{"a":{"x":1,"y":2,"z":3}}`},
 		{"set and then removed in one patch", `{"a":1}`, `{"a":2,"a":null}`, `{}`},
@@ -131,9 +129,9 @@ func TestRFC7396_Section2(t *testing.T) {
 	}
 }
 
-// TestRFC7396_AtAField: a patch at a path is the RFC's function with the
-// value at that path as its target. What is not there, or is not an object,
-// is the target that "is not an Object".
+// TestRFC7396_AtAField：在某个路径上打补丁，就是以该路径上的值为目标执行
+// RFC 的函数。不存在的值，或者不是对象的值，就是那个 "is not an Object"
+// 的目标。
 func TestRFC7396_AtAField(t *testing.T) {
 	for _, tt := range []struct{ name, base, path, patch, want string }{
 		{"a field", `{"user":{"name":"Alice","age":30},"settings":{}}`, "/user", `{"age":31,"city":"NYC"}`,
@@ -146,8 +144,8 @@ func TestRFC7396_AtAField(t *testing.T) {
 		{"a field that is null", `{"user":null}`, "/user", `{"a":1}`, `{"user":{"a":1}}`},
 		{"a field that is a number", `{"user":5}`, "/user", `{"a":1}`, `{"user":{"a":1}}`},
 		{"a field that is an array", `{"user":[1]}`, "/user", `{"a":1}`, `{"user":{"a":1}}`},
-		// The patch is the field's whole new value when it is not an object.
-		// At a path that is null like any other value: the field is null, not gone.
+		// 补丁不是对象时，它就是这个字段的整个新值。
+		// 在某个路径上，null 也和其他任何值一样：字段是 null，而不是消失。
 		{"a patch that is null", `{"user":{"x":2},"k":1}`, "/user", `null`, `{"user":null,"k":1}`},
 		{"a patch that is an array", `{"user":{"x":2}}`, "/user/tags", `[1,{"a":null}]`, `{"user":{"x":2,"tags":[1,{"a":null}]}}`},
 	} {
@@ -157,10 +155,9 @@ func TestRFC7396_AtAField(t *testing.T) {
 	}
 }
 
-// TestRFC7396_OntoNull: each of these is two writes that are valid on their
-// own, the first of which leaves null where the second patches. They must
-// merge as the RFC says, the null being a target that is not an object, and
-// not fail every read of the catalog.
+// TestRFC7396_OntoNull：这里每一项都是两次各自合法的写入，第一次在第二次
+// 打补丁的位置留下了 null。它们必须按 RFC 说的那样合并——null 是一个不是
+// 对象的目标——而不能让这个 catalog 的每次读取都失败。
 func TestRFC7396_OntoNull(t *testing.T) {
 	for _, tt := range []struct {
 		name, base string
@@ -178,12 +175,11 @@ func TestRFC7396_OntoNull(t *testing.T) {
 	}
 }
 
-// TestRFC7396_PatchesCannotBeCombined is why Merge applies the patches one
-// after another and never folds two into one first. Patching the first
-// patch with the second looks like the way to combine them, and is not: the
-// first one's null is a removal, and as the target of the second it is only
-// a value that gets replaced, so the removal is lost and what it removed
-// comes back.
+// TestRFC7396_PatchesCannotBeCombined 说明了 Merge 为什么一个接一个地应用
+// 补丁，而从不先把两个折叠成一个。用第二个补丁去修补第一个补丁，看起来是
+// 合并它们的办法，其实不是：第一个补丁里的 null 表示删除，而作为第二个
+// 补丁的目标时，它只是一个会被替换掉的值，于是这次删除丢了，被它删掉的
+// 内容又回来了。
 func TestRFC7396_PatchesCannotBeCombined(t *testing.T) {
 	const doc, first, second = `{"k":{"old":2}}`, `{"k":null}`, `{"k":{"a":1}}`
 
@@ -199,8 +195,8 @@ func TestRFC7396_PatchesCannotBeCombined(t *testing.T) {
 	}
 }
 
-// mergePatch is the function of RFC 7396, section 2, on decoded values: the
-// plainest way to write it, and what the real one is checked against below.
+// mergePatch 是 RFC 7396 第 2 节的函数，作用在解码后的值上：这是它最直白
+// 的写法，下面用它来核对真正的实现。
 func mergePatch(target, patch any) any {
 	p, isObject := patch.(map[string]any)
 	if !isObject {
@@ -220,11 +216,10 @@ func mergePatch(target, patch any) any {
 	return t
 }
 
-// TestRFC7396_AgreesWithTheRFCOnRandomDocuments runs sequences of random
-// writes, of both kinds and at random paths, onto random documents, and
-// compares the result with the same writes done the plain way: the document
-// decoded into Go values, the RFC's function applied to them as written
-// above, a Replace as an assignment.
+// TestRFC7396_AgreesWithTheRFCOnRandomDocuments 在随机文档上执行一系列随机
+// 写入，两种写入都有，路径也随机，然后把结果与用直白方式做同样写入的结果
+// 比较：文档解码成 Go 值，对这些值应用上面写出的 RFC 函数，Replace 则当作
+// 一次赋值。
 func TestRFC7396_AgreesWithTheRFCOnRandomDocuments(t *testing.T) {
 	r := rand.New(rand.NewSource(7396))
 	names := []string{"a", "b", "c", "user", "$x", "_y"}
@@ -232,8 +227,8 @@ func TestRFC7396_AgreesWithTheRFCOnRandomDocuments(t *testing.T) {
 	value = func(depth int) string {
 		switch n := r.Intn(10); {
 		case n < 3 && depth > 0:
-			// No name twice in one object: of such objects the RFC says "the
-			// result of the MergePatch operation ... is not defined".
+			// 一个对象里不出现重名：对于有重名的对象，RFC 说“MergePatch 操作的
+			// 结果……没有定义”。
 			var members []string
 			for _, i := range r.Perm(len(names))[:r.Intn(4)] {
 				members = append(members, fmt.Sprintf("%q:%s", names[i], value(depth-1)))

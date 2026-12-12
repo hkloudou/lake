@@ -7,26 +7,24 @@ import (
 	"github.com/hkloudou/lake/v3/internal/utils"
 )
 
-// RemoveDelta is the operator's escape hatch for a poison delta — one whose
-// body cannot be merged and therefore fails every read of the catalog. The
-// merge error names its tsSeq ("{timestamp}_{seqid}") exactly for this call.
-// Only the index entry goes; the body object stays. Returns whether an entry
-// was removed.
+// RemoveDelta 是运维人员对付坏 delta 的应急出口——坏 delta 的 body 无法
+// 合并，因此让这个 catalog 的每次读取都失败。合并错误里写出它的 tsSeq
+// （"{timestamp}_{seqid}"），正是为了这个调用。只移除索引条目；body 对象
+// 留着。返回是否移除了一个条目。
 //
-// That is what it is for, and there it is exact: while a delta fails every
-// read, no snapshot and no cached sample can hold it.
+// 它就是为此而设的，在这种情况下它是精确的：只要一个 delta 让每次读取都
+// 失败，就没有任何快照、任何缓存的派生值能包含它。
 //
-// It is not a way to take back a write that reads fine. A snapshot that has
-// absorbed the write keeps it. And when the write is not the catalog's
-// newest, a read in flight that listed it can still save a snapshot with it,
-// and a cached sample computed with it is served until the catalog's next
-// write: nothing marks the catalog as changed. Removing the newest write is
-// exact: the snapshot of such a read is refused and the samples recompute.
+// 它不是用来撤回一次读得好好的写入的办法。已经吸收了这次写入的快照会
+// 保留它。而且当这次写入不是 catalog 最新的写入时，一次列出了它的进行中
+// 的读取仍然可以保存一个带着它的快照，用它算出的缓存派生值也会一直被
+// 返回，直到 catalog 的下一次写入：没有任何东西把 catalog 标记为已变更。
+// 移除最新的写入是精确的：这样一次读取的快照会被拒绝，派生值会重新计算。
 //
-// The write's handle can commit it again: once the entry is gone, a
-// WriteNotify with that handle is a new write.
+// 这次写入的 handle 可以再次提交它：条目一旦没了，用那个 handle 做的
+// WriteNotify 就是一次新的写入。
 //
-// DESTRUCTIVE: the removed write disappears from every future read.
+// 破坏性操作：被移除的写入会从今后的每次读取中消失。
 func (c *Client) RemoveDelta(ctx context.Context, catalog, tsSeq string) (bool, error) {
 	c.emitEvent(catalog, "RemoveDelta", map[string]any{"tsSeq": tsSeq})
 	if err := utils.ValidateCatalog(catalog); err != nil {

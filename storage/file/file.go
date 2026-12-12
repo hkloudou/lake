@@ -1,30 +1,25 @@
-// Package file keeps Lake objects in a directory tree: a local disk, a NAS
-// mount, JuiceFS. It offers the tree in two roles.
+// Package file 把 Lake 的对象存放在一棵目录树里：本地磁盘、NAS 挂载、
+// JuiceFS。它以两种角色提供这棵树。
 //
-// NewCache is a cache in front of a bucket: the bucket stays the place of
-// record and the directory answers the reads. This is the role for a local
-// disk, which is fast but is not where a catalog's only snapshot should live.
+// NewCache 是放在 bucket 前面的缓存：bucket 仍是权威的存放处，由目录来回答
+// 读取。这是本地磁盘该担任的角色：本地磁盘快，但不该是一个 catalog 唯一的快照
+// 所在的地方。
 //
-// New is a storage backend: one Store vends many buckets, each a directory
-// under the root. A filesystem cannot presign an upload, so the backend
-// holds what Lake itself writes — snapshots — and not client-uploaded deltas.
-// Every process that reads a catalog must then see the same tree; the root
-// may be mounted at a different place on each machine, because a recorded
-// URI names only the bucket and the path below it.
+// New 是一个存储后端：一个 Store 提供多个 bucket，每个 bucket 是根目录下的
+// 一个目录。文件系统无法为上传做预签名，所以这个后端存放的是 Lake 自己写入的
+// 东西，即快照，而不是客户端上传的 delta。这样一来，读取某个 catalog 的每个
+// 进程都必须看到同一棵树；根目录在每台机器上可以挂载在不同的位置，因为
+// 记录下来的 URI 只指明 bucket 和它下面的路径。
 //
-// The tree is meant to be a cache. New flushes a file's bytes but does not
-// sync its directory, so whether a file written just before a crash keeps
-// its name is up to the filesystem. Once Put has returned, the index
-// records the snapshot; if the name is lost, every read of the catalog
-// fails. Use New as the snapshot store only on a filesystem that makes a
-// rename durable by itself, never on a local disk.
+// 这棵树本意是用作缓存。New 会把文件的字节刷到磁盘，但不同步它所在的目录，
+// 所以崩溃前刚写入的文件能否保住它的名字，取决于文件系统。Put 一旦返回，索引
+// 就记下这个快照；如果名字丢了，对该 catalog 的每次读取都失败。只有在自身就能
+// 让重命名持久的文件系统上，才把 New 用作快照的存储，绝不要用在本地磁盘上。
 //
-// Catalog names are case-sensitive, so the filesystem under a Store must be
-// too; a Cache checks each file against the name it was asked for and needs
-// no such thing. A catalog's snapshot files sit in the directory of its
-// name, beside the directories of the catalogs below it; the two never share
-// a name, because a segment of a catalog name has no "." except one in front
-// of it.
+// catalog 名区分大小写，所以 Store 底下的文件系统也必须区分；Cache 则拿
+// 被请求的名字去校验每个文件，不需要这个条件。一个 catalog 的快照文件放在
+// 以它的名字命名的目录里，与它下级 catalog 的目录并排；这两者绝不会重名，因为
+// catalog 名的一段里没有 "."，开头的那一个除外。
 package file
 
 import (
@@ -38,24 +33,22 @@ import (
 	"github.com/hkloudou/lake/v3/storage"
 )
 
-// Store is a directory tree of buckets.
+// Store 是一棵由 bucket 组成的目录树。
 type Store struct{ root string }
 
-// New returns a Store rooted at the directory root. Nothing is created until
-// the first Put.
+// New 返回一个以目录 root 为根的 Store。在第一次 Put 之前，不创建任何东西。
 func New(root string) *Store { return &Store{root: root} }
 
-// Bucket returns a bucket-scoped Storage whose objects live under
-// root/name; use it inside a storage.Resolver.
+// Bucket 返回一个限定于某个 bucket 的 Storage，它的对象位于 root/name 之下；
+// 在 storage.Resolver 里使用它。
 func (s *Store) Bucket(name string) storage.Storage { return bucket{s.root, name} }
 
 type bucket struct{ root, name string }
 
-// file maps an object path to its file. Both parts must stay inside the root:
-// a name that is absolute or climbs out with ".." is refused. The check is on
-// the name only. A symbolic link inside the tree is followed: nothing Lake
-// does creates one, so it is the operator's own, for example a bucket kept on
-// another disk.
+// file 把一个对象路径映射到它的文件。两个部分都必须留在根目录之内：
+// 是绝对路径的名字，或者用 ".." 爬出去的名字，都被拒绝。检查只针对名字。
+// 树里的符号链接会被跟随：Lake 做的任何事都不会创建符号链接，所以它是运维人员
+// 自己建的，例如放在另一块磁盘上的一个 bucket。
 func (b bucket) file(path string) (string, error) {
 	if !filepath.IsLocal(b.name) || !filepath.IsLocal(filepath.FromSlash(path)) {
 		return "", fmt.Errorf("file: %q/%q is not a path inside the store", b.name, path)
@@ -75,9 +68,8 @@ func (b bucket) Get(_ context.Context, path string) ([]byte, error) {
 	return data, nil
 }
 
-// Put writes the object so that a reader sees the old file or the whole new
-// one, never part of it. The bytes are flushed before the rename; the
-// directory is not synced after it (see the package documentation).
+// Put 写入对象时，读取方看到的要么是旧文件，要么是完整的新文件，绝不会是它的
+// 一部分。字节在重命名之前刷到磁盘；重命名之后不同步目录（见包文档）。
 func (b bucket) Put(_ context.Context, path string, data []byte) error {
 	name, err := b.file(path)
 	if err != nil {
@@ -86,7 +78,7 @@ func (b bucket) Put(_ context.Context, path string, data []byte) error {
 	return writeFile(name, true, data)
 }
 
-// Delete removes the object's file; one that is not there is not an error.
+// Delete 删除对象的文件；文件不存在不算错误。
 func (b bucket) Delete(_ context.Context, path string) error {
 	name, err := b.file(path)
 	if err != nil {
@@ -98,16 +90,15 @@ func (b bucket) Delete(_ context.Context, path string) error {
 	return nil
 }
 
-// writeFile puts the parts, one after the other, at name through a temporary
-// file in the same directory, renamed into place when complete. With flush
-// the bytes are forced to disk before the rename, so the name never refers
-// to a file a crash could leave incomplete.
+// writeFile 把 parts 一个接一个地放到 name：先写进同一目录里的一个临时文件，
+// 写完整后再重命名到位。带 flush 时，字节在重命名之前被强制写到磁盘，所以这个
+// 名字绝不会指向一个可能被崩溃弄得不完整的文件。
 func writeFile(name string, flush bool, parts ...[]byte) (err error) {
 	dir := filepath.Dir(name)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("file: put: %w", err)
 	}
-	// ".put.NNN" has two dots, so it is never the name of a catalog's folder.
+	// ".put.NNN" 有两个点，所以它绝不会是某个 catalog 的文件夹名。
 	tmp, err := os.CreateTemp(dir, ".put.*")
 	if err != nil {
 		return fmt.Errorf("file: put: %w", err)
@@ -124,7 +115,7 @@ func writeFile(name string, flush bool, parts ...[]byte) (err error) {
 			return err
 		}
 	}
-	if err = tmp.Chmod(0o644); err != nil { // CreateTemp makes it owner-only
+	if err = tmp.Chmod(0o644); err != nil { // CreateTemp 创建的文件只有属主可访问
 		return err
 	}
 	if flush {

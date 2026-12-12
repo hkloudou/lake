@@ -5,11 +5,9 @@ import (
 	"testing"
 )
 
-// TestDeleteCatalog pins the delete contract: index state is gone, a
-// cached sample from before the delete is not served (its version no longer
-// matches, and it is recomputed), a snapshot computed before the delete
-// cannot land after it, and the catalog is immediately writable again from
-// empty.
+// TestDeleteCatalog 固定删除的约定：索引状态没有了；删除之前缓存的派生值
+// 不会被返回（它的版本不再匹配，会被重新计算）；删除之前算出的快照不能在
+// 删除之后落地；catalog 立刻又可以从空开始写入。
 func TestDeleteCatalog(t *testing.T) {
 	c, store, ctx := newMemClient(t, WithSnapTarget("mem", "snaps"))
 	write := func(body string) { writeDelta(t, c, store, "users", "/", MergeTypeReplace, body) }
@@ -23,8 +21,8 @@ func TestDeleteCatalog(t *testing.T) {
 		t.Fatal(err)
 	}
 	runs := 0
-	// Exist, not len(Entries): the read above may already have snapshotted
-	// the catalog, which empties Entries without changing what exists.
+	// 用 Exist，而不是 len(Entries)：上面那次读取可能已经给 catalog 生成了
+	// 快照，这会清空 Entries，但不改变实际存在的内容。
 	sampler := NewSampler("cnt", oneCatalog, func(_ context.Context, _ string, in []*ListResult) (int, error) {
 		runs++
 		if in[0].Exist() {
@@ -39,7 +37,7 @@ func TestDeleteCatalog(t *testing.T) {
 		t.Fatal("snapshot not persisted")
 	}
 
-	// A read listed before the delete; its snapshot save arrives after.
+	// 一次读取在删除之前列出；它的快照保存在删除之后才到达。
 	stale := c.List(ctx, "users")
 	write(`{"a":2}`)
 	stale2 := c.List(ctx, "users")
@@ -63,8 +61,8 @@ func TestDeleteCatalog(t *testing.T) {
 		t.Fatalf("sample after delete = %d/%v (runs=%d), want 0 recomputed", v, err, runs)
 	}
 
-	// Writable again from empty, and the stale snapshot still cannot land:
-	// the new write has a tsSeq of its own, later than any from before.
+	// 又可以从空开始写入，而且过期的快照仍然不能落地：新的写入有自己的 tsSeq，
+	// 比之前的任何一个都晚。
 	write(`{"b":3}`)
 	if _, err := c.saveSnapshot(ctx, "users", "", stale2.Entries[len(stale2.Entries)-1].TsSeq, []byte(`{"a":2}`)); err != nil {
 		t.Fatalf("stale saveSnapshot: %v", err)

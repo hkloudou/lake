@@ -20,10 +20,9 @@ import (
 	"github.com/hkloudou/lake/v3/storage"
 )
 
-// TestPresignPut_ForbidsOverwrite: the signed URL must pin
-// x-oss-forbid-overwrite so a presigned PUT can create its object only once,
-// and the header must be handed to the client (it is part of the signature).
-// Signing is pure local computation, so this needs no network.
+// TestPresignPut_ForbidsOverwrite：签名 URL 必须把 x-oss-forbid-overwrite
+// 固定进去，这样一次预签名的 PUT 只能创建它的对象一次；这个请求头也必须交给
+// 客户端（它是签名的一部分）。签名是纯本地计算，所以这个测试不需要网络。
 func TestPresignPut_ForbidsOverwrite(t *testing.T) {
 	c, err := New(Config{Region: "cn-hangzhou", AccessKey: "ak", SecretKey: "sk"})
 	if err != nil {
@@ -42,12 +41,11 @@ func TestPresignPut_ForbidsOverwrite(t *testing.T) {
 	}
 }
 
-// toFake sends a request to the fake server whatever host it names, and
-// leaves the name in the Host header: that is where OSS, and the fake, read
-// the bucket from.
+// toFake 不管请求写的是哪个主机，都把它发给假服务器，并把主机名留在 Host
+// 请求头里：OSS 和假服务器都是从那里读出 bucket 的。
 type toFake struct {
 	server  *url.URL
-	through http.RoundTripper // nil: Go's default transport
+	through http.RoundTripper // nil：Go 的默认 transport
 }
 
 func (f toFake) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -60,14 +58,13 @@ func (f toFake) RoundTrip(r *http.Request) (*http.Response, error) {
 	return http.DefaultTransport.RoundTrip(r)
 }
 
-// fakeOSS is a Client of the region "cn-test" whose requests, and those of
-// anyone using its http client, reach a server that answers the way OSS
-// does. It checks the signature of every request
-// first — computed from the request as it arrived, so a request that does
-// not carry what was signed is refused, as OSS refuses it. Then: a PUT is
-// kept, a DELETE of an object is answered, and a GET returns what was put,
-// or an object whose user metadata comes as x-oss-meta-* headers next to
-// headers of OSS's own.
+// fakeOSS 是地域 "cn-test" 的一个 Client，它的请求，以及任何使用它的 http
+// 客户端的人发出的请求，都会到达一个按 OSS 的方式应答的服务器。这个服务器先
+// 检查每个请求的签名——签名是根据到达时的请求算出来的，所以没有带上被签名
+// 内容的请求会被拒绝，就像 OSS 会拒绝它一样。然后：PUT 的内容会被保存，
+// 对某个对象的 DELETE 会得到应答，GET 返回之前 put 进去的内容，或者返回一个
+// 对象，它的用户元数据以 x-oss-meta-* 响应头的形式给出，旁边还有 OSS 自己的
+// 响应头。
 func fakeOSS(t *testing.T) *Client {
 	t.Helper()
 	fail := func(w http.ResponseWriter, status int, code string) {
@@ -119,7 +116,7 @@ func fakeOSS(t *testing.T) *Client {
 		case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/nosuchkey.dat"):
 			fail(w, http.StatusNotFound, "NoSuchKey")
 		case r.Method == http.MethodDelete:
-			w.WriteHeader(http.StatusNoContent) // what OSS answers, present or not
+			w.WriteHeader(http.StatusNoContent) // OSS 的应答就是这个，不管对象在不在
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/delta.dat"):
 			w.Header().Set("x-oss-meta-path", "/profile")
 			w.Header().Set("X-Oss-Meta-Merge-Type", "2")
@@ -147,12 +144,11 @@ func fakeOSS(t *testing.T) *Client {
 	return c
 }
 
-// TestRequestsCarryWhatWasSigned goes the whole way against a server that
-// checks signatures: Lake's own PUT and GET, and an upload through a
-// presigned URL the way a client does it. The upload is accepted with the
-// headers it was signed with, keeps its metadata, cannot be repeated, and is
-// refused when a header is missing or changed — which is what makes the
-// metadata of a delta something a client cannot alter.
+// TestRequestsCarryWhatWasSigned 对着一个会检查签名的服务器走完全程：Lake
+// 自己的 PUT 和 GET，以及像客户端那样通过预签名 URL 做的一次上传。带着签名时
+// 所用的请求头，上传会被接受，元数据得以保留，而且不能重复；缺少或改动了
+// 某个请求头，上传就会被拒绝——正因如此，delta 的元数据才是客户端无法改动
+// 的东西。
 func TestRequestsCarryWhatWasSigned(t *testing.T) {
 	c := fakeOSS(t)
 	ctx, b := context.Background(), c.Bucket("bkt")
@@ -211,12 +207,12 @@ func TestRequestsCarryWhatWasSigned(t *testing.T) {
 	}
 }
 
-// TestNew_Region: a Client is for one region, named by its id. The id is the
-// address — the bucket in front of oss-{region}.aliyuncs.com, over https —
-// and what a request is signed for. Anything that is not an id is refused,
-// the old way of writing an endpoint above all.
+// TestNew_Region：一个 Client 对应一个地域，用它的 ID 指明。这个 ID 就是
+// 地址——bucket 写在 oss-{region}.aliyuncs.com 前面，走 https——也是请求
+// 签名时所针对的东西。任何不是 ID 的东西都会被拒绝，尤其是以前写 endpoint
+// 的那种写法。
 func TestNew_Region(t *testing.T) {
-	t.Setenv("FC_REGION", "") // whatever the machine running the test says
+	t.Setenv("FC_REGION", "") // 不管运行测试的机器上它是什么值
 	for _, region := range []string{"cn-hangzhou", "ap-southeast-1", "us-west-1", "cn-north-2-gov-1"} {
 		c, err := New(Config{Region: region, AccessKey: "ak", SecretKey: "sk"})
 		if err != nil {
@@ -241,10 +237,9 @@ func TestNew_Region(t *testing.T) {
 	}
 }
 
-// TestDelete_OnlyAMissingObjectIsNotAFailure: a delete succeeds when OSS
-// deleted the object or says the object is not there. Every other answer is
-// an error — above all a missing bucket, which looks similar and means the
-// opposite: the request never reached the place the object would be in.
+// TestDelete_OnlyAMissingObjectIsNotAFailure：当 OSS 删除了对象，或者 OSS
+// 说对象不在那里时，删除算成功。其他任何应答都是错误——尤其是 bucket
+// 不存在，它看起来相似，意思却相反：请求根本没有到达对象本该在的地方。
 func TestDelete_OnlyAMissingObjectIsNotAFailure(t *testing.T) {
 	c := fakeOSS(t)
 	ctx := context.Background()
@@ -263,10 +258,9 @@ func TestDelete_OnlyAMissingObjectIsNotAFailure(t *testing.T) {
 	}
 }
 
-// TestGetWithMeta: one GET returns the body and, out of the response
-// headers, the object's user metadata under the keys it was signed with —
-// whatever case the header names arrive in, and nothing of OSS's own. An
-// object without metadata has none, and Get is the same read without it.
+// TestGetWithMeta：一个 GET 返回 body，并从响应头里取出对象的用户元数据，键
+// 就是签名时用的那些键——不管响应头名称到达时是什么大小写，也不带任何 OSS
+// 自己的东西。没有元数据的对象就没有元数据，而 Get 是不带元数据的同一次读取。
 func TestGetWithMeta(t *testing.T) {
 	c := fakeOSS(t)
 	ctx := context.Background()
@@ -292,16 +286,16 @@ func TestGetWithMeta(t *testing.T) {
 	}
 }
 
-// TestRealBucket_AnUploadKeepsItsMetadata is the one thing no fake can show:
-// that OSS itself stores what a presigned upload was signed with and hands
-// it back with the body. It runs only when pointed at a real bucket:
+// TestRealBucket_AnUploadKeepsItsMetadata 验证的是任何假服务器都证明不了的
+// 那一件事：OSS 自己会保存预签名上传签名时带的内容，并把它连同 body 一起
+// 交回。只有指向一个真实的 bucket 时它才运行：
 //
 //	LAKE_TEST_OSS_REGION=cn-hangzhou LAKE_TEST_OSS_BUCKET=my-bucket \
 //	LAKE_TEST_OSS_ACCESS_KEY=... LAKE_TEST_OSS_SECRET_KEY=... \
 //	go test ./storage/oss -run RealBucket -v
 //
-// It writes one object under lake-selftest/ and deletes it again. The
-// credentials need to put, get and delete objects.
+// 它在 lake-selftest/ 下写入一个对象，然后再把它删掉。这组凭证要能写入、读取
+// 和删除对象。
 func TestRealBucket_AnUploadKeepsItsMetadata(t *testing.T) {
 	cfg := Config{
 		Region:    os.Getenv("LAKE_TEST_OSS_REGION"),
@@ -345,8 +339,8 @@ func TestRealBucket_AnUploadKeepsItsMetadata(t *testing.T) {
 		return resp.StatusCode
 	}
 
-	// The metadata is part of the signature: an upload that leaves it out,
-	// or changes it, is refused, so no object can exist without it.
+	// 元数据是签名的一部分：漏掉它或改动它的上传都会被拒绝，所以不可能存在
+	// 不带这些元数据的对象。
 	without := map[string]string{"x-oss-forbid-overwrite": "true"}
 	if status := put(without); status != http.StatusForbidden {
 		t.Errorf("an upload without the signed metadata got %d, want 403", status)
@@ -384,12 +378,11 @@ func TestRealBucket_AnUploadKeepsItsMetadata(t *testing.T) {
 	}
 }
 
-// TestNew_InsideFunctionCompute: which network Lake's own requests take is
-// not a setting. FC_REGION names the region a function runs in; a Client of
-// that same region sends its requests to the region's internal host, and one
-// of any other region — one whose id merely begins with it included, here a
-// made-up one — to the public host. An upload URL is for a client, who is anywhere, so it
-// names the public host either way.
+// TestNew_InsideFunctionCompute：Lake 自己的请求走哪个网络不是一项设置。
+// FC_REGION 给出函数运行所在的地域；同一地域的 Client 把请求发往该地域的内网
+// 主机，其他任何地域的 Client——包括 ID 只是以它开头的地域，这里用的是一个
+// 虚构的地域——则发往公网主机。上传 URL 是给客户端用的，而客户端可能在任何
+// 地方，所以不管哪种情况它写的都是公网主机。
 func TestNew_InsideFunctionCompute(t *testing.T) {
 	ctx := context.Background()
 	requestsOf := func(region string) (own []string, upload string) {
@@ -402,7 +395,7 @@ func TestNew_InsideFunctionCompute(t *testing.T) {
 			own = append(own, r.URL.Scheme+"://"+r.URL.Host)
 			status := http.StatusOK
 			if r.Method == http.MethodDelete {
-				status = http.StatusNoContent // what OSS answers a delete with
+				status = http.StatusNoContent // OSS 对删除的应答就是这个
 			}
 			return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
 		})}
@@ -438,7 +431,7 @@ func TestNew_InsideFunctionCompute(t *testing.T) {
 		}
 	}
 
-	t.Setenv("FC_REGION", "") // whatever the machine running the test says
+	t.Setenv("FC_REGION", "") // 不管运行测试的机器上它是什么值
 	check("outside Function Compute", "cn-shanghai", "oss-cn-shanghai.aliyuncs.com")
 
 	t.Setenv("FC_REGION", "cn-shanghai")
@@ -451,10 +444,10 @@ type roundTrip func(*http.Request) (*http.Response, error)
 
 func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-// TestType: the settings kept in Redis for an OSS provider are a Config as
-// JSON. Type opens them into a client whose buckets presign for the region
-// they name; settings without a region or a key, or with what is not a
-// region id, are refused, and no error repeats a key.
+// TestType：Redis 里为一个 OSS provider 保存的设置是一个 JSON 形式的 Config。
+// Type 把它们打开成一个客户端，这个客户端的 bucket 针对设置里指明的地域做
+// 预签名；缺少地域或密钥的设置，或者其中写的不是地域 ID 的设置，都会被拒绝，
+// 而且没有任何错误会把密钥复述出来。
 func TestType(t *testing.T) {
 	const secret = "TOP-SECRET-KEY"
 	if Type.Name != "oss" {
@@ -486,19 +479,18 @@ func TestType(t *testing.T) {
 	}
 }
 
-// TestNew_ConnectionsAreKeptForTheNextRead: one read fetches a snapshot and
-// up to ten deltas at once, all from one bucket, which is one host. Go's
-// default transport keeps two idle connections per host, so each read would
-// open nine new ones — a TCP and a TLS handshake each — and close them
-// again. The client's own transport keeps them: a second burst of the same
-// size opens none.
+// TestNew_ConnectionsAreKeptForTheNextRead：一次读取会同时取一个快照和最多
+// 十个 delta，全都来自同一个 bucket，也就是同一个主机。Go 的默认 transport
+// 对每个主机保留两个空闲连接，所以每次读取都要新开九个连接——每个都要做一次
+// TCP 握手和一次 TLS 握手——然后再把它们关掉。这个客户端自己的 transport 会
+// 保留这些连接：第二批同样数量的请求不会新开任何连接。
 func TestNew_ConnectionsAreKeptForTheNextRead(t *testing.T) {
 	const burst = 11
 	var opened atomic.Int32
 	arrived, release := make(chan struct{}, burst), make(chan struct{})
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		arrived <- struct{}{}
-		<-release // hold every request of a burst until all of them are here
+		<-release // 把一批请求里的每一个都按住，直到它们全部到齐
 		fmt.Fprint(w, `{}`)
 	}))
 	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
@@ -517,7 +509,7 @@ func TestNew_ConnectionsAreKeptForTheNextRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The client's own transport, with only the address changed on the way.
+	// 客户端自己的 transport，只是在途中把地址改掉。
 	c.http.Transport = toFake{server: server, through: c.http.Transport}
 	b := c.Bucket("bkt")
 
@@ -547,9 +539,8 @@ func TestNew_ConnectionsAreKeptForTheNextRead(t *testing.T) {
 	}
 }
 
-// TestError_AnAnswerThatIsNotFromOSS: a proxy or a gateway on the way answers
-// without OSS's XML. The error then says the status in words, not a line of
-// empty fields.
+// TestError_AnAnswerThatIsNotFromOSS：途中的代理或网关给出的应答里没有 OSS
+// 的 XML。这时错误会用文字说出状态，而不是一行空字段。
 func TestError_AnAnswerThatIsNotFromOSS(t *testing.T) {
 	c, err := New(Config{Region: "cn-test", AccessKey: "ak", SecretKey: "sk"})
 	if err != nil {
@@ -568,10 +559,10 @@ func TestError_AnAnswerThatIsNotFromOSS(t *testing.T) {
 	}
 }
 
-// TestDo_ARequestIsDoneAtOneStatus: OSS answers the GET of a whole object and
-// a PUT with 200, and a DELETE with 204. No other answer means the request
-// was done, a 206 least of all: it carries a part of the object, which a read
-// would merge — and save as the catalog's snapshot — as if it were all of it.
+// TestDo_ARequestIsDoneAtOneStatus：对整个对象的 GET 以及对 PUT，OSS 应答
+// 200；对 DELETE 应答 204。其他任何应答都不表示请求已经完成，206 尤其不是：
+// 它带的是对象的一部分，读取会把它当作整个对象来合并——并保存为 catalog 的
+// 快照。
 func TestDo_ARequestIsDoneAtOneStatus(t *testing.T) {
 	c, err := New(Config{Region: "cn-test", AccessKey: "ak", SecretKey: "sk"})
 	if err != nil {
@@ -603,11 +594,10 @@ func TestDo_ARequestIsDoneAtOneStatus(t *testing.T) {
 	}
 }
 
-// TestNew_ARedirectIsNotFollowed: a signed URL is for one address. Go would
-// repeat a PUT or a DELETE that is sent elsewhere as a GET there, and that
-// GET's 200 would pass for the upload or the delete — a snapshot recorded
-// that was never stored, an entry trimmed whose object is still there. The
-// redirect is the answer, and it is not a success.
+// TestNew_ARedirectIsNotFollowed：一个签名 URL 只对应一个地址。被转往别处的
+// PUT 或 DELETE，Go 会在那里改用 GET 重发，而那个 GET 的 200 会被当成上传或
+// 删除的应答——于是记录下一个从未存进去的快照，或者修剪掉一个对象还在的
+// 条目。重定向本身就是应答，而它不算成功。
 func TestNew_ARedirectIsNotFollowed(t *testing.T) {
 	c, err := New(Config{Region: "cn-test", AccessKey: "ak", SecretKey: "sk"})
 	if err != nil {
@@ -636,9 +626,9 @@ func TestNew_ARedirectIsNotFollowed(t *testing.T) {
 	}
 }
 
-// TestNew_AProgramsOwnDefaultTransportIsKept: a program that has put a
-// transport of its own in http.DefaultTransport — a proxy, tracing — has
-// Lake's requests go through it, as every other request of the program does.
+// TestNew_AProgramsOwnDefaultTransportIsKept：如果程序在
+// http.DefaultTransport 里放了自己的 transport——代理、追踪——Lake 的请求
+// 就会经过它，和这个程序的其他所有请求一样。
 func TestNew_AProgramsOwnDefaultTransportIsKept(t *testing.T) {
 	was := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = was })
@@ -656,11 +646,10 @@ func TestNew_AProgramsOwnDefaultTransportIsKept(t *testing.T) {
 	}
 }
 
-// TestPresignPut_OnlyWhatCanBeAHeaderIsSigned: what is signed is sent as
-// headers. A value with a line break in it would be signed as a second
-// header — here a copy from another bucket — which whoever holds the URL
-// could then send with Lake's signature on it. It is refused, and so is a
-// metadata name that is not one.
+// TestPresignPut_OnlyWhatCanBeAHeaderIsSigned：被签名的内容会作为请求头
+// 发送。带换行的值会被签成第二个请求头——这里是从另一个 bucket 复制——于是
+// 拿到 URL 的人就能带着 Lake 的签名发送它。这样的值会被拒绝，不合格的元数据
+// 名称也同样会被拒绝。
 func TestPresignPut_OnlyWhatCanBeAHeaderIsSigned(t *testing.T) {
 	c, err := New(Config{Region: "cn-hangzhou", AccessKey: "ak", SecretKey: "sk"})
 	if err != nil {

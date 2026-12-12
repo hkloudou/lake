@@ -11,8 +11,8 @@ import (
 	"github.com/hkloudou/lake/v3/storage"
 )
 
-// TestPutGet: an object lands at root/bucket/path, with the directories of
-// its catalog name created on the way, and reads back as written.
+// TestPutGet：对象落在 root/bucket/path，途中创建其 catalog 名对应的各级
+// 目录，读回来与写入的一致。
 func TestPutGet(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
 	b := New(root).Bucket("snaps")
@@ -30,8 +30,8 @@ func TestPutGet(t *testing.T) {
 	}
 }
 
-// TestPutReplacesAndLeavesNoTemporaryFile: a second Put of the same path
-// replaces the object, and the directory holds that one file only.
+// TestPutReplacesAndLeavesNoTemporaryFile：对同一路径的第二次 Put 替换
+// 该对象，目录里只有这一个文件。
 func TestPutReplacesAndLeavesNoTemporaryFile(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
 	b := New(root).Bucket("snaps")
@@ -52,7 +52,7 @@ func TestPutReplacesAndLeavesNoTemporaryFile(t *testing.T) {
 	}
 }
 
-// TestGetMissing: a missing object is an error a caller can recognise.
+// TestGetMissing：对象缺失是一个调用方能够识别的错误。
 func TestGetMissing(t *testing.T) {
 	_, err := New(t.TempDir()).Bucket("snaps").Get(context.Background(), "users/1_1.snap")
 	if !errors.Is(err, fs.ErrNotExist) {
@@ -60,8 +60,8 @@ func TestGetMissing(t *testing.T) {
 	}
 }
 
-// TestRefusesPathsOutsideTheStore: neither the bucket nor the object path may
-// leave the root, for a read or for a write.
+// TestRefusesPathsOutsideTheStore：无论读取还是写入，bucket 和对象路径都不得
+// 离开根目录。
 func TestRefusesPathsOutsideTheStore(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
 	outside := filepath.Join(filepath.Dir(root), "outside.snap")
@@ -86,16 +86,16 @@ func TestRefusesPathsOutsideTheStore(t *testing.T) {
 	}
 }
 
-// TestNoPresign: a filesystem cannot presign, so NewWriteHandle refuses this
-// backend as a delta target.
+// TestNoPresign：文件系统无法预签名，所以 NewWriteHandle 拒绝把这个后端用作
+// delta 的目标。
 func TestNoPresign(t *testing.T) {
 	if _, ok := New(t.TempDir()).Bucket("snaps").(storage.Presigner); ok {
 		t.Fatal("the file backend must not claim presign support")
 	}
 }
 
-// TestDelete: a bucket deletes one file at a time; deleting what is not
-// there is not an error, and a delete never leaves the root.
+// TestDelete：bucket 一次删除一个文件；删除不存在的东西不算错误，删除也绝不
+// 离开根目录。
 func TestDelete(t *testing.T) {
 	root, ctx := t.TempDir(), context.Background()
 	b := New(root).Bucket("snaps")
