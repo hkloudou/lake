@@ -3,6 +3,7 @@ module github.com/hkloudou/lake/v3
 go 1.25.11
 
 require (
+	github.com/hkloudou/jpatch v0.1.0
 	github.com/hkloudou/osssign v0.1.0
 	github.com/redis/go-redis/v9 v9.21.0
 )
