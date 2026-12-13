@@ -17,8 +17,8 @@ func patch(path, body string) index.DeltaInfo {
 }
 
 // TestMerge_WritesAreAppliedInOrder：两种写入各自交给 jpatch 里对应的那
-// 一种，一个接一个地应用在前一个的结果上；Lake 的 "/" 是文档本身，其他
-// 字段路径原样使用。两种写入各自的语义由 jpatch 自己的测试负责。
+// 一种，一个接一个地应用在前一个的结果上；字段路径原样使用，"/" 是文档
+// 本身。两种写入各自的语义由 jpatch 自己的测试负责。
 func TestMerge_WritesAreAppliedInOrder(t *testing.T) {
 	for _, tt := range []struct {
 		name, base, want string

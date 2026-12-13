@@ -48,19 +48,14 @@ func Merge(baseData []byte, entries []index.DeltaInfo) ([]byte, error) {
 	return doc.Bytes(), nil
 }
 
-// apply 执行一次写入。Lake 的字段路径原样就是 jpatch 要的 JSON Pointer，
-// 只有一处不同：Lake 用 "/" 指文档本身，JSON Pointer 用的是 ""，在那里 "/"
-// 是名字为空串的那个成员。
+// apply 执行一次写入。Lake 的字段路径原样就是 jpatch 的路径："/" 是文档
+// 本身，"/" 是唯一的分隔符，名字原样使用。
 func apply(doc *jpatch.Document, e index.DeltaInfo) error {
-	path := e.Path
-	if path == "/" {
-		path = ""
-	}
 	switch e.MergeType {
 	case index.MergeTypeReplace:
-		return doc.Replace(path, e.Body)
+		return doc.Replace(e.Path, e.Body)
 	case index.MergeTypeRFC7396:
-		return doc.MergePatch(path, e.Body)
+		return doc.MergePatch(e.Path, e.Body)
 	default:
 		return fmt.Errorf("unknown merge type: %d", e.MergeType)
 	}
