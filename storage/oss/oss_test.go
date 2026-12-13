@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/hkloudou/lake/v3/storage"
+	"github.com/hkloudou/osssign"
 )
 
 // TestPresignPut_ForbidsOverwrite：签名 URL 必须把 x-oss-forbid-overwrite
@@ -58,6 +59,42 @@ func (f toFake) RoundTrip(r *http.Request) (*http.Response, error) {
 	return http.DefaultTransport.RoundTrip(r)
 }
 
+// signatureOf 是按一个请求到达时的样子、用地域 "cn-test" 的密钥重新算出的
+// 签名：到达的 Content-Type 和每个 x-oss-* 请求头都算在里面，OSS 也是这样
+// 算的。算不出签名的请求——带着一个这里不认识的 x-oss-* 请求头，或者时刻和
+// 有效期读不出来——得到空串，它和任何签名都不相等。
+func signatureOf(r *http.Request) string {
+	q := r.URL.Query()
+	bucket, _, _ := strings.Cut(r.Host, ".")
+	at, _ := time.Parse("20060102T150405Z", q.Get("x-oss-date"))
+	ttl, _ := time.ParseDuration(q.Get("x-oss-expires") + "s")
+	if at.IsZero() {
+		return ""
+	}
+	opts := []osssign.Option{osssign.WithNow(at), osssign.WithTTL(ttl)}
+	for name, values := range r.Header {
+		switch name = strings.ToLower(name); {
+		case name == "x-oss-forbid-overwrite" && values[0] == "true":
+			opts = append(opts, osssign.WithForbidOverwrite())
+		case name == "content-type":
+			opts = append(opts, osssign.WithContentType(values[0]))
+		case strings.HasPrefix(name, "x-oss-meta-"):
+			opts = append(opts, osssign.WithMeta(strings.TrimPrefix(name, "x-oss-meta-"), values[0]))
+		case strings.HasPrefix(name, "x-oss-"):
+			return ""
+		}
+	}
+	signed, err := osssign.Sign(r.Method, osssign.Config{Region: "cn-test", AccessKey: "ak", SecretKey: "sk"}, bucket, strings.TrimPrefix(r.URL.Path, "/"), opts...)
+	if err != nil {
+		return ""
+	}
+	u, err := url.Parse(signed.URL)
+	if err != nil {
+		return ""
+	}
+	return u.Query().Get("x-oss-signature")
+}
+
 // fakeOSS 是地域 "cn-test" 的一个 Client，它的请求，以及任何使用它的 http
 // 客户端的人发出的请求，都会到达一个按 OSS 的方式应答的服务器。这个服务器先
 // 检查每个请求的签名——签名是根据到达时的请求算出来的，所以没有带上被签名
@@ -75,16 +112,9 @@ func fakeOSS(t *testing.T) *Client {
 	var mu sync.Mutex
 	put := map[string]http.Header{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
 		bucket, _, _ := strings.Cut(r.Host, ".")
-		key, object := strings.TrimPrefix(r.URL.Path, "/"), r.Host+r.URL.Path
-		headers := map[string]string{}
-		for name, values := range r.Header {
-			headers[name] = values[0]
-		}
-		at, _ := time.Parse("20060102T150405Z", q.Get("x-oss-date"))
-		ttl, _ := time.ParseDuration(q.Get("x-oss-expires") + "s")
-		if want := sign(r.Method, bucket, key, "cn-test", "ak", "sk", headers, ttl, at); q.Get("x-oss-signature") != want.Get("x-oss-signature") {
+		object := r.Host + r.URL.Path
+		if want := signatureOf(r); want == "" || r.URL.Query().Get("x-oss-signature") != want {
 			fail(w, http.StatusForbidden, "SignatureDoesNotMatch")
 			return
 		}
@@ -219,11 +249,11 @@ func TestNew_Region(t *testing.T) {
 			t.Errorf("region %q: %v", region, err)
 			continue
 		}
-		b := c.Bucket("bkt").(*bucket)
-		if u, want := b.url(c.host, "GET", "a/b.dat", nil, time.Minute), "https://bkt.oss-"+region+".aliyuncs.com/a/b.dat?"; !strings.HasPrefix(u, want) {
-			t.Errorf("region %q: URL %s, want it to begin with %s", region, u, want)
-		} else if !strings.Contains(u, "%2F"+region+"%2Foss%2Faliyun_v4_request") {
-			t.Errorf("region %q: URL %s is not signed for the region", region, u)
+		up, err := c.Bucket("bkt").(storage.Presigner).PresignPut(context.Background(), "a/b.dat", storage.PresignOptions{})
+		if want := "https://bkt.oss-" + region + ".aliyuncs.com/a/b.dat?"; err != nil || !strings.HasPrefix(up.URL, want) {
+			t.Errorf("region %q: URL %s, %v; want it to begin with %s", region, up.URL, err, want)
+		} else if !strings.Contains(up.URL, "%2F"+region+"%2Foss%2Faliyun_v4_request") {
+			t.Errorf("region %q: URL %s is not signed for the region", region, up.URL)
 		}
 	}
 	for _, region := range []string{
@@ -231,8 +261,8 @@ func TestNew_Region(t *testing.T) {
 		"https://oss-cn-hangzhou.aliyuncs.com", "cn-hangzhou.example.com", "127.0.0.1:9000",
 		"CN-Hangzhou", "cn hangzhou", "cn_hangzhou", "cn-hangzhou-", "-cn-hangzhou", "cn--hangzhou", "cn-hangzhou/x",
 	} {
-		if c, err := New(Config{Region: region, AccessKey: "ak", SecretKey: "sk"}); err == nil {
-			t.Errorf("region %q was accepted: host %s", region, c.host)
+		if _, err := New(Config{Region: region, AccessKey: "ak", SecretKey: "sk"}); err == nil {
+			t.Errorf("region %q was accepted", region)
 		}
 	}
 }

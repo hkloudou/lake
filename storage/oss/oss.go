@@ -8,9 +8,11 @@
 //	    return client.Bucket(bucket), nil
 //	}
 //
-// 它只靠标准库，自己直接使用 OSS 的 HTTP API：Lake 发出的四种请求是一个 GET、
-// 一个 PUT、一个 DELETE，以及一个给别人做 PUT 用的 URL，这四种都用同一种方式
-// 签名（见 sign）。
+// 它不带 SDK，自己直接使用 OSS 的 HTTP API：Lake 发出的四种请求是一个 GET、
+// 一个 PUT、一个 DELETE，以及一个给别人做 PUT 用的 URL。这四种都是预签名
+// 请求——OSS 的签名版本 4，放在 URL 里携带——签名由
+// github.com/hkloudou/osssign 来做：给哪个地址签、签进哪些请求头、什么样的
+// 输入会被拒绝，都以它为准。
 package oss
 
 import (
@@ -24,11 +26,11 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"regexp"
 	"strings"
 	"time"
 
 	"github.com/hkloudou/lake/v3/storage"
+	"github.com/hkloudou/osssign"
 )
 
 // Config 是一个 OSS provider 所需的全部：它的 bucket 在哪里，以及由谁来请求。
@@ -71,36 +73,33 @@ var Type = storage.ProviderType{Name: "oss", Open: func(settings []byte) (func(b
 
 // Client 是限定在一个地域和一组凭证上的 OSS 句柄，由它给出各个 bucket。
 type Client struct {
-	region    string
-	host      string // Lake 自己的请求发往的地方：该地域的公网主机，或它的内网主机
-	accessKey string
-	secretKey string
-	http      *http.Client
+	cfg      osssign.Config
+	internal bool // Lake 自己的请求发往该地域的内网主机，而不是公网主机
+	http     *http.Client
 }
 
 // requestTTL 是 Lake 自己发出的请求的 URL 保持有效的时长。请求是立刻发出的；
 // 留出的余量是为了应对时钟不一致。
 const requestTTL = 15 * time.Minute
 
-// regionRegex 规定 OSS 的地域 ID 由什么组成。它会成为主机名的一部分，所以
-// 里面不能有别的东西。
-var regionRegex = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
-
 // New 构建一个 OSS 客户端。只有配置格式不对时它才返回错误；连接是延迟建立的。
+// 格式对不对由签名的一方说了算，所以这里用这份配置试签一次：不是地域 ID 的
+// Region（它会成为主机名的一部分）、空的或不能用的密钥，都在这里被拒绝，而
+// 不是等到第一个请求。
 //
 // Lake 自己的请求走哪个网络不是一项设置。在阿里云函数计算里，变量 FC_REGION
 // 给出函数所在的地域；当它就是 Region 时，这些请求发往该地域的内网主机，只有
 // 那个网络能访问它。在其他任何地方，它们都发往公网主机。上传 URL 是给别人
 // 用的，对方可能在任何地方，所以它写的总是公网主机（见 PresignPut）。
 func New(cfg Config) (*Client, error) {
-	if !regionRegex.MatchString(cfg.Region) || strings.HasPrefix(cfg.Region, "oss-") {
-		return nil, fmt.Errorf("oss: Region %q is not a region id such as %q (without \"oss-\" in front of it)", cfg.Region, "cn-hangzhou")
+	c := &Client{
+		cfg:  osssign.Config{Region: cfg.Region, AccessKey: cfg.AccessKey, SecretKey: cfg.SecretKey},
+		http: newHTTPClient(),
 	}
-	c := &Client{region: cfg.Region, accessKey: cfg.AccessKey, secretKey: cfg.SecretKey, http: newHTTPClient()}
-	c.host = c.publicHost()
-	if os.Getenv("FC_REGION") == cfg.Region {
-		c.host = "oss-" + cfg.Region + "-internal.aliyuncs.com"
+	if _, err := osssign.Sign(http.MethodGet, c.cfg, "bucket", "key"); err != nil {
+		return nil, fmt.Errorf("oss: %w", err)
 	}
+	c.internal = os.Getenv("FC_REGION") == cfg.Region
 	return c, nil
 }
 
@@ -129,9 +128,6 @@ func newHTTPClient() *http.Client {
 	return client
 }
 
-// publicHost 是任何人都能访问到该地域的地方。
-func (c *Client) publicHost() string { return "oss-" + c.region + ".aliyuncs.com" }
-
 // Bucket 返回一个限定在单个 bucket 上的 storage.Storage，它同时也是
 // storage.Presigner、storage.MetaGetter 和 storage.Deleter。
 func (c *Client) Bucket(name string) storage.Storage { return &bucket{c: c, name: name} }
@@ -139,14 +135,6 @@ func (c *Client) Bucket(name string) storage.Storage { return &bucket{c: c, name
 type bucket struct {
 	c    *Client
 	name string
-}
-
-// url 是对 path 处的对象、发往 host 的一个请求的签名 URL：bucket 写在主机
-// 前面，这是 OSS 给 bucket 定址的方式。主机不在被签名的内容里，所以同一个签名
-// 在两个主机中的任何一个上都有效。
-func (b *bucket) url(host, method, path string, headers map[string]string, ttl time.Duration) string {
-	q := sign(method, b.name, path, b.c.region, b.c.accessKey, b.c.secretKey, headers, ttl, time.Now())
-	return "https://" + b.name + "." + host + "/" + escapePath(path) + "?" + q.Encode()
 }
 
 // do 发送一个请求，并在 OSS 做了所要求的事时返回它的响应。其他任何应答都以
@@ -157,7 +145,15 @@ func (b *bucket) url(host, method, path string, headers map[string]string, ttl t
 // 对象的一部分：如果把它当作整个对象来读，这一部分就会被合并，并保存为
 // catalog 的快照。
 func (b *bucket) do(ctx context.Context, method, path string, body []byte, done int) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, method, b.url(b.c.host, method, path, nil, requestTTL), bytes.NewReader(body))
+	opts := []osssign.Option{osssign.WithTTL(requestTTL)}
+	if b.c.internal {
+		opts = append(opts, osssign.WithInternal())
+	}
+	signed, err := osssign.Sign(method, b.c.cfg, b.name, path, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("oss: %s %s: %w", strings.ToLower(method), path, err)
+	}
+	req, err := signed.NewRequest(ctx, bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("oss: %s %s: %w", strings.ToLower(method), path, err)
 	}
@@ -222,19 +218,6 @@ func (b *bucket) GetWithMeta(ctx context.Context, path string) ([]byte, map[stri
 	return data, meta, nil
 }
 
-// metaNameRegex 规定 OSS 接受什么作为一项用户元数据的名称。
-var metaNameRegex = regexp.MustCompile(`^[a-z0-9-]+$`)
-
-// headerValue 报告 s 能否作为请求头的值：不能有控制字符，尤其不能有换行。
-func headerValue(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] < 0x20 || s[i] == 0x7f {
-			return false
-		}
-	}
-	return true
-}
-
 // metaPrefix 是 OSS 加在用户元数据键前面的前缀，在请求头和响应头里都一样。
 const metaPrefix = "x-oss-meta-"
 
@@ -276,35 +259,33 @@ func (b *bucket) Delete(ctx context.Context, path string) error {
 // 去问 OSS。body 也没有被签名（UNSIGNED-PAYLOAD），每个预签名上传都是如此：
 // 这个请求头就是全部的保护。
 //
+// 什么能签进去由 osssign 决定，不合格的会被拒绝：元数据的名称由字母、数字和
+// "-" 组成（按小写签），元数据的值和 Content-Type 只能是可打印的 ASCII、首尾
+// 没有空格，TTL 最长七天。这里被签名的内容会作为请求头发送，每个占一行；带
+// 换行的值会被签成一个独立的请求头——比如 "x-oss-copy-source"——于是拿到 URL
+// 的人就能带着 Lake 的签名发送那个请求头，所以这样的值签不出来。Lake 自己
+// 签进去的字段路径和合并类型都在这个范围之内。
+//
 // URL 写的是该地域的公网主机，不管 Lake 自己的请求发往哪个主机：它是交给
 // 客户端的，而客户端可能在任何地方。
 func (b *bucket) PresignPut(_ context.Context, path string, opts storage.PresignOptions) (storage.PresignedUpload, error) {
 	ttl := opts.TTL
 	if ttl <= 0 {
-		ttl = 15 * time.Minute
+		ttl = osssign.DefaultTTL
 	}
 	if ttl < time.Second {
 		ttl = time.Second // 签名用的是整秒；不足一秒就成了一个已经过期的 URL
 	}
-	if ttl > 7*24*time.Hour {
-		return storage.PresignedUpload{}, fmt.Errorf("oss: a signed URL is valid for seven days at most, not %v", ttl)
-	}
-	// 这里被签名的内容会作为请求头发送，每个占一行。带换行的值会被签成一个独立的
-	// 请求头——比如 "x-oss-copy-source"——于是拿到 URL 的人就能带着 Lake 的签名
-	// 发送那个请求头。任何请求头里都不可能有换行，所以这样的值会被拒绝；不合格的
-	// 元数据名称同样会被拒绝。
-	headers := map[string]string{"x-oss-forbid-overwrite": "true"}
+	sign := []osssign.Option{osssign.WithTTL(ttl), osssign.WithForbidOverwrite()}
 	if opts.ContentType != "" {
-		if !headerValue(opts.ContentType) {
-			return storage.PresignedUpload{}, fmt.Errorf("oss: the content type %q cannot be a header's value", opts.ContentType)
-		}
-		headers["Content-Type"] = opts.ContentType
+		sign = append(sign, osssign.WithContentType(opts.ContentType))
 	}
 	for k, v := range opts.UserMetadata {
-		if k = strings.ToLower(k); !metaNameRegex.MatchString(k) || !headerValue(v) {
-			return storage.PresignedUpload{}, fmt.Errorf("oss: user metadata %q=%q: a name is lower-case letters, digits and \"-\", a value has no control character", k, v)
-		}
-		headers[metaPrefix+k] = v
+		sign = append(sign, osssign.WithMeta(k, v))
 	}
-	return storage.PresignedUpload{URL: b.url(b.c.publicHost(), http.MethodPut, path, headers, ttl), Method: "PUT", Headers: headers}, nil
+	signed, err := osssign.Sign(http.MethodPut, b.c.cfg, b.name, path, sign...)
+	if err != nil {
+		return storage.PresignedUpload{}, fmt.Errorf("oss: presign %s: %w", path, err)
+	}
+	return storage.PresignedUpload{URL: signed.URL, Method: signed.Method, Headers: signed.Headers}, nil
 }
